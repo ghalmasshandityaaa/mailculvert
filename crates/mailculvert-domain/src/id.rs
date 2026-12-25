@@ -110,6 +110,12 @@ ids! {
     PolicyId = "rte";
     SuppressionId = "sup";
     IncidentId = "inc";
+    AlertRuleId = "alr";
+    AlertChannelId = "alc";
+    /// A maintenance window.
+    MaintenanceId = "mnt";
+    /// One alert on its way to one destination.
+    NoticeId = "ntc";
     AuditId = "aud";
     RequestId = "req";
     PayloadId = "pay";

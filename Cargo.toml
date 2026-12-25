@@ -13,6 +13,7 @@ publish = false
 # this workspace
 mailculvert-domain = { path = "crates/mailculvert-domain" }
 mailculvert-app = { path = "crates/mailculvert-app" }
+mailculvert-alerts = { path = "crates/mailculvert-alerts" }
 mailculvert-store = { path = "crates/mailculvert-store" }
 mailculvert-http = { path = "crates/mailculvert-http" }
 mailculvert-testkit = { path = "crates/mailculvert-testkit" }
