@@ -1,0 +1,118 @@
+# Tags: X.Y.Z and sha-<commit> never move. edge follows main. latest is the newest release that is not a
+# pre-release. stable moves only when a maintainer promotes a release with this workflow's manual run.
+name: release
+on:
+  push:
+    branches: [main]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+  workflow_dispatch:
+    inputs:
+      promote: { description: "Released version to mark as stable, for example 1.4.2", required: true, type: string }
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  # Repository variable. Without it nothing is published.
+  IMAGE: docker.io/${{ vars.DOCKERHUB_NAMESPACE }}/mailculvert
+
+jobs:
+  publish:
+    if: github.event_name == 'push' && vars.DOCKERHUB_NAMESPACE != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    environment: release # protected: needs a reviewer, and holds the registry token
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - id: tags
+        name: Decide the tags
+        env: { REF: "${{ github.ref }}", REF_NAME: "${{ github.ref_name }}", SHA: "${{ github.sha }}" }
+        run: |
+          fixed="sha-${SHA::12}"; moving=edge; version=
+          if [[ $REF == refs/tags/v* ]]; then
+            version=${REF_NAME#v}
+            grep -qx "version = \"$version\"" Cargo.toml || { echo "tag $REF_NAME does not match Cargo.toml" >&2; exit 1; }
+            fixed="$fixed $version"; moving=
+            [[ $version == *-* ]] || moving=latest
+          fi
+          { echo "fixed=$fixed"; echo "moving=$moving"; echo "version=$version"; } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with: { username: "${{ vars.DOCKERHUB_NAMESPACE }}", password: "${{ secrets.DOCKERHUB_TOKEN }}" }
+      - name: Refuse to move a version
+        if: steps.tags.outputs.version != ''
+        env: { VERSION: "${{ steps.tags.outputs.version }}" }
+        run: |
+          if docker buildx imagetools inspect "$IMAGE:$VERSION" >/dev/null 2>&1; then echo "$VERSION is already published" >&2; exit 1; fi
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          provenance: mode=max
+          sbom: true
+          # Pushed without a tag first: it gets one only after the scan.
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with: { image-ref: "${{ env.IMAGE }}@${{ steps.build.outputs.digest }}", severity: "HIGH,CRITICAL", ignore-unfixed: true, exit-code: "1" }
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign, then tag
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.tags.outputs.fixed }} ${{ steps.tags.outputs.moving }}
+        run: |
+          cosign sign --yes --recursive "$IMAGE@$DIGEST"
+          args=(); for tag in $TAGS; do args+=(--tag "$IMAGE:$tag"); done
+          docker buildx imagetools create "${args[@]}" "$IMAGE@$DIGEST"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with: { subject-name: "${{ env.IMAGE }}", subject-digest: "${{ steps.build.outputs.digest }}", push-to-registry: true }
+      - name: Mirror to GHCR
+        if: vars.MIRROR_GHCR == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.tags.outputs.fixed }} ${{ steps.tags.outputs.moving }}
+          TOKEN: ${{ github.token }}
+          MIRROR: ghcr.io/${{ github.repository_owner }}/mailculvert
+        run: |
+          echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          for tag in $TAGS; do cosign copy --force "$IMAGE@$DIGEST" "${MIRROR,,}:$tag"; done
+      - name: Create the GitHub release
+        if: steps.tags.outputs.version != ''
+        env: { GH_TOKEN: "${{ github.token }}", VERSION: "${{ steps.tags.outputs.version }}", DIGEST: "${{ steps.build.outputs.digest }}" }
+        run: |
+          for arch in amd64 arm64; do
+            id=$(docker create --platform "linux/$arch" "$IMAGE@$DIGEST")
+            mkdir -p "out/$arch"; docker cp "$id:/usr/local/bin/mailculvert" "out/$arch/mailculvert"; docker rm "$id" >/dev/null
+            tar -C "out/$arch" -czf "mailculvert-$VERSION-linux-$arch.tar.gz" mailculvert
+          done
+          sed "s|\${MAILCULVERT_IMAGE:?set MAILCULVERT_IMAGE to a version-pinned image}|\${MAILCULVERT_IMAGE:-$IMAGE:$VERSION}|" deploy/compose.image.yaml > compose.yaml
+          grep -q "$IMAGE:$VERSION" compose.yaml
+          sha256sum mailculvert-*.tar.gz compose.yaml > SHA256SUMS
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+          pre=(); [[ $VERSION == *-* ]] && pre=(--prerelease)
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --notes "Image: \`$IMAGE@$DIGEST\`" "${pre[@]}" \
+            mailculvert-*.tar.gz compose.yaml SHA256SUMS SHA256SUMS.sigstore.json
+
+  promote:
+    if: github.event_name == 'workflow_dispatch' && vars.DOCKERHUB_NAMESPACE != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with: { username: "${{ vars.DOCKERHUB_NAMESPACE }}", password: "${{ secrets.DOCKERHUB_TOKEN }}" }
+      - env: { VERSION: "${{ inputs.promote }}" }
+        run: |
+          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a release version" >&2; exit 1; }
+          docker buildx imagetools create --tag "$IMAGE:stable" "$IMAGE:$VERSION"

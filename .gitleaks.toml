@@ -1,0 +1,7 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Made-up token that freezes the token format in a test of mailculvert-crypto"
+regexTarget = "match"
+regexes = ['mc_api_0123456789abcdef_0123456789abcdefghjkmnpqrstvwxyz']
