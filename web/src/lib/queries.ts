@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
-import { queryOptions, useQuery, useQueryClient } from '@tanstack/react-query'
-import { api, setCsrfToken } from './api'
+import { queryOptions, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
+import { api, query, setCsrfToken } from './api'
 import type { Account, Page, Project, ProviderManifest, Session, SetupState } from './types'
 
 export const sessionQuery = queryOptions({
@@ -28,6 +28,17 @@ export function useCan(permission: string): boolean {
   return data?.grants.some((grant) => grant.permissions.includes(permission)) ?? false
 }
 
+/** A cursor-paged list. The first part of the key is what event stream messages refresh. */
+export function usePaged<T>(key: string, path: string, params: Record<string, string | undefined>, enabled = true) {
+  return useInfiniteQuery({
+    queryKey: [key, path, params],
+    enabled,
+    initialPageParam: null as string | null,
+    queryFn: ({ pageParam, signal }) => api<Page<T>>(`${path}${query({ ...params, cursor: pageParam })}`, { signal }),
+    getNextPageParam: (page) => page.next_cursor,
+  })
+}
+
 export type StreamState = 'connecting' | 'live' | 'reconnecting'
 
 /** Server events say what changed; the data itself is fetched again under the caller's permissions. */
@@ -40,6 +51,7 @@ export function useEventStream(): StreamState {
     source.onopen = () => setState('live')
     source.onerror = () => setState('reconnecting')
     source.addEventListener('message.changed', refresh('messages'))
+    source.addEventListener('queue.changed', refresh('queue'))
     source.addEventListener('account.changed', refresh('accounts'))
     source.addEventListener('resync', () => void client.invalidateQueries())
     return () => source.close()

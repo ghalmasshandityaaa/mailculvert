@@ -5,6 +5,9 @@ test('durations keep the unit an operator reads', () => {
   expect(formatDuration(42.4)).toBe('42 ms')
   expect(formatDuration(1500)).toBe('1.5 s')
   expect(formatDuration(125_000)).toBe('2 min 5 s')
+  expect(formatDuration(119_900)).toBe('2 min 0 s')
+  expect(formatDuration(5_400_000)).toBe('1 h 30 min')
+  expect(formatDuration(3 * 86_400_000)).toBe('3 days 0 h')
 })
 
 test('sizes switch units at binary boundaries', () => {

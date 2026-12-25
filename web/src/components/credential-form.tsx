@@ -2,12 +2,12 @@ import { useState, type FormEvent } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { CopyValue } from '@/components/copy'
 import { Field, FormError } from '@/components/page'
+import { NativeSelect } from '@/components/native-select'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { api } from '@/lib/api'
 import type { Environment, IssuedCredential } from '@/lib/types'
 
-const selectClass = 'h-8 w-full rounded-md border border-input bg-background px-2 text-sm'
 
 export function CredentialForm({ projectId, environment, onDone }: { projectId: string; environment: Environment; onDone: () => void }) {
   const client = useQueryClient()
@@ -54,10 +54,10 @@ export function CredentialForm({ projectId, environment, onDone }: { projectId: 
   return (
     <form onSubmit={submit} className="space-y-4">
       <Field id="kind" label="Used for">
-        <select id="kind" name="kind" className={selectClass}>
+        <NativeSelect id="kind" name="kind">
           <option value="smtp">SMTP submission</option>
           <option value="api">REST submission</option>
-        </select>
+        </NativeSelect>
       </Field>
       <Field id="name" label="Name" hint="The application that will use it.">
         <Input id="name" name="name" required maxLength={80} />

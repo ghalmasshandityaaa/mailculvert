@@ -1,4 +1,4 @@
-import { AlertTriangle, Ban, CheckCheck, Check, CircleDashed, CircleHelp, Clock, Loader2, X, type LucideIcon } from 'lucide-react'
+import { AlertTriangle, Ban, CheckCheck, Check, CircleDashed, CircleHelp, Clock, Loader2, Pause, X, type LucideIcon } from 'lucide-react'
 import { humanize } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
@@ -31,6 +31,9 @@ const looks: Record<string, Look> = {
   dead: { icon: X, tone: 'text-destructive', label: 'Dead letter' },
   suppressed: { icon: Ban, tone: muted },
   expired: { icon: Clock, tone: 'text-destructive' },
+  paused: { icon: Pause, tone: 'text-warning' },
+  leased: { icon: Loader2, tone: 'text-info', label: 'Being sent' },
+  revoked: { icon: Ban, tone: muted },
   cancelled: { icon: Ban, tone: muted },
   enabled: { icon: Check, tone: 'text-success' },
   tested: { icon: Check, tone: 'text-info', label: 'Tested, not enabled' },

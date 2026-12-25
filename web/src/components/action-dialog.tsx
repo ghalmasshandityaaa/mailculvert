@@ -1,0 +1,65 @@
+import { useState, type FormEvent, type ReactNode } from 'react'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { toast } from 'sonner'
+import { Field, FormError } from '@/components/page'
+import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
+
+type Props<T> = {
+  trigger: ReactNode
+  /** Names the subject for screen readers when the visible label repeats in a list. */
+  about?: string
+  title: string
+  description: ReactNode
+  confirm: string
+  destructive?: boolean
+  size?: 'sm' | 'default'
+  /** Asks for the reason that goes into the audit trail. */
+  reason?: boolean
+  children?: ReactNode
+  run: (form: FormData) => Promise<T>
+  done: (result: T) => string
+}
+
+/** Every change an operator makes: what will happen, the reason, and what did happen. */
+export function ActionDialog<T>({ trigger, about, title, description, confirm, destructive, size = 'sm', reason, children, run, done }: Props<T>) {
+  const [open, setOpen] = useState(false)
+  const client = useQueryClient()
+  const action = useMutation({
+    mutationFn: run,
+    onSuccess: async (result) => {
+      setOpen(false)
+      toast.success(done(result))
+      await client.invalidateQueries()
+    },
+  })
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    event.stopPropagation()
+    action.mutate(new FormData(event.currentTarget))
+  }
+  return (
+    <Dialog open={open} onOpenChange={(next) => { setOpen(next); if (next) action.reset() }}>
+      <DialogTrigger render={<Button variant="outline" size={size} />}>
+        {trigger}{about && <span className="sr-only"> {about}</span>}
+      </DialogTrigger>
+      <DialogContent className="max-h-[90dvh] overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>{description}</DialogDescription>
+        </DialogHeader>
+        <form onSubmit={submit} className="space-y-4">
+          {children}
+          {reason && (
+            <Field id="reason" label="Reason" hint="Kept in the audit trail. Do not include an email address.">
+              <Input id="reason" name="reason" required maxLength={200} autoComplete="off" aria-describedby="reason-hint" />
+            </Field>
+          )}
+          <FormError error={action.error} />
+          <Button type="submit" variant={destructive ? 'destructive' : 'default'} disabled={action.isPending}>{action.isPending ? 'Working' : confirm}</Button>
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
+}

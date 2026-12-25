@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, Outlet, useLocation, useNavigate } from '@tanstack/react-router'
-import { LogOut, Mail, Menu, Monitor, Moon, Search, Server, Sun } from 'lucide-react'
+import { Ban, Gauge, Inbox, KeyRound, LogOut, Mail, Menu, Monitor, Moon, Route, Search, Server, Sun } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Command, CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from '@/components/ui/command'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
@@ -16,7 +16,12 @@ import type { Environment } from '@/lib/types'
 
 const pages = [
   { to: '/messages', label: 'Messages', icon: Mail },
+  { to: '/queue', label: 'Queue', icon: Inbox },
   { to: '/accounts', label: 'Sending accounts', icon: Server },
+  { to: '/routing', label: 'Routing', icon: Route },
+  { to: '/quotas', label: 'Quotas', icon: Gauge },
+  { to: '/suppressions', label: 'Suppressions', icon: Ban },
+  { to: '/credentials', label: 'Credentials', icon: KeyRound },
 ] as const
 
 const selectClass = 'h-8 w-full rounded-md border border-input bg-background px-2 text-sm text-foreground'

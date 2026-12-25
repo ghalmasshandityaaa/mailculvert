@@ -2,6 +2,7 @@ import { useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Check, Minus, X } from 'lucide-react'
 import { ErrorState, Field, FormError, RowsSkeleton } from '@/components/page'
+import { NativeSelect } from '@/components/native-select'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
@@ -10,7 +11,6 @@ import { formatDuration } from '@/lib/format'
 import { providersQuery, useCan } from '@/lib/queries'
 import type { Account, AccountTest, ProviderField } from '@/lib/types'
 
-const selectClass = 'h-8 w-full rounded-md border border-input bg-background px-2 text-sm'
 
 function ManifestField({ field }: { field: ProviderField }) {
   const id = `field-${field.name}`
@@ -24,9 +24,9 @@ function ManifestField({ field }: { field: ProviderField }) {
   return (
     <Field id={id} label={field.required ? field.label : `${field.label} (optional)`}>
       {field.kind === 'select' ? (
-        <select id={id} name={field.name} required={field.required} className={selectClass}>
+        <NativeSelect id={id} name={field.name} required={field.required}>
           {field.options.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
-        </select>
+        </NativeSelect>
       ) : (
         <Input
           id={id}
@@ -87,11 +87,11 @@ export function AccountForm({ onCreated }: { onCreated: (account: Account) => vo
   return (
     <form onSubmit={submit} className="space-y-4">
       <Field id="provider" label="Provider" hint={manifest.verification}>
-        <select id="provider" className={selectClass} value={manifest.kind} onChange={(e) => setKind(e.target.value)}>
+        <NativeSelect id="provider" value={manifest.kind} onChange={(e) => setKind(e.target.value)}>
           {providers.data.items.map((p) => (
             <option key={p.kind} value={p.kind}>{p.name}{p.capture_only ? ' (test capture only)' : ''}</option>
           ))}
-        </select>
+        </NativeSelect>
       </Field>
       <Field id="account-name" label="Name">
         <Input id="account-name" name="account-name" required maxLength={80} defaultValue={manifest.name} key={manifest.kind} />
