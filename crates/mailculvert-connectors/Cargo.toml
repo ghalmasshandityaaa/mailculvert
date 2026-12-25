@@ -1,0 +1,55 @@
+[package]
+name = "mailculvert-connectors"
+description = "Inbound message sources of the Mailculvert email gateway: brokers and database tables"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["outbox", "rabbitmq"]
+# One per client library.
+outbox = ["dep:sqlx"]
+rabbitmq = ["dep:lapin", "dep:rustls"]
+# Runs the guarantee kit against real servers. Needs Docker.
+containers = []
+
+[dependencies]
+mailculvert-app.workspace = true
+mailculvert-crypto.workspace = true
+mailculvert-domain.workspace = true
+mailculvert-providers.workspace = true
+mailculvert-smtp.workspace = true
+futures-util.workspace = true
+jiff.workspace = true
+lapin = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sqlx = { workspace = true, features = ["mysql", "postgres"], optional = true }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+mailculvert-spool.workspace = true
+mailculvert-store.workspace = true
+mailculvert-testkit.workspace = true
+aws-lc-rs.workspace = true
+lapin.workspace = true
+rcgen.workspace = true
+sqlx = { workspace = true, features = ["mysql", "postgres"] }
+testcontainers.workspace = true
+testcontainers-modules.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber.workspace = true
+
+[[test]]
+name = "guarantees"
+path = "tests/guarantees/main.rs"
+required-features = ["outbox", "rabbitmq"]
+
+[lints]
+workspace = true

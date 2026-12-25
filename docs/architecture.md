@@ -13,7 +13,7 @@ This is the shared contract for every module. Code that needs to differ changes 
 | `mailculvert-spool` | `PayloadStore` on the file system: inline and spooled bodies, disk reserve, orphan cleanup | domain, app, crypto |
 | `mailculvert-smtp` | SMTP server session and SMTP client | domain, app |
 | `mailculvert-providers` | Outbound HTTP adapters, capability manifests, provider webhooks, egress policy | domain, app, smtp |
-| `mailculvert-connectors` | Inbound brokers and database polling; one Cargo feature per heavy client | domain, app, providers (egress policy only) |
+| `mailculvert-connectors` | Inbound brokers and database polling; one Cargo feature per heavy client | domain, app, crypto, smtp (base64 only), providers (egress policy only) |
 | `mailculvert-alerts` | Alert rules, incidents, maintenance windows, alert channels and their emergency path (`docs/alerts.md`) | domain, app, crypto, providers (egress and HTTP client only), smtp (client only) |
 | `mailculvert-http` | Management API, REST submission, event stream, embedded dashboard | domain, app, crypto |
 | `mailculvert` | Binary: composition root, CLI, configuration loading, shutdown | all |

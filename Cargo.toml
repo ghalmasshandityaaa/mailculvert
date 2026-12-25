@@ -18,6 +18,7 @@ mailculvert-store = { path = "crates/mailculvert-store" }
 mailculvert-http = { path = "crates/mailculvert-http" }
 mailculvert-testkit = { path = "crates/mailculvert-testkit" }
 mailculvert-smtp = { path = "crates/mailculvert-smtp" }
+mailculvert-connectors = { path = "crates/mailculvert-connectors" }
 mailculvert-providers = { path = "crates/mailculvert-providers" }
 mailculvert-crypto = { path = "crates/mailculvert-crypto" }
 mailculvert-spool = { path = "crates/mailculvert-spool" }

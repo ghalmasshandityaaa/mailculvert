@@ -10,4 +10,5 @@ pub mod ports;
 pub mod render;
 pub mod runtime;
 mod schedule;
+pub mod sources;
 pub mod submit;

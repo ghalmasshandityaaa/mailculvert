@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mailculvert.dev/schemas/connector-message-v1.json",
+  "title": "Mailculvert connector message, version v1",
+  "description": "One message from a broker or a database table. It has either content or mime_base64. Where the source has headers or attributes, a document without both may stand in the attribute mailculvert-envelope, and the body of the source message is then raw MIME. A message never says which workspace, project or environment it belongs to: that is part of the source's configuration, and a message that tries is refused.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "sender", "recipients"],
+  "not": { "required": ["content", "mime_base64"] },
+  "properties": {
+    "version": { "const": "v1" },
+    "sender": {
+      "type": "string",
+      "description": "The envelope sender, or <> for none. With content it must be the address in content.from."
+    },
+    "recipients": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string" },
+      "description": "Everybody who gets the message. Whoever is not in content.to or content.cc is not named in it."
+    },
+    "class": {
+      "enum": ["otp", "authentication", "reset", "transactional", "notification", "marketing"],
+      "description": "Defaults to transactional, or to the only class that the source may use."
+    },
+    "send_at": { "type": "string", "format": "date-time" },
+    "expires_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "The default depends on the class."
+    },
+    "idempotency_key": {
+      "type": "string",
+      "pattern": "^[ -~]{1,255}$",
+      "description": "For a producer that may publish one message under two identities. The same key with the same message counts once within 24 hours; with another message it is refused. The source's own identity is always checked."
+    },
+    "content": { "$ref": "#/$defs/content" },
+    "mime_base64": {
+      "type": "string",
+      "contentEncoding": "base64",
+      "description": "A complete MIME message with CRLF line ends, in standard base64 with padding and without line breaks."
+    }
+  },
+  "$defs": {
+    "mailbox": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["address"],
+      "properties": {
+        "name": { "type": "string", "maxLength": 998 },
+        "address": { "type": "string" }
+      }
+    },
+    "mailboxes": { "type": "array", "items": { "$ref": "#/$defs/mailbox" } },
+    "content": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from", "subject"],
+      "anyOf": [{ "required": ["text"] }, { "required": ["html"] }],
+      "properties": {
+        "from": { "$ref": "#/$defs/mailbox" },
+        "reply_to": { "$ref": "#/$defs/mailboxes" },
+        "to": { "$ref": "#/$defs/mailboxes" },
+        "cc": { "$ref": "#/$defs/mailboxes" },
+        "subject": { "type": "string", "maxLength": 998 },
+        "text": { "type": "string" },
+        "html": { "type": "string" },
+        "headers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "value"],
+            "properties": {
+              "name": { "type": "string", "maxLength": 100 },
+              "value": { "type": "string", "maxLength": 998 }
+            }
+          }
+        }
+      }
+    }
+  },
+  "examples": [
+    {
+      "version": "v1",
+      "sender": "shop@example.com",
+      "recipients": ["ann@example.net", "archive@example.com"],
+      "class": "transactional",
+      "send_at": "2026-12-01T08:00:00Z",
+      "expires_at": "2099-12-02T08:00:00+01:00",
+      "idempotency_key": "order-1001-confirmation",
+      "content": {
+        "from": { "name": "Example Shop", "address": "shop@example.com" },
+        "reply_to": [{ "address": "help@example.com" }],
+        "to": [{ "name": "Ann", "address": "ann@example.net" }],
+        "cc": [],
+        "subject": "Your order 1001",
+        "text": "Thank you for your order.",
+        "html": "<p>Thank you for your order.</p>",
+        "headers": [{ "name": "X-Order", "value": "1001" }]
+      }
+    },
+    {
+      "version": "v1",
+      "sender": "shop@example.com",
+      "recipients": ["ann@example.net"],
+      "mime_base64": "RnJvbTogc2hvcEBleGFtcGxlLmNvbQ0KVG86IGFubkBleGFtcGxlLm5ldA0KU3ViamVjdDogSGVsbG8NCg0KSGVsbG8sIEFubi4NCg=="
+    },
+    {
+      "version": "v1",
+      "sender": "<>",
+      "recipients": ["ann@example.net"],
+      "class": "notification"
+    }
+  ]
+}
