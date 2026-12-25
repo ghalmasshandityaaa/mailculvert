@@ -1,0 +1,197 @@
+//! Reading messages, and the test message of the dashboard.
+
+use std::collections::BTreeSet;
+
+use mailculvert_domain::{
+    error::ErrorCode,
+    id::{AccountId, EventId, MessageId},
+    permission::{Principal, Scope},
+    routing::AccountKind,
+    state::AccountState,
+    submission::{EmailAddress, EnvelopeSender, Environment, MessageClass, Origin},
+    time::Timestamp,
+};
+use serde_json::json;
+
+use super::{
+    Administration, AttemptRecord, MessageCursor, MessageDetail, MessageFilter, MessageSummary,
+    TimelineEvent,
+};
+use crate::{
+    identity::{AuditEntry, Caller, FieldError, Proof, Reach, Refusal, right},
+    submit::{Envelope, Submitter},
+};
+
+const MAX_TEST_SIZE: u64 = 16 * 1024;
+
+pub struct TestDraft {
+    pub account: AccountId,
+    pub from: String,
+    pub to: String,
+}
+
+/// Whether this caller may see the addresses of a message that lies in `scope`.
+pub fn may_reveal(caller: &Caller, scope: Scope) -> bool {
+    caller.authorize(right::MessageReadSensitive, scope).is_ok()
+}
+
+impl Administration {
+    /// Newest first.
+    pub async fn messages(
+        &self,
+        reach: &Reach<'_, right::MessageRead>,
+        filter: &MessageFilter,
+        after: Option<MessageCursor>,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, Refusal> {
+        let messages = self.store.messages(reach.scopes(), filter, after, limit);
+        Ok(messages.await?)
+    }
+
+    pub async fn message(
+        &self,
+        reach: &Reach<'_, right::MessageRead>,
+        id: MessageId,
+    ) -> Result<MessageDetail, Refusal> {
+        let message = self.store.message(reach.scopes(), id).await?;
+        message.ok_or(ErrorCode::NotFound.into())
+    }
+
+    pub async fn timeline(
+        &self,
+        reach: &Reach<'_, right::MessageRead>,
+        id: MessageId,
+        after: Option<(Timestamp, EventId)>,
+        limit: u32,
+    ) -> Result<Vec<TimelineEvent>, Refusal> {
+        let timeline = self.store.timeline(reach.scopes(), id, after, limit);
+        timeline.await?.ok_or(ErrorCode::NotFound.into())
+    }
+
+    pub async fn attempts(
+        &self,
+        reach: &Reach<'_, right::MessageRead>,
+        id: MessageId,
+    ) -> Result<Vec<AttemptRecord>, Refusal> {
+        let attempts = self.store.attempts(reach.scopes(), id).await?;
+        attempts.ok_or(ErrorCode::NotFound.into())
+    }
+
+    /// Call it before showing the addresses of these messages.
+    pub async fn record_reveal(
+        &self,
+        caller: &Caller,
+        revealed: impl IntoIterator<Item = (MessageId, Scope)>,
+    ) -> Result<(), Refusal> {
+        let entries = revealed.into_iter().map(|(id, scope)| {
+            AuditEntry::by(
+                caller,
+                &*self.entropy,
+                scope,
+                "message.reveal",
+                id.to_string(),
+                (None, None),
+            )
+        });
+        let entries: Vec<_> = entries.collect();
+        if entries.is_empty() {
+            return Ok(());
+        }
+        Ok(self.store.record(entries).await?)
+    }
+
+    /// Checks a test message and records who asked for it. The caller then submits a short text
+    /// with the result; the origin pins it to the account.
+    pub async fn prepare_test(
+        &self,
+        proof: Proof<'_, right::MessageTest>,
+        draft: TestDraft,
+    ) -> Result<(Submitter, Envelope), Refusal> {
+        let caller = proof.caller();
+        let (Scope::Environment(tenant), Principal::User(user)) =
+            (proof.scope(), caller.principal())
+        else {
+            return Err(ErrorCode::ValidationFailed.into());
+        };
+        let account = self
+            .store
+            .usable_account(tenant.workspace, draft.account)
+            .await?
+            .ok_or(ErrorCode::NotFound)?;
+        let mut errors = Vec::new();
+        if account.state != AccountState::Enabled {
+            errors.push(FieldError::new(
+                "account_id",
+                "not_enabled",
+                "Enable the account first.",
+            ));
+        }
+        if account.kind == AccountKind::CaptureOnly && tenant.environment == Environment::Production
+        {
+            errors.push(FieldError::new(
+                "environment",
+                "capture_only",
+                "This account only captures mail and cannot be used in production.",
+            ));
+        }
+        let invalid = |path| FieldError::new(path, "invalid", "This is not a valid email address.");
+        let from = draft.from.trim().parse::<EmailAddress>();
+        let to = draft.to.trim().parse::<EmailAddress>();
+        if to.is_err() {
+            errors.push(invalid("to"));
+        }
+        let senders = account.senders.iter();
+        let senders = senders.filter(|(_, verified)| verified.is_some());
+        let senders: Vec<_> = senders.map(|(pattern, _)| pattern.clone()).collect();
+        let sender = from.map(EnvelopeSender::Mailbox);
+        match &sender {
+            Err(_) => errors.push(invalid("from")),
+            Ok(sender) if !senders.iter().any(|pattern| pattern.matches(sender)) => {
+                errors.push(FieldError::new(
+                    "from",
+                    "sender_not_authorized",
+                    "The account may not send from this address.",
+                ));
+            }
+            Ok(_) => {}
+        }
+        let (Ok(sender), Ok(to), true) = (sender, to, errors.is_empty()) else {
+            return Err(Refusal::Invalid(errors));
+        };
+
+        let audit = AuditEntry::by(
+            caller,
+            &*self.entropy,
+            proof.scope(),
+            "message.test",
+            account.id.to_string(),
+            (None, Some(json!({ "environment": tenant.environment }))),
+        );
+        self.store.record(vec![audit]).await?;
+        let submitter = Submitter {
+            tenant,
+            origin: Origin::Test {
+                user,
+                account: account.id,
+            },
+            senders,
+            null_sender: false,
+            classes: BTreeSet::from([MessageClass::Transactional]),
+            max_size: MAX_TEST_SIZE,
+            max_recipients: 1,
+        };
+        let envelope = Envelope {
+            request_id: caller.request(),
+            external_request_id: None,
+            smtp_session_id: None,
+            sender,
+            recipients: vec![to],
+            class: MessageClass::Transactional,
+            send_at: None,
+            expires_at: None,
+            idempotency_key: None,
+            synchronous: None,
+        };
+        Ok((submitter, envelope))
+    }
+}

@@ -1,0 +1,77 @@
+{
+ "sha256": {
+  "Type": "Notification",
+  "MessageId": "22b80b92-fdea-4c2c-8f9d-bdfb0c7bf324",
+  "TopicArn": "arn:aws:sns:us-east-1:123456789012:events",
+  "Message": "{\"eventType\": \"Bounce\", \"bounce\": {\"bounceType\": \"Permanent\", \"bounceSubType\": \"General\", \"bouncedRecipients\": [{\"emailAddress\": \"recipient@example.com\", \"action\": \"failed\", \"status\": \"5.1.1\", \"diagnosticCode\": \"smtp; 550 5.1.1 user unknown\"}], \"timestamp\": \"2017-08-05T00:41:02.669Z\", \"feedbackId\": \"01000157c44f053b-61b59c11-9236-11e6-8f96-7be8aexample-000000\", \"remoteMtaIp\": \"192.0.2.1\", \"reportingMTA\": \"dsn; mta.example.com\"}, \"mail\": {\"timestamp\": \"2017-08-05T00:40:02.012Z\", \"source\": \"Sender Name <sender@example.com>\", \"sourceArn\": \"arn:aws:ses:us-east-1:123456789012:identity/sender@example.com\", \"sendingAccountId\": \"123456789012\", \"messageId\": \"EXAMPLE7c191be45-e9aedb9a-02f9-4d12-a87d-dd0099a07f8a-000000\", \"destination\": [\"recipient@example.com\"], \"headersTruncated\": false, \"headers\": [{\"name\": \"From\", \"value\": \"Sender Name <sender@example.com>\"}, {\"name\": \"To\", \"value\": \"recipient@example.com\"}, {\"name\": \"Subject\", \"value\": \"Message sent from Amazon SES\"}, {\"name\": \"MIME-Version\", \"value\": \"1.0\"}, {\"name\": \"Content-Type\", \"value\": \"multipart/alternative; boundary=\\\"----=_Part_7307378_1629847660.1516840721503\\\"\"}], \"commonHeaders\": {\"from\": [\"Sender Name <sender@example.com>\"], \"to\": [\"recipient@example.com\"], \"messageId\": \"EXAMPLE7c191be45-e9aedb9a-02f9-4d12-a87d-dd0099a07f8a-000000\", \"subject\": \"Message sent from Amazon SES\"}, \"tags\": {\"ses:configuration-set\": [\"ConfigSet\"], \"ses:source-ip\": [\"192.0.2.0\"], \"ses:from-domain\": [\"example.com\"], \"ses:caller-identity\": [\"ses_user\"]}}}",
+  "Timestamp": "2026-12-25T11:59:00.000Z",
+  "SignatureVersion": "2",
+  "Signature": "J9KOS3MYd2jlHDwFm59spCTTV3geprqWAL1ISxpMIUOOGbNS0DPLuIKrcUiqyMj/u7bnYunZ5Y1d8LyiKZNf6xIcko6oRq1UeG3ld9XrH8wCnERaN0jscJu/Nazw5RvS/dxcIP6pi+nEyKuZDADuYt6cpg40TTv+utLQ5zuCBAi42xLiUl63YONlt2yuOlsDSMVFXKGXSFjY6jXWP3XT6uC4IrFyfnT34EPsyotMwOumwr0aZ6dtqI9J5W7bKRBjNTMlCFn4GkCPpr+BTwCIZxfcKiCKF7amsnogmtdC1q5B9syvWetxBU6o8urBe3OoOD0byPnOi9p9HCHq+Jnw7Q==",
+  "SigningCertURL": "https://sns.us-east-1.amazonaws.com/SimpleNotificationService-f3ecfb7224c7233fe7bb5f59f96de52f.pem"
+ },
+ "sha1": {
+  "Type": "Notification",
+  "MessageId": "22b80b92-fdea-4c2c-8f9d-bdfb0c7bf324",
+  "TopicArn": "arn:aws:sns:us-east-1:123456789012:events",
+  "Message": "{\"eventType\": \"Bounce\", \"bounce\": {\"bounceType\": \"Permanent\", \"bounceSubType\": \"General\", \"bouncedRecipients\": [{\"emailAddress\": \"recipient@example.com\", \"action\": \"failed\", \"status\": \"5.1.1\", \"diagnosticCode\": \"smtp; 550 5.1.1 user unknown\"}], \"timestamp\": \"2017-08-05T00:41:02.669Z\", \"feedbackId\": \"01000157c44f053b-61b59c11-9236-11e6-8f96-7be8aexample-000000\", \"remoteMtaIp\": \"192.0.2.1\", \"reportingMTA\": \"dsn; mta.example.com\"}, \"mail\": {\"timestamp\": \"2017-08-05T00:40:02.012Z\", \"source\": \"Sender Name <sender@example.com>\", \"sourceArn\": \"arn:aws:ses:us-east-1:123456789012:identity/sender@example.com\", \"sendingAccountId\": \"123456789012\", \"messageId\": \"EXAMPLE7c191be45-e9aedb9a-02f9-4d12-a87d-dd0099a07f8a-000000\", \"destination\": [\"recipient@example.com\"], \"headersTruncated\": false, \"headers\": [{\"name\": \"From\", \"value\": \"Sender Name <sender@example.com>\"}, {\"name\": \"To\", \"value\": \"recipient@example.com\"}, {\"name\": \"Subject\", \"value\": \"Message sent from Amazon SES\"}, {\"name\": \"MIME-Version\", \"value\": \"1.0\"}, {\"name\": \"Content-Type\", \"value\": \"multipart/alternative; boundary=\\\"----=_Part_7307378_1629847660.1516840721503\\\"\"}], \"commonHeaders\": {\"from\": [\"Sender Name <sender@example.com>\"], \"to\": [\"recipient@example.com\"], \"messageId\": \"EXAMPLE7c191be45-e9aedb9a-02f9-4d12-a87d-dd0099a07f8a-000000\", \"subject\": \"Message sent from Amazon SES\"}, \"tags\": {\"ses:configuration-set\": [\"ConfigSet\"], \"ses:source-ip\": [\"192.0.2.0\"], \"ses:from-domain\": [\"example.com\"], \"ses:caller-identity\": [\"ses_user\"]}}}",
+  "Timestamp": "2026-12-25T11:59:00.000Z",
+  "SignatureVersion": "1",
+  "Signature": "0qh53LiXGQsjbsbsTi2eat2Jtpd8r6j9Jh0sGgWdBHIgRPimqnYBg6bb5KZQ25kX1ZeyFSR2ddXwljXoWS0okqm023w5dr9uTnEuPkbek5pstbhFRDZ0Lt0KwsKt0XCvVtNy3fqVVuWsJ9uraZHUlVGqLa19Bp0nwAa8XqNJQ8tabNKTrEKvGNCNEvE/TYDfBYmuayqbUuheahJwjjHx743lV34GrDEC8hFcRiewbgrmD2VROX9wZmCHDkn5JH5PMb4my2TW+zE0YXoWxfsH1RDbB2kJrN8FISgc/3lGAaE928tYx512+QKlKDNq6fkPjxeT8oKaSzDilmcSZVqxhQ==",
+  "SigningCertURL": "https://sns.us-east-1.amazonaws.com/SimpleNotificationService-f3ecfb7224c7233fe7bb5f59f96de52f.pem"
+ },
+ "with_subject": {
+  "Type": "Notification",
+  "MessageId": "22b80b92-fdea-4c2c-8f9d-bdfb0c7bf324",
+  "TopicArn": "arn:aws:sns:us-east-1:123456789012:events",
+  "Message": "{\"eventType\": \"Bounce\", \"bounce\": {\"bounceType\": \"Permanent\", \"bounceSubType\": \"General\", \"bouncedRecipients\": [{\"emailAddress\": \"recipient@example.com\", \"action\": \"failed\", \"status\": \"5.1.1\", \"diagnosticCode\": \"smtp; 550 5.1.1 user unknown\"}], \"timestamp\": \"2017-08-05T00:41:02.669Z\", \"feedbackId\": \"01000157c44f053b-61b59c11-9236-11e6-8f96-7be8aexample-000000\", \"remoteMtaIp\": \"192.0.2.1\", \"reportingMTA\": \"dsn; mta.example.com\"}, \"mail\": {\"timestamp\": \"2017-08-05T00:40:02.012Z\", \"source\": \"Sender Name <sender@example.com>\", \"sourceArn\": \"arn:aws:ses:us-east-1:123456789012:identity/sender@example.com\", \"sendingAccountId\": \"123456789012\", \"messageId\": \"EXAMPLE7c191be45-e9aedb9a-02f9-4d12-a87d-dd0099a07f8a-000000\", \"destination\": [\"recipient@example.com\"], \"headersTruncated\": false, \"headers\": [{\"name\": \"From\", \"value\": \"Sender Name <sender@example.com>\"}, {\"name\": \"To\", \"value\": \"recipient@example.com\"}, {\"name\": \"Subject\", \"value\": \"Message sent from Amazon SES\"}, {\"name\": \"MIME-Version\", \"value\": \"1.0\"}, {\"name\": \"Content-Type\", \"value\": \"multipart/alternative; boundary=\\\"----=_Part_7307378_1629847660.1516840721503\\\"\"}], \"commonHeaders\": {\"from\": [\"Sender Name <sender@example.com>\"], \"to\": [\"recipient@example.com\"], \"messageId\": \"EXAMPLE7c191be45-e9aedb9a-02f9-4d12-a87d-dd0099a07f8a-000000\", \"subject\": \"Message sent from Amazon SES\"}, \"tags\": {\"ses:configuration-set\": [\"ConfigSet\"], \"ses:source-ip\": [\"192.0.2.0\"], \"ses:from-domain\": [\"example.com\"], \"ses:caller-identity\": [\"ses_user\"]}}}",
+  "Timestamp": "2026-12-25T11:59:00.000Z",
+  "Subject": "Amazon SES Email Event Notification",
+  "SignatureVersion": "2",
+  "Signature": "DXiG8yUkM/pe6xrZelRuclSUTjmK/GWjxbRcbZXZhOD/xFYDff33N5+PxjfozSZLotidmwoznmpGpnGVKWvKSn5eTLhufEhhly/rTdhndx891lV5JCqSYIF/j03xxowJXCVVzgqb3I8SdN155rS5hPw6xXjvn+CNfnTNzppNr+co0YA5Q9oEIHy/elzARNeddbBnd095KxvazLhzYKMJ6SEDLBJvKZ6Z64MlR4MJELX5TwwN+fnZG9IpyR2HHm603fwVK63xcqJi7ftfGOuqDpBgc2Y/ms5nGCsOHat8iBOhWWINbUr5/1EaF7NZwNwhdn+6KLlTgrx8NCTawDuxpg==",
+  "SigningCertURL": "https://sns.us-east-1.amazonaws.com/SimpleNotificationService-f3ecfb7224c7233fe7bb5f59f96de52f.pem"
+ },
+ "confirmation": {
+  "Type": "SubscriptionConfirmation",
+  "MessageId": "165545c9-2a5c-472c-8df2-7ff2be2b3b1b",
+  "Token": "2336412f37",
+  "TopicArn": "arn:aws:sns:us-east-1:123456789012:events",
+  "Message": "You have chosen to subscribe to the topic.",
+  "SubscribeURL": "https://sns.us-east-1.amazonaws.com/?Action=ConfirmSubscription&TopicArn=arn:aws:sns:us-east-1:123456789012:events&Token=2336412f37",
+  "Timestamp": "2026-12-25T11:59:00.000Z",
+  "SignatureVersion": "2",
+  "Signature": "1emn24SWJWW+jcmCYvATdYDddhTFUoThCfF+ljrgR83jH8OE0mDthc+fzEcb5quuL99i+iei5tz0T2Il/aCsYbW0NuwXEnjyUdywSqGhkCoSaH5IaDZOeaFp18bIgsqloRC5/9s8LDJs9X6YmXj2h8f+bXcF2rsNvkm0zLJWKpoyHkP5M02hOdwZFoNmPU9Vx9T8Lp1IWky0hRsWVMHVZTTClc0EVWwhqHTdPmN0ak9O7edyCfOS0HFrvyrVhOUXXeTgBTliDszqZasa4nkOMFNIcgrnL3/wlRukEqDiKfsrcFTP+niz/eh7Sgep74NoNMiyhz2v7vBAWcq18/s8cQ==",
+  "SigningCertURL": "https://sns.us-east-1.amazonaws.com/SimpleNotificationService-f3ecfb7224c7233fe7bb5f59f96de52f.pem"
+ },
+ "evil_confirmation": {
+  "Type": "SubscriptionConfirmation",
+  "MessageId": "165545c9-2a5c-472c-8df2-7ff2be2b3b1c",
+  "Token": "2336412f37",
+  "TopicArn": "arn:aws:sns:us-east-1:123456789012:events",
+  "Message": "x",
+  "SubscribeURL": "https://sns.us-east-1.amazonaws.com.evil.example/",
+  "Timestamp": "2026-12-25T11:59:00.000Z",
+  "SignatureVersion": "2",
+  "Signature": "HbefdBalTtYsR4b+xhFzVcg0Hof4bhgc5oquKFyWb6iNL49WBKqjjAzFnh9mziMEDTBsIjyFM3wZKY5fQA9SpfScxBwaGEFm9seeaAtbsI94brIpPnq6yBeOo+mTp9WkDKHPDMOJlOcxIl8bMBre8ShcvcNGO5+oDYI5Zy+v2GcdPkPmqwMDp501ZBzKQk4a40+XpkA+BsWbjBOD73P6Z86RJq8BamJ3c6c2XsPx27hBUyeQtyd9iBLiX2L5n0btoK9vFfZsOodFZmE/BzSY9mKlFbIRiJLI0I+eCSvzawsdfXvOqFBZtfK9UQFjV8a2W0o0Rk9D8i4U39BH11ZS/A==",
+  "SigningCertURL": "https://sns.us-east-1.amazonaws.com/SimpleNotificationService-f3ecfb7224c7233fe7bb5f59f96de52f.pem"
+ },
+ "old": {
+  "Type": "Notification",
+  "MessageId": "22b80b92-fdea-4c2c-8f9d-bdfb0c7bf324",
+  "TopicArn": "arn:aws:sns:us-east-1:123456789012:events",
+  "Message": "{\"eventType\": \"Bounce\", \"bounce\": {\"bounceType\": \"Permanent\", \"bounceSubType\": \"General\", \"bouncedRecipients\": [{\"emailAddress\": \"recipient@example.com\", \"action\": \"failed\", \"status\": \"5.1.1\", \"diagnosticCode\": \"smtp; 550 5.1.1 user unknown\"}], \"timestamp\": \"2017-08-05T00:41:02.669Z\", \"feedbackId\": \"01000157c44f053b-61b59c11-9236-11e6-8f96-7be8aexample-000000\", \"remoteMtaIp\": \"192.0.2.1\", \"reportingMTA\": \"dsn; mta.example.com\"}, \"mail\": {\"timestamp\": \"2017-08-05T00:40:02.012Z\", \"source\": \"Sender Name <sender@example.com>\", \"sourceArn\": \"arn:aws:ses:us-east-1:123456789012:identity/sender@example.com\", \"sendingAccountId\": \"123456789012\", \"messageId\": \"EXAMPLE7c191be45-e9aedb9a-02f9-4d12-a87d-dd0099a07f8a-000000\", \"destination\": [\"recipient@example.com\"], \"headersTruncated\": false, \"headers\": [{\"name\": \"From\", \"value\": \"Sender Name <sender@example.com>\"}, {\"name\": \"To\", \"value\": \"recipient@example.com\"}, {\"name\": \"Subject\", \"value\": \"Message sent from Amazon SES\"}, {\"name\": \"MIME-Version\", \"value\": \"1.0\"}, {\"name\": \"Content-Type\", \"value\": \"multipart/alternative; boundary=\\\"----=_Part_7307378_1629847660.1516840721503\\\"\"}], \"commonHeaders\": {\"from\": [\"Sender Name <sender@example.com>\"], \"to\": [\"recipient@example.com\"], \"messageId\": \"EXAMPLE7c191be45-e9aedb9a-02f9-4d12-a87d-dd0099a07f8a-000000\", \"subject\": \"Message sent from Amazon SES\"}, \"tags\": {\"ses:configuration-set\": [\"ConfigSet\"], \"ses:source-ip\": [\"192.0.2.0\"], \"ses:from-domain\": [\"example.com\"], \"ses:caller-identity\": [\"ses_user\"]}}}",
+  "Timestamp": "2026-12-25T09:59:00.000Z",
+  "SignatureVersion": "2",
+  "Signature": "D7FhPRljdePVwKV2C/mfbE7yV5L2C+BCSS2MNskns3B0u27TYbJ+Uh5k3uwEv8xxppmZMveH8YkGuILuKO2eOBSFLVeDnyOgZ1kMFY57aTNGuXiAYNiEhFOlIe3o2HHrGS3VEn1bUXz+BDWYqzJrtlFWPnPNFqw5SSiADK+pLMQytCCF6JaVFcAqSeVnsM1W5fhdRlInlb6AYOBwzZhyuSTNtPG15wmi3eNIiHL6RQpqtQGG4MgFD9m8Y/pbHTWEmmz9zGrSx5kB/AxIeJuZKxeqa4zCb4E1U/5M57U/wfTJxhNbFy7o39hCgxhPJHLLpztOLczeq99xyfVOD68bvQ==",
+  "SigningCertURL": "https://sns.us-east-1.amazonaws.com/SimpleNotificationService-f3ecfb7224c7233fe7bb5f59f96de52f.pem"
+ },
+ "future": {
+  "Type": "Notification",
+  "MessageId": "22b80b92-fdea-4c2c-8f9d-bdfb0c7bf324",
+  "TopicArn": "arn:aws:sns:us-east-1:123456789012:events",
+  "Message": "{\"eventType\": \"Bounce\", \"bounce\": {\"bounceType\": \"Permanent\", \"bounceSubType\": \"General\", \"bouncedRecipients\": [{\"emailAddress\": \"recipient@example.com\", \"action\": \"failed\", \"status\": \"5.1.1\", \"diagnosticCode\": \"smtp; 550 5.1.1 user unknown\"}], \"timestamp\": \"2017-08-05T00:41:02.669Z\", \"feedbackId\": \"01000157c44f053b-61b59c11-9236-11e6-8f96-7be8aexample-000000\", \"remoteMtaIp\": \"192.0.2.1\", \"reportingMTA\": \"dsn; mta.example.com\"}, \"mail\": {\"timestamp\": \"2017-08-05T00:40:02.012Z\", \"source\": \"Sender Name <sender@example.com>\", \"sourceArn\": \"arn:aws:ses:us-east-1:123456789012:identity/sender@example.com\", \"sendingAccountId\": \"123456789012\", \"messageId\": \"EXAMPLE7c191be45-e9aedb9a-02f9-4d12-a87d-dd0099a07f8a-000000\", \"destination\": [\"recipient@example.com\"], \"headersTruncated\": false, \"headers\": [{\"name\": \"From\", \"value\": \"Sender Name <sender@example.com>\"}, {\"name\": \"To\", \"value\": \"recipient@example.com\"}, {\"name\": \"Subject\", \"value\": \"Message sent from Amazon SES\"}, {\"name\": \"MIME-Version\", \"value\": \"1.0\"}, {\"name\": \"Content-Type\", \"value\": \"multipart/alternative; boundary=\\\"----=_Part_7307378_1629847660.1516840721503\\\"\"}], \"commonHeaders\": {\"from\": [\"Sender Name <sender@example.com>\"], \"to\": [\"recipient@example.com\"], \"messageId\": \"EXAMPLE7c191be45-e9aedb9a-02f9-4d12-a87d-dd0099a07f8a-000000\", \"subject\": \"Message sent from Amazon SES\"}, \"tags\": {\"ses:configuration-set\": [\"ConfigSet\"], \"ses:source-ip\": [\"192.0.2.0\"], \"ses:from-domain\": [\"example.com\"], \"ses:caller-identity\": [\"ses_user\"]}}}",
+  "Timestamp": "2026-12-25T12:06:00.000Z",
+  "SignatureVersion": "2",
+  "Signature": "h9V02BtMGMb257X55/OaMWXtBnUD8t2JK8QYGQ6v/bUK+OXmmLF3v82WoIbegx81cfY0Qd1Ei2YGv2fQC/hJ1aEOufnu7I4Qq/6NYbHadHcmbeg84/LI8hxhVpgmqHo+vCJiVIBoV9dYeUnjErsekADT9abhQk4jd+fSluT9ai/2H+3GtLrTneBIlxyeoUZc+GI9KNQQfZsUBtUS1hoebIB/fNQUHMFffm5sp+ErNfvFJNXE3QE8XaWyyVB8t5PydpPE3RISQhe8PFl2lsxDesQJKsqJZwTMs7vCZGxIDe61Nv5y/bkDEA3QoVrxNWamKtNGBg0HNiNL8i3Se3EGFQ==",
+  "SigningCertURL": "https://sns.us-east-1.amazonaws.com/SimpleNotificationService-f3ecfb7224c7233fe7bb5f59f96de52f.pem"
+ }
+}

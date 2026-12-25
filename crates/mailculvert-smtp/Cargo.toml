@@ -1,0 +1,38 @@
+[package]
+name = "mailculvert-smtp"
+description = "SMTP submission server and SMTP client of the Mailculvert email gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# For fuzz/ only.
+fuzzing = []
+
+[dependencies]
+mailculvert-app.workspace = true
+mailculvert-domain.workspace = true
+bytes.workspace = true
+ipnet.workspace = true
+jiff.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+smtp-proto.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+rcgen.workspace = true
+stats_alloc.workspace = true
+testcontainers.workspace = true
+tokio = { workspace = true, features = ["process", "test-util"] }
+
+[lints]
+workspace = true

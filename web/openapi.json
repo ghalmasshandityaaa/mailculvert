@@ -1,0 +1,3510 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Mailculvert",
+    "description": "Self-hosted transactional email gateway. Management under /api/v1 with a session cookie, mail submission under /v1 with a project API key.",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/api/v1/accounts": {
+      "get": {
+        "tags": [
+          "accounts"
+        ],
+        "operationId": "list",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_Account"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "accounts"
+        ],
+        "summary": "Creates a draft. It carries mail only after a passed test and after it is enabled.",
+        "operationId": "create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateAccount"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Account"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/accounts/{id}/state": {
+      "post": {
+        "tags": [
+          "accounts"
+        ],
+        "summary": "`If-Match` with the version is optional here and refused with 412 when it is old.",
+        "operationId": "change_state",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeAccountState"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Account"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/accounts/{id}/test": {
+      "post": {
+        "tags": [
+          "accounts"
+        ],
+        "summary": "Checks destination, encryption and sign-in. Sends no mail.",
+        "operationId": "test",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountTest"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/credentials": {
+      "get": {
+        "tags": [
+          "credentials"
+        ],
+        "operationId": "list",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "environment",
+            "in": "query",
+            "description": "Only together with `project_id`.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Environment"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_Credential"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "credentials"
+        ],
+        "summary": "Issues an API key or an SMTP credential. The answer is the only place where the secret appears.",
+        "operationId": "create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateCredential"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedCredential"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/credentials/{id}": {
+      "delete": {
+        "tags": [
+          "credentials"
+        ],
+        "summary": "Takes effect with the next sign-in or request that uses the credential.",
+        "operationId": "revoke",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/events": {
+      "get": {
+        "tags": [
+          "events"
+        ],
+        "summary": "Says what changed in the caller's scopes: `message.changed`, `queue.changed`, `account.changed`.\n`resync` means that events were lost and everything should be loaded again.",
+        "operationId": "events",
+        "parameters": [
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/messages": {
+      "get": {
+        "tags": [
+          "messages"
+        ],
+        "summary": "Newest first.",
+        "operationId": "list",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "environment",
+            "in": "query",
+            "description": "Only together with `project_id`.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Environment"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/MessageState"
+            }
+          },
+          {
+            "name": "class",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/MessageClass"
+            }
+          },
+          {
+            "name": "account_id",
+            "in": "query",
+            "description": "Messages with an attempt through this account.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Accepted at or after this time.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Accepted before this time.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "A complete message, submission, request or upstream identifier.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "recipient",
+            "in": "query",
+            "description": "A complete recipient address.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_MessageSummary"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/messages/test": {
+      "post": {
+        "tags": [
+          "messages"
+        ],
+        "summary": "Sends one short message through exactly this account.",
+        "operationId": "send_test",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendTest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubmissionResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/messages/{id}": {
+      "get": {
+        "tags": [
+          "messages"
+        ],
+        "operationId": "read",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "reveal",
+            "in": "query",
+            "description": "Shows complete addresses if the caller holds `message.read_sensitive`. Audited.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/messages/{id}/attempts": {
+      "get": {
+        "tags": [
+          "messages"
+        ],
+        "summary": "Oldest first, all on one page: a policy limits how many there can be.",
+        "operationId": "attempts",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_Attempt"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/messages/{id}/timeline": {
+      "get": {
+        "tags": [
+          "messages"
+        ],
+        "summary": "Oldest first.",
+        "operationId": "timeline",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_TimelineEvent"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "This document.",
+        "operationId": "description",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "The projects in which the caller has any grant.",
+        "operationId": "projects",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_Project"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/providers": {
+      "get": {
+        "tags": [
+          "accounts"
+        ],
+        "summary": "What can be configured for each kind of provider.",
+        "operationId": "providers",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_ProviderManifest"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/session": {
+      "get": {
+        "tags": [
+          "session"
+        ],
+        "summary": "The current session, with the CSRF token.",
+        "operationId": "read_session",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "session"
+        ],
+        "summary": "Signs in with a password. Every cause of a refusal gives the same answer.",
+        "operationId": "sign_in",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "session"
+        ],
+        "operationId": "sign_out",
+        "responses": {
+          "204": {},
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/session/verify": {
+      "post": {
+        "tags": [
+          "session"
+        ],
+        "summary": "Confirms the password again, for actions that need a recent verification.",
+        "operationId": "verify",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VerifyPassword"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/setup": {
+      "get": {
+        "tags": [
+          "setup"
+        ],
+        "summary": "How far the installation is. Without a session only `needs_admin` or `complete`.",
+        "operationId": "setup_state",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Setup"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/setup/admin": {
+      "post": {
+        "tags": [
+          "setup"
+        ],
+        "summary": "Creates the first administrator and signs in.",
+        "operationId": "create_administrator",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateAdministrator"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Answers while the process runs.",
+        "operationId": "healthz",
+        "responses": {
+          "200": {}
+        }
+      }
+    },
+    "/readyz": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "An installation that is healthy but not configured is ready, only not for live traffic.",
+        "operationId": "readyz",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Readiness"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Readiness"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/messages": {
+      "post": {
+        "tags": [
+          "submission"
+        ],
+        "summary": "Accepts one message, as JSON or as raw MIME.",
+        "description": "Raw MIME has the content type `message/rfc822` and its envelope in `X-Envelope-From` and\n`X-Envelope-To`; it is stored while it arrives. A repeated `Idempotency-Key` returns the first result.",
+        "operationId": "submit",
+        "parameters": [
+          {
+            "name": "class",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/MessageClass"
+            }
+          },
+          {
+            "name": "send_at",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "expires_at",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "X-Envelope-From",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "X-Envelope-To",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StructuredMessage"
+              }
+            },
+            "message/rfc822": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Synchronous mode: accepted for every recipient",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubmissionResult"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Stored; delivery follows",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubmissionResult"
+                }
+              }
+            }
+          },
+          "207": {
+            "description": "Synchronous mode: not accepted for everybody",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubmissionResult"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/v1/messages/batch": {
+      "post": {
+        "tags": [
+          "submission"
+        ],
+        "summary": "Accepts up to 100 messages, each on its own.",
+        "description": "One that fails does not stop the others. With an `Idempotency-Key`, a repeated batch returns the\nfirst result of every message that was accepted.",
+        "operationId": "submit_batch",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Batch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "All were stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchResult"
+                }
+              }
+            }
+          },
+          "207": {
+            "description": "See the status of each message",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchResult"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
+    "/v1/messages/{id}": {
+      "get": {
+        "tags": [
+          "submission"
+        ],
+        "summary": "The state of a message that was submitted to the key's project environment.",
+        "operationId": "status",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Account": {
+        "type": "object",
+        "required": [
+          "id",
+          "workspace_id",
+          "provider",
+          "name",
+          "state",
+          "health",
+          "breaker",
+          "settings",
+          "secrets_set",
+          "senders",
+          "max_concurrency",
+          "capture_only",
+          "version",
+          "blocked_reasons"
+        ],
+        "properties": {
+          "blocked_reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "breaker": {
+            "$ref": "#/components/schemas/BreakerState"
+          },
+          "capture_only": {
+            "type": "boolean"
+          },
+          "health": {
+            "$ref": "#/components/schemas/AccountHealth"
+          },
+          "id": {
+            "type": "string"
+          },
+          "max_concurrency": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "secrets_set": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names of the secrets that are stored. Their values are never returned."
+          },
+          "senders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountSender"
+            }
+          },
+          "settings": {
+            "type": "object",
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "state": {
+            "$ref": "#/components/schemas/AccountState"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "workspace_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Null for an account shared by the instance."
+          }
+        }
+      },
+      "AccountHealth": {
+        "type": "string",
+        "enum": [
+          "healthy",
+          "degraded",
+          "unhealthy"
+        ]
+      },
+      "AccountScore": {
+        "type": "object",
+        "required": [
+          "account_id",
+          "score"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "score": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "AccountSender": {
+        "type": "object",
+        "required": [
+          "pattern",
+          "verified_at"
+        ],
+        "properties": {
+          "pattern": {
+            "type": "string"
+          },
+          "verified_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "AccountState": {
+        "type": "string",
+        "enum": [
+          "draft",
+          "tested",
+          "enabled",
+          "draining",
+          "disabled"
+        ]
+      },
+      "AccountTest": {
+        "type": "object",
+        "required": [
+          "ok",
+          "steps"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountTestStep"
+            }
+          }
+        }
+      },
+      "AccountTestStep": {
+        "type": "object",
+        "required": [
+          "name",
+          "status",
+          "detail",
+          "duration_ms"
+        ],
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "duration_ms": {
+            "type": "number",
+            "format": "double"
+          },
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/StepStatus"
+          }
+        }
+      },
+      "Attempt": {
+        "type": "object",
+        "required": [
+          "id",
+          "ordinal",
+          "account_id",
+          "account_name",
+          "phase",
+          "outcome",
+          "upstream_id",
+          "smtp_code",
+          "enhanced_code",
+          "error",
+          "started_at",
+          "finished_at",
+          "policy_id",
+          "policy_version",
+          "decision"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "account_name": {
+            "type": "string"
+          },
+          "decision": {
+            "$ref": "#/components/schemas/RoutingDecision"
+          },
+          "enhanced_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "ordinal": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "outcome": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "phase": {
+            "type": "string"
+          },
+          "policy_id": {
+            "type": "string"
+          },
+          "policy_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "smtp_code": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "upstream_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "Batch": {
+        "type": "object",
+        "required": [
+          "messages"
+        ],
+        "properties": {
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StructuredMessage"
+            },
+            "maxItems": 100,
+            "minItems": 1
+          }
+        },
+        "additionalProperties": false
+      },
+      "BatchItem": {
+        "type": "object",
+        "required": [
+          "status",
+          "result",
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Problem"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "result": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SubmissionResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "description": "What the message alone would have got.",
+            "minimum": 0
+          }
+        }
+      },
+      "BatchResult": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BatchItem"
+            },
+            "description": "In the order of the request."
+          }
+        }
+      },
+      "BreakerState": {
+        "type": "string",
+        "enum": [
+          "closed",
+          "open",
+          "half_open"
+        ]
+      },
+      "ChangeAccountState": {
+        "type": "object",
+        "required": [
+          "state",
+          "acknowledge_last_account"
+        ],
+        "properties": {
+          "acknowledge_last_account": {
+            "type": "boolean",
+            "description": "Needed to stop the last account that can send."
+          },
+          "state": {
+            "$ref": "#/components/schemas/AccountState",
+            "description": "`enabled`, `draining` or `disabled`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "Check": {
+        "type": "object",
+        "required": [
+          "name",
+          "status",
+          "detail"
+        ],
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CheckStatus"
+          }
+        }
+      },
+      "CheckStatus": {
+        "type": "string",
+        "enum": [
+          "passed",
+          "pending",
+          "failed"
+        ]
+      },
+      "CreateAccount": {
+        "type": "object",
+        "required": [
+          "provider",
+          "name",
+          "settings",
+          "secrets",
+          "senders",
+          "max_concurrency",
+          "allow_internal_destination"
+        ],
+        "properties": {
+          "allow_internal_destination": {
+            "type": "boolean",
+            "description": "Lets exactly this host and port be a private address. Needs `settings.manage`."
+          },
+          "max_concurrency": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "secrets": {
+            "type": "object",
+            "description": "By field name. Never returned.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "senders": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Addresses, or domains written as `@example.com`."
+          },
+          "settings": {
+            "type": "object",
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "workspace_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Null for an account that the whole instance shares."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CreateAdministrator": {
+        "type": "object",
+        "required": [
+          "code",
+          "email",
+          "display_name",
+          "password"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "From `mailculvert setup-code`."
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "email": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string",
+            "description": "At least 12 characters."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CreateCredential": {
+        "type": "object",
+        "required": [
+          "project_id",
+          "environment",
+          "kind",
+          "name",
+          "allowed_senders",
+          "allowed_classes",
+          "allowed_networks",
+          "delivery_mode"
+        ],
+        "properties": {
+          "allowed_classes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MessageClass"
+            },
+            "description": "`otp`, `authentication` and `reset` need `class.high_priority`."
+          },
+          "allowed_networks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Addresses or ranges such as `192.0.2.0/24`. Everywhere when empty."
+          },
+          "allowed_senders": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Addresses, or domains written as `@example.com`."
+          },
+          "delivery_mode": {
+            "$ref": "#/components/schemas/DeliveryMode"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/Environment"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/CredentialKind"
+          },
+          "name": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Credential": {
+        "type": "object",
+        "required": [
+          "id",
+          "project_id",
+          "environment",
+          "kind",
+          "name",
+          "username",
+          "allowed_senders",
+          "allowed_classes",
+          "allowed_networks",
+          "created_at",
+          "expires_at",
+          "revoked_at"
+        ],
+        "properties": {
+          "allowed_classes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MessageClass"
+            }
+          },
+          "allowed_networks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "allowed_senders": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/Environment"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/CredentialKind"
+          },
+          "name": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "revoked_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username": {
+            "type": "string",
+            "description": "The public half: the SMTP username."
+          }
+        }
+      },
+      "CredentialKind": {
+        "type": "string",
+        "enum": [
+          "api",
+          "smtp"
+        ]
+      },
+      "DeliveredRecipient": {
+        "type": "object",
+        "required": [
+          "id",
+          "state",
+          "smtp_code",
+          "enhanced_code"
+        ],
+        "properties": {
+          "enhanced_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "smtp_code": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "state": {
+            "$ref": "#/components/schemas/RecipientState"
+          }
+        }
+      },
+      "DeliveryMode": {
+        "type": "string",
+        "enum": [
+          "durable",
+          "synchronous"
+        ]
+      },
+      "DeliveryReport": {
+        "type": "object",
+        "required": [
+          "verdict",
+          "recipients"
+        ],
+        "properties": {
+          "recipients": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DeliveredRecipient"
+            },
+            "description": "In the order of the request; a repeated address appears once."
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/DeliveryVerdict"
+          }
+        }
+      },
+      "DeliveryVerdict": {
+        "type": "string",
+        "enum": [
+          "sent",
+          "partial",
+          "rejected",
+          "uncertain"
+        ]
+      },
+      "Environment": {
+        "type": "string",
+        "enum": [
+          "production",
+          "staging",
+          "development"
+        ]
+      },
+      "ExcludedAccount": {
+        "type": "object",
+        "required": [
+          "account_id",
+          "reason"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
+      "HeaderField": {
+        "type": "object",
+        "required": [
+          "name",
+          "value"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "IssuedCredential": {
+        "type": "object",
+        "required": [
+          "credential",
+          "username",
+          "secret",
+          "smtp_endpoint"
+        ],
+        "properties": {
+          "credential": {
+            "$ref": "#/components/schemas/Credential"
+          },
+          "secret": {
+            "type": "string",
+            "description": "Shown here once and never again."
+          },
+          "smtp_endpoint": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SmtpEndpoint",
+                "description": "Null for an API key."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "username": {
+            "type": "string"
+          }
+        }
+      },
+      "Mailbox": {
+        "type": "object",
+        "required": [
+          "address"
+        ],
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "Message": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/MessageSummary"
+          },
+          {
+            "type": "object",
+            "required": [
+              "recipients",
+              "request_id",
+              "external_message_id"
+            ],
+            "properties": {
+              "external_message_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "recipients": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Recipient"
+                }
+              },
+              "request_id": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "MessageClass": {
+        "type": "string",
+        "enum": [
+          "otp",
+          "authentication",
+          "reset",
+          "transactional",
+          "notification",
+          "marketing"
+        ]
+      },
+      "MessageState": {
+        "type": "string",
+        "enum": [
+          "queued",
+          "sending",
+          "deferred",
+          "provider_accepted",
+          "delivered",
+          "bounced",
+          "complained",
+          "rejected",
+          "suppressed",
+          "unknown",
+          "expired",
+          "cancelled",
+          "dead",
+          "partial",
+          "failed"
+        ]
+      },
+      "MessageSummary": {
+        "type": "object",
+        "required": [
+          "id",
+          "submission_id",
+          "parent_message_id",
+          "project_id",
+          "environment",
+          "class",
+          "state",
+          "ingress",
+          "sender",
+          "recipients_preview",
+          "recipient_count",
+          "size_bytes",
+          "created_at",
+          "expires_at",
+          "finished_at",
+          "sensitive"
+        ],
+        "properties": {
+          "class": {
+            "$ref": "#/components/schemas/MessageClass"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/Environment"
+          },
+          "expires_at": {
+            "type": "string"
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "ingress": {
+            "type": "string"
+          },
+          "parent_message_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "recipient_count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "recipients_preview": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sender": {
+            "type": "string",
+            "description": "Empty for the null sender."
+          },
+          "sensitive": {
+            "type": "boolean",
+            "description": "Whether the addresses are complete."
+          },
+          "size_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "state": {
+            "$ref": "#/components/schemas/MessageState"
+          },
+          "submission_id": {
+            "type": "string"
+          }
+        }
+      },
+      "Page_Account": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "workspace_id",
+                "provider",
+                "name",
+                "state",
+                "health",
+                "breaker",
+                "settings",
+                "secrets_set",
+                "senders",
+                "max_concurrency",
+                "capture_only",
+                "version",
+                "blocked_reasons"
+              ],
+              "properties": {
+                "blocked_reasons": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "breaker": {
+                  "$ref": "#/components/schemas/BreakerState"
+                },
+                "capture_only": {
+                  "type": "boolean"
+                },
+                "health": {
+                  "$ref": "#/components/schemas/AccountHealth"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "max_concurrency": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "name": {
+                  "type": "string"
+                },
+                "provider": {
+                  "type": "string"
+                },
+                "secrets_set": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Names of the secrets that are stored. Their values are never returned."
+                },
+                "senders": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AccountSender"
+                  }
+                },
+                "settings": {
+                  "type": "object",
+                  "additionalProperties": {},
+                  "propertyNames": {
+                    "type": "string"
+                  }
+                },
+                "state": {
+                  "$ref": "#/components/schemas/AccountState"
+                },
+                "version": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "workspace_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Null for an account shared by the instance."
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
+      "Page_Attempt": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "ordinal",
+                "account_id",
+                "account_name",
+                "phase",
+                "outcome",
+                "upstream_id",
+                "smtp_code",
+                "enhanced_code",
+                "error",
+                "started_at",
+                "finished_at",
+                "policy_id",
+                "policy_version",
+                "decision"
+              ],
+              "properties": {
+                "account_id": {
+                  "type": "string"
+                },
+                "account_name": {
+                  "type": "string"
+                },
+                "decision": {
+                  "$ref": "#/components/schemas/RoutingDecision"
+                },
+                "enhanced_code": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "finished_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "ordinal": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "outcome": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "phase": {
+                  "type": "string"
+                },
+                "policy_id": {
+                  "type": "string"
+                },
+                "policy_version": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "smtp_code": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "started_at": {
+                  "type": "string"
+                },
+                "upstream_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
+      "Page_Credential": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "project_id",
+                "environment",
+                "kind",
+                "name",
+                "username",
+                "allowed_senders",
+                "allowed_classes",
+                "allowed_networks",
+                "created_at",
+                "expires_at",
+                "revoked_at"
+              ],
+              "properties": {
+                "allowed_classes": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MessageClass"
+                  }
+                },
+                "allowed_networks": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "allowed_senders": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "created_at": {
+                  "type": "string"
+                },
+                "environment": {
+                  "$ref": "#/components/schemas/Environment"
+                },
+                "expires_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "$ref": "#/components/schemas/CredentialKind"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "project_id": {
+                  "type": "string"
+                },
+                "revoked_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "username": {
+                  "type": "string",
+                  "description": "The public half: the SMTP username."
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
+      "Page_MessageSummary": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "submission_id",
+                "parent_message_id",
+                "project_id",
+                "environment",
+                "class",
+                "state",
+                "ingress",
+                "sender",
+                "recipients_preview",
+                "recipient_count",
+                "size_bytes",
+                "created_at",
+                "expires_at",
+                "finished_at",
+                "sensitive"
+              ],
+              "properties": {
+                "class": {
+                  "$ref": "#/components/schemas/MessageClass"
+                },
+                "created_at": {
+                  "type": "string"
+                },
+                "environment": {
+                  "$ref": "#/components/schemas/Environment"
+                },
+                "expires_at": {
+                  "type": "string"
+                },
+                "finished_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "ingress": {
+                  "type": "string"
+                },
+                "parent_message_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "project_id": {
+                  "type": "string"
+                },
+                "recipient_count": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "recipients_preview": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "sender": {
+                  "type": "string",
+                  "description": "Empty for the null sender."
+                },
+                "sensitive": {
+                  "type": "boolean",
+                  "description": "Whether the addresses are complete."
+                },
+                "size_bytes": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "state": {
+                  "$ref": "#/components/schemas/MessageState"
+                },
+                "submission_id": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
+      "Page_Project": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "workspace_id",
+                "name",
+                "environments"
+              ],
+              "properties": {
+                "environments": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Environment"
+                  }
+                },
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
+      "Page_ProviderManifest": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "kind",
+                "name",
+                "transports",
+                "fields",
+                "capture_only",
+                "verification"
+              ],
+              "properties": {
+                "capture_only": {
+                  "type": "boolean"
+                },
+                "fields": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ProviderField"
+                  }
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "transports": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "verification": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
+      "Page_TimelineEvent": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "at",
+                "kind",
+                "recipient_id",
+                "attempt_id",
+                "summary",
+                "detail"
+              ],
+              "properties": {
+                "at": {
+                  "type": "string"
+                },
+                "attempt_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "detail": {
+                  "type": "object",
+                  "additionalProperties": {},
+                  "propertyNames": {
+                    "type": "string"
+                  }
+                },
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "recipient_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "summary": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "description": "An RFC 9457 problem.",
+        "required": [
+          "type",
+          "title",
+          "status",
+          "code",
+          "detail",
+          "request_id",
+          "retryable",
+          "errors"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Stable, for programs."
+          },
+          "detail": {
+            "type": "string",
+            "description": "For people."
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProblemField"
+            }
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "retryable": {
+            "type": "boolean",
+            "description": "Whether the same request can succeed later."
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        }
+      },
+      "ProblemField": {
+        "type": "object",
+        "required": [
+          "path",
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "Project": {
+        "type": "object",
+        "required": [
+          "id",
+          "workspace_id",
+          "name",
+          "environments"
+        ],
+        "properties": {
+          "environments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Environment"
+            }
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        }
+      },
+      "ProviderField": {
+        "type": "object",
+        "required": [
+          "name",
+          "label",
+          "kind",
+          "required",
+          "secret",
+          "transport",
+          "options"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/ProviderFieldKind"
+          },
+          "label": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProviderOption"
+            }
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "secret": {
+            "type": "boolean",
+            "description": "Send it in `secrets`, not in `settings`."
+          },
+          "transport": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The choice of the field `transport` that this one exists for. Null for every choice."
+          }
+        }
+      },
+      "ProviderFieldKind": {
+        "type": "string",
+        "enum": [
+          "text",
+          "number",
+          "select"
+        ]
+      },
+      "ProviderManifest": {
+        "type": "object",
+        "required": [
+          "kind",
+          "name",
+          "transports",
+          "fields",
+          "capture_only",
+          "verification"
+        ],
+        "properties": {
+          "capture_only": {
+            "type": "boolean"
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProviderField"
+            }
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "transports": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "verification": {
+            "type": "string"
+          }
+        }
+      },
+      "ProviderOption": {
+        "type": "object",
+        "required": [
+          "value",
+          "label"
+        ],
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        }
+      },
+      "Readiness": {
+        "type": "object",
+        "required": [
+          "ready",
+          "live_traffic_ready",
+          "checks"
+        ],
+        "properties": {
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Check"
+            }
+          },
+          "live_traffic_ready": {
+            "type": "boolean",
+            "description": "Mail that is accepted now can reach real recipients."
+          },
+          "ready": {
+            "type": "boolean",
+            "description": "The process can do its work."
+          }
+        }
+      },
+      "Recipient": {
+        "type": "object",
+        "required": [
+          "id",
+          "address",
+          "state",
+          "reason",
+          "smtp_code",
+          "enhanced_code",
+          "updated_at"
+        ],
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "enhanced_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "smtp_code": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "state": {
+            "$ref": "#/components/schemas/RecipientState"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        }
+      },
+      "RecipientState": {
+        "type": "string",
+        "enum": [
+          "queued",
+          "sending",
+          "deferred",
+          "provider_accepted",
+          "delivered",
+          "bounced",
+          "complained",
+          "rejected",
+          "suppressed",
+          "unknown",
+          "expired",
+          "cancelled",
+          "dead"
+        ]
+      },
+      "RoutingDecision": {
+        "type": "object",
+        "required": [
+          "path",
+          "strategy",
+          "excluded",
+          "fallback",
+          "scores"
+        ],
+        "properties": {
+          "excluded": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExcludedAccount"
+            }
+          },
+          "fallback": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Accounts that would be tried next."
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Pools from the outermost to the one that holds the account."
+          },
+          "scores": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountScore"
+            }
+          },
+          "strategy": {
+            "type": "string"
+          }
+        }
+      },
+      "SendTest": {
+        "type": "object",
+        "required": [
+          "project_id",
+          "environment",
+          "account_id",
+          "from",
+          "to"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/Environment"
+          },
+          "from": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Session": {
+        "type": "object",
+        "required": [
+          "user",
+          "csrf_token",
+          "verified_at",
+          "grants"
+        ],
+        "properties": {
+          "csrf_token": {
+            "type": "string",
+            "description": "Send it back as `X-CSRF-Token` with every request that changes something."
+          },
+          "grants": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionGrant"
+            },
+            "description": "Only those in force."
+          },
+          "user": {
+            "$ref": "#/components/schemas/User"
+          },
+          "verified_at": {
+            "type": "string"
+          }
+        }
+      },
+      "SessionGrant": {
+        "type": "object",
+        "required": [
+          "role",
+          "scope",
+          "permissions",
+          "expires_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "role": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "object",
+            "description": "Empty for the whole instance; otherwise `workspace_id`, `project_id`, `environment` and\n`resource_id`, as far as they narrow the grant.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Setup": {
+        "type": "object",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "$ref": "#/components/schemas/SetupState"
+          }
+        }
+      },
+      "SetupState": {
+        "type": "string",
+        "enum": [
+          "needs_admin",
+          "needs_account",
+          "needs_credential",
+          "needs_test",
+          "complete"
+        ]
+      },
+      "SignIn": {
+        "type": "object",
+        "required": [
+          "email",
+          "password"
+        ],
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SmtpEndpoint": {
+        "type": "object",
+        "description": "The addresses that clients should use. Docker may map the ports to others.",
+        "required": [
+          "host",
+          "starttls_port",
+          "tls_port"
+        ],
+        "properties": {
+          "host": {
+            "type": "string"
+          },
+          "starttls_port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "tls_port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "StepStatus": {
+        "type": "string",
+        "enum": [
+          "passed",
+          "failed",
+          "skipped"
+        ]
+      },
+      "StructuredMessage": {
+        "type": "object",
+        "description": "The envelope is taken from `from`, `to`, `cc` and `bcc`. For attachments send raw MIME.",
+        "required": [
+          "from",
+          "subject"
+        ],
+        "properties": {
+          "bcc": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Mailbox"
+            },
+            "description": "Gets the message, but is not named in it."
+          },
+          "cc": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Mailbox"
+            }
+          },
+          "class": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MessageClass",
+                "description": "Defaults to `transactional`, or to the only class of the key."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from": {
+            "$ref": "#/components/schemas/Mailbox"
+          },
+          "headers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HeaderField"
+            }
+          },
+          "html": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reply_to": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Mailbox"
+            }
+          },
+          "send_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "type": "string"
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Mailbox"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "SubmissionResult": {
+        "type": "object",
+        "required": [
+          "submission_id",
+          "message_id",
+          "delivery"
+        ],
+        "properties": {
+          "delivery": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryReport",
+                "description": "Only in synchronous mode, and not when an idempotency key was repeated."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "submission_id": {
+            "type": "string"
+          }
+        }
+      },
+      "TimelineEvent": {
+        "type": "object",
+        "required": [
+          "id",
+          "at",
+          "kind",
+          "recipient_id",
+          "attempt_id",
+          "summary",
+          "detail"
+        ],
+        "properties": {
+          "at": {
+            "type": "string"
+          },
+          "attempt_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "detail": {
+            "type": "object",
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "recipient_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "type": "string"
+          }
+        }
+      },
+      "User": {
+        "type": "object",
+        "required": [
+          "id",
+          "email",
+          "display_name"
+        ],
+        "properties": {
+          "display_name": {
+            "type": "string"
+          },
+          "email": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          }
+        }
+      },
+      "VerifyPassword": {
+        "type": "object",
+        "required": [
+          "password"
+        ],
+        "properties": {
+          "password": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "securitySchemes": {
+      "api_key": {
+        "type": "http",
+        "scheme": "bearer"
+      },
+      "session": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "mc_session"
+      }
+    }
+  }
+}

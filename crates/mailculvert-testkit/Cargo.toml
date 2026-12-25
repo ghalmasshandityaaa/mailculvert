@@ -1,0 +1,17 @@
+[package]
+name = "mailculvert-testkit"
+description = "In-memory stores, clock, entropy and scripted transports for Mailculvert tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mailculvert-app.workspace = true
+mailculvert-domain.workspace = true
+bytes.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

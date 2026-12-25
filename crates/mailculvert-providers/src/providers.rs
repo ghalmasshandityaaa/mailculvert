@@ -1,0 +1,378 @@
+//! The provider kinds of this build and the transports of their accounts. The form fields of each
+//! kind are in `mailculvert_app::admin::PROVIDERS`; docs/provider-guide.md says how to add one.
+
+// The providers that are added next use the rest of the shared parts. Remove each `allow` when
+// nothing needs it any more.
+#[allow(dead_code)]
+mod api;
+mod aws;
+#[cfg(test)]
+mod conformance;
+mod content;
+#[allow(dead_code)]
+mod oauth;
+mod resend;
+mod ses;
+mod smtp;
+mod sns;
+#[cfg(test)]
+mod tests;
+#[allow(dead_code)]
+mod vendor;
+#[allow(dead_code)]
+mod webhook;
+
+use std::{
+    collections::BTreeMap,
+    num::{NonZeroU32, NonZeroUsize},
+    sync::Arc,
+};
+
+use mailculvert_app::{
+    ports::{BoxFuture, Clock, StoreError, Transport, TransportKind},
+    runtime::{Manifest, Providers},
+};
+use mailculvert_domain::{
+    error::{DomainError, ErrorCode},
+    id::AccountId,
+    quota::{Charge, ChargeBasis, ChargingRule, Provider},
+    routing::Feature,
+    submission::DomainName,
+};
+use rustls::pki_types::CertificateDer;
+use serde_json::{Map, Value};
+use tokio::sync::OnceCell;
+use zeroize::Zeroizing;
+
+pub use webhook::{
+    BounceClass, EventKind, Events, MAX_WEBHOOK_BODY, WebhookCall, WebhookEvent, WebhookRefusal,
+};
+
+use crate::{egress::Egress, http::HttpClient};
+use sns::Sns;
+use webhook::Webhook;
+
+/// One line per provider.
+const KINDS: &[Kind] = &[smtp::KIND, smtp::MAILPIT, ses::KIND, resend::KIND];
+
+/// What the store holds for one account. Deliberately without `Debug`.
+#[derive(Clone)]
+pub struct StoredAccount {
+    pub provider: Provider,
+    pub settings: Map<String, Value>,
+    pub secrets: Vec<(String, Zeroizing<String>)>,
+    pub max_connections: NonZeroUsize,
+}
+
+/// Which secret field of which account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SecretUpdate {
+    pub account: AccountId,
+    /// The change does not count as a new version, or it would replace the running transport.
+    pub version: i64,
+    pub field: &'static str,
+}
+
+pub trait AccountSource: Send + Sync + 'static {
+    /// `None` when the account has another version by now.
+    fn load(
+        &self,
+        account: AccountId,
+        version: i64,
+    ) -> BoxFuture<'_, Result<Option<StoredAccount>, StoreError>>;
+
+    /// Replaces a secret that the provider has rotated, such as an OAuth refresh token. Encrypted
+    /// and durable before it returns: the provider may accept the old one no longer. Succeeds
+    /// without a change when the account has another version by now.
+    fn save_secret(
+        &self,
+        update: SecretUpdate,
+        value: Zeroizing<String>,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+}
+
+/// Names a field and never its value. Unknown names are not repeated either, because a secret may
+/// have been put there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{field}: {problem}")]
+struct InvalidSettings {
+    field: &'static str,
+    problem: &'static str,
+}
+
+const fn invalid(field: &'static str, problem: &'static str) -> InvalidSettings {
+    InvalidSettings { field, problem }
+}
+
+/// What a transport needs besides its own settings.
+struct Context {
+    #[allow(dead_code)]
+    account: (AccountId, i64),
+    #[allow(dead_code)]
+    accounts: Arc<dyn AccountSource>,
+    max_connections: NonZeroUsize,
+    egress: Egress,
+    hello: DomainName,
+    clock: Arc<dyn Clock>,
+    /// Trusted besides the system's. Empty but in tests.
+    authorities: Vec<CertificateDer<'static>>,
+}
+
+impl Context {
+    /// Reads the certificate authorities from disk.
+    fn http_client(&self) -> Result<HttpClient, InvalidSettings> {
+        HttpClient::new(self.egress.clone(), self.authorities.clone(), api::LIMITS)
+            .map_err(|_| invalid("settings", "TLS cannot be set up"))
+    }
+}
+
+type Connected = Result<Arc<dyn Transport>, InvalidSettings>;
+
+/// Everything that is particular to a provider.
+#[derive(Clone, Copy)]
+struct Kind {
+    code: &'static str,
+    /// `None` for a transport that the provider does not have.
+    manifest: fn(TransportKind) -> Option<Manifest>,
+    /// Checks the settings and builds the transport. May block.
+    connect: fn(TransportKind, Fields, &Context) -> Connected,
+    webhook: Webhook,
+}
+
+/// Raw MIME with every feature, 100 recipients (RFC 5321 section 4.5.3.1.8), and charges that
+/// count too much rather than too little.
+fn cautious() -> Manifest {
+    Manifest {
+        features: Feature::ALL.iter().copied().collect(),
+        max_size: None,
+        max_recipients: NonZeroU32::new(100),
+        charging: ChargingRule {
+            basis: ChargeBasis::PerRecipient,
+            rejected: Charge::Charged,
+            failed: Charge::Free,
+        },
+        idempotency: None,
+        capture_only: false,
+    }
+}
+
+/// Builds the transport of an account from its stored settings, and checks its webhooks.
+pub struct ProviderRegistry {
+    accounts: Arc<dyn AccountSource>,
+    egress: Egress,
+    hello: DomainName,
+    clock: Arc<dyn Clock>,
+    manifests: BTreeMap<(&'static str, TransportKind), Manifest>,
+    sns: OnceCell<Sns>,
+    authorities: Vec<CertificateDer<'static>>,
+}
+
+fn find(provider: &Provider) -> Option<&'static Kind> {
+    KINDS.iter().find(|kind| kind.code == provider.as_str())
+}
+
+impl ProviderRegistry {
+    /// `hello` is the name this gateway gives to other mail servers.
+    pub fn new(
+        accounts: impl AccountSource,
+        egress: Egress,
+        hello: DomainName,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        let both = [TransportKind::Http, TransportKind::Smtp];
+        let manifests = KINDS.iter().flat_map(|kind| {
+            both.into_iter().filter_map(|transport| {
+                (kind.manifest)(transport).map(|manifest| ((kind.code, transport), manifest))
+            })
+        });
+        Self {
+            accounts: Arc::new(accounts),
+            egress,
+            hello,
+            clock,
+            manifests: manifests.collect(),
+            sns: OnceCell::new(),
+            authorities: Vec::new(),
+        }
+    }
+
+    fn context(&self, account: (AccountId, i64), max_connections: NonZeroUsize) -> Context {
+        Context {
+            account,
+            accounts: Arc::clone(&self.accounts),
+            max_connections,
+            egress: self.egress.clone(),
+            hello: self.hello.clone(),
+            clock: Arc::clone(&self.clock),
+            authorities: self.authorities.clone(),
+        }
+    }
+
+    /// Checks a call from a provider and returns what it reports. An empty list is a success: the
+    /// provider only wants to hear that the call arrived.
+    ///
+    /// The caller limits the body to [`MAX_WEBHOOK_BODY`] while it reads it, applies the events,
+    /// and answers with an error status when that failed, so that the provider calls again.
+    pub async fn receive(&self, account: AccountId, version: i64, call: WebhookCall<'_>) -> Events {
+        if call.body.len() > MAX_WEBHOOK_BODY {
+            return Err(WebhookRefusal::TooLarge);
+        }
+        let stored = self.accounts.load(account, version).await;
+        let stored = stored.map_err(|_| WebhookRefusal::Unavailable)?;
+        let stored = stored.ok_or(WebhookRefusal::NotConfigured)?;
+        let kind = find(&stored.provider).ok_or(WebhookRefusal::NotConfigured)?;
+        let secret = stored
+            .secrets
+            .iter()
+            .find(|(name, _)| name == "webhook_secret");
+        let secret = secret
+            .map(|(_, secret)| secret.as_str())
+            .filter(|s| !s.is_empty());
+        let secret = secret.ok_or(WebhookRefusal::NotConfigured);
+        let now = self.clock.now();
+        match kind.webhook {
+            Webhook::None => Err(WebhookRefusal::NotConfigured),
+            Webhook::Signed(verify) => verify(&call, secret?, now),
+            Webhook::Unsigned(read) => {
+                if !webhook::knows_secret(&call, secret?) {
+                    return Err(WebhookRefusal::NotAuthentic);
+                }
+                read(&call)
+            }
+            Webhook::Sns(read) => {
+                let topics = stored.settings.get("sns_topics").and_then(Value::as_str);
+                let topics = topics
+                    .and_then(sns::topics)
+                    .filter(|topics| !topics.is_empty());
+                let topics = topics.ok_or(WebhookRefusal::NotConfigured)?;
+                let context = self.context((account, version), stored.max_connections);
+                let sns = self.sns.get_or_try_init(async || {
+                    let client = tokio::task::spawn_blocking(move || context.http_client()).await;
+                    let client = client.ok().and_then(Result::ok);
+                    client.map(Sns::new).ok_or(WebhookRefusal::Unavailable)
+                });
+                sns.await?.receive(call.body, &topics, now, read).await
+            }
+        }
+    }
+}
+
+impl Providers for ProviderRegistry {
+    fn manifest(&self, provider: &Provider, transport: TransportKind) -> Option<&Manifest> {
+        let kind = find(provider)?;
+        self.manifests.get(&(kind.code, transport))
+    }
+
+    fn connect(
+        &self,
+        account: AccountId,
+        version: i64,
+    ) -> BoxFuture<'_, Result<Arc<dyn Transport>, DomainError>> {
+        Box::pin(async move {
+            let stored = self.accounts.load(account, version).await?;
+            let stored = stored.ok_or(ErrorCode::Conflict)?;
+            let kind = find(&stored.provider).ok_or(ErrorCode::ValidationFailed)?;
+            let context = self.context((account, version), stored.max_connections);
+            // Reads the certificate authorities from disk.
+            let build = tokio::task::spawn_blocking(move || connect(kind, stored, &context));
+            let built = build.await.map_err(|_| ErrorCode::Internal)?;
+            built.map_err(|problem| {
+                tracing::warn!(event = "account.settings_invalid", %account, %problem);
+                ErrorCode::ValidationFailed.into()
+            })
+        })
+    }
+}
+
+fn connect(kind: &Kind, stored: StoredAccount, context: &Context) -> Connected {
+    let transport = TransportKind::from_settings(&stored.settings);
+    let transport = transport.filter(|transport| (kind.manifest)(*transport).is_some());
+    let transport = transport.ok_or(invalid(
+        "settings.transport",
+        "this provider does not have this transport",
+    ))?;
+    let mut fields = Fields {
+        settings: stored.settings,
+        secrets: stored.secrets,
+    };
+    fields.settings.remove("transport");
+    (kind.connect)(transport, fields, context)
+}
+
+const REQUIRED: &str = "this is required";
+
+/// Takes known fields out one by one, so that whatever is left is unknown.
+struct Fields {
+    settings: Map<String, Value>,
+    secrets: Vec<(String, Zeroizing<String>)>,
+}
+
+impl Fields {
+    fn text(&mut self, name: &str, field: &'static str) -> Result<Option<String>, InvalidSettings> {
+        match self.settings.remove(name) {
+            None => Ok(None),
+            Some(Value::String(text)) if !text.is_empty() => Ok(Some(text)),
+            Some(_) => Err(invalid(field, "this must be a text that is not empty")),
+        }
+    }
+
+    fn port(&mut self) -> Result<Option<u16>, InvalidSettings> {
+        let Some(value) = self.settings.remove("port") else {
+            return Ok(None);
+        };
+        let port = value.as_u64().and_then(|n| u16::try_from(n).ok());
+        match port {
+            None | Some(0) => Err(invalid(
+                "settings.port",
+                "a port is a number from 1 to 65535",
+            )),
+            port => Ok(port),
+        }
+    }
+
+    fn flag(&mut self, name: &str, field: &'static str) -> Result<bool, InvalidSettings> {
+        match self.settings.remove(name) {
+            None => Ok(false),
+            Some(Value::Bool(flag)) => Ok(flag),
+            Some(_) => Err(invalid(field, "this must be true or false")),
+        }
+    }
+
+    fn required_text(
+        &mut self,
+        name: &str,
+        field: &'static str,
+    ) -> Result<String, InvalidSettings> {
+        self.text(name, field)?.ok_or(invalid(field, REQUIRED))
+    }
+
+    fn secret(&mut self, name: &str) -> Option<Zeroizing<String>> {
+        let at = self.secrets.iter().position(|(n, _)| n == name)?;
+        Some(self.secrets.swap_remove(at).1)
+    }
+
+    fn required_secret(
+        &mut self,
+        name: &str,
+        field: &'static str,
+    ) -> Result<Zeroizing<String>, InvalidSettings> {
+        let secret = self.secret(name).filter(|secret| !secret.is_empty());
+        secret.ok_or(invalid(field, REQUIRED))
+    }
+
+    fn finish(self) -> Result<(), InvalidSettings> {
+        if !self.settings.is_empty() {
+            return Err(invalid(
+                "settings",
+                "this provider does not have one of them",
+            ));
+        }
+        if !self.secrets.is_empty() {
+            return Err(invalid(
+                "secrets",
+                "this provider does not have one of them",
+            ));
+        }
+        Ok(())
+    }
+}

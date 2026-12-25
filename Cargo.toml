@@ -1,0 +1,131 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# this workspace
+mailculvert-domain = { path = "crates/mailculvert-domain" }
+mailculvert-app = { path = "crates/mailculvert-app" }
+mailculvert-store = { path = "crates/mailculvert-store" }
+mailculvert-http = { path = "crates/mailculvert-http" }
+mailculvert-testkit = { path = "crates/mailculvert-testkit" }
+mailculvert-smtp = { path = "crates/mailculvert-smtp" }
+mailculvert-providers = { path = "crates/mailculvert-providers" }
+mailculvert-crypto = { path = "crates/mailculvert-crypto" }
+mailculvert-spool = { path = "crates/mailculvert-spool" }
+
+# runtime and HTTP
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs"] }
+tokio-util = { version = "0.7.20", features = ["rt", "io"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
+bytes = "1.12.2"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "query", "form", "matched-path", "original-uri", "tokio", "tracing"] }
+axum-extra = { version = "0.12.7", default-features = false, features = ["cookie"] }
+tower = { version = "0.5.3", default-features = false, features = ["util", "limit", "load-shed", "timeout"] }
+tower-http = { version = "0.7.1", default-features = false, features = ["catch-panic", "limit", "request-id", "sensitive-headers", "set-header", "timeout", "trace"] }
+hyper = { version = "1.13.1", default-features = false, features = ["client", "http1"] }
+http-body-util = "0.1.5"
+hyper-util = { version = "0.1.22", default-features = false, features = ["http1", "http2", "server-auto", "server-graceful", "service", "tokio"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json", "form", "stream"] }
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio"] }
+url = "2.5.9"
+ipnet = "2.12.3"
+
+# TLS: rustls with the aws-lc-rs provider only
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
+rustls-platform-verifier = "0.7.1"
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+instant-acme = { version = "0.8.6", default-features = false, features = ["aws-lc-rs", "hyper-rustls", "rcgen"] }
+
+# storage
+sqlx = { version = "0.9.1", default-features = false, features = ["migrate", "runtime-tokio", "sqlite-bundled", "tls-rustls-aws-lc-rs-native-roots"] }
+
+# mail
+smtp-proto = "0.2.5"
+mail-parser = { version = "1.0.6", features = ["full_encoding"] }
+mail-builder = { version = "2.0.2", default-features = false }
+mail-auth = { version = "0.17.3", default-features = false, features = ["aws-lc-rs"] }
+
+# cryptography and identity
+aws-lc-rs = "1.20.0"
+argon2 = { version = "0.6.0", features = ["zeroize"] }
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+aead-stream = { version = "0.6.0", features = ["alloc"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+totp-rs = { version = "6.0.0", default-features = false, features = ["otpauth", "zeroize"] }
+webauthn-rs = "0.6.3"
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs"] }
+
+# connectors
+lapin = { version = "4.13.1", default-features = false, features = ["rustls--aws_lc_rs", "rustls-platform-verifier", "tokio"] }
+krafka = { version = "=0.41.0", default-features = false, features = ["native-tls-roots", "rustls-aws-lc-rs"] }
+async-nats = { version = "0.53.0", default-features = false, features = ["aws-lc-rs", "jetstream", "server_2_10", "server_2_11", "server_2_12"] }
+redis = { version = "1.8.5", default-features = false, features = ["connection-manager", "streams", "tokio-rustls-comp"] }
+aws-config = { version = "1.15.0", default-features = false, features = ["rt-tokio"] }
+aws-sdk-sqs = { version = "1.127.0", default-features = false, features = ["rt-tokio"] }
+aws-smithy-http-client = { version = "1.6.2", default-features = false, features = ["rustls-aws-lc"] }
+rumqttc-v5-next = { version = "=0.35.0", default-features = false, features = ["use-rustls-aws-lc"] }
+rumqttc-v4-next = { version = "=0.35.0", default-features = false, features = ["use-rustls-aws-lc"] }
+
+# application
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.24"
+utoipa = "6.0.0"
+utoipa-axum = "0.3.0"
+memory-serve = "2.4.0"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+config = { version = "0.15.27", default-features = false, features = ["toml"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["env-filter", "fmt", "json", "std"] }
+tracing-appender = "0.2.6"
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-fat", "tzdb-bundle-always"] }
+uuid = { version = "1.30.0", features = ["v7"] }
+rust_decimal = { version = "1.43.0", default-features = false, features = ["std", "serde-str"] }
+hdrhistogram = { version = "7.6.0", default-features = false, features = ["serialization"] }
+sysinfo = { version = "0.40.5", default-features = false, features = ["disk", "system"] }
+mimalloc = "3.7.3"
+
+# tests only
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+insta = { version = "1.49.0", features = ["json", "redactions"] }
+testcontainers = { version = "0.29.2", default-features = false }
+testcontainers-modules = { version = "0.16.0", default-features = false, features = ["elasticmq", "kafka", "mosquitto", "mysql", "nats", "postgres", "rabbitmq", "redis"] }
+fail = "0.5.1"
+stats_alloc = "0.1.10"
+
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"
+todo = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "symbols"

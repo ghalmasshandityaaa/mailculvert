@@ -1,0 +1,137 @@
+import { useEffect, useState } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link, Outlet, useLocation, useNavigate } from '@tanstack/react-router'
+import { LogOut, Mail, Menu, Monitor, Moon, Search, Server, Sun } from 'lucide-react'
+import { Button } from '@/components/ui/button'
+import { Command, CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from '@/components/ui/command'
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
+import { Toaster } from '@/components/ui/sonner'
+import { VerifyPrompt } from '@/components/verify'
+import { api } from '@/lib/api'
+import { humanize } from '@/lib/format'
+import { projectsQuery, sessionQuery, setupQuery, useEventStream } from '@/lib/queries'
+import { useScope } from '@/lib/scope'
+import { setTheme } from '@/lib/theme'
+import type { Environment } from '@/lib/types'
+
+const pages = [
+  { to: '/messages', label: 'Messages', icon: Mail },
+  { to: '/accounts', label: 'Sending accounts', icon: Server },
+] as const
+
+const selectClass = 'h-8 w-full rounded-md border border-input bg-background px-2 text-sm text-foreground'
+
+function ScopePicker() {
+  const projects = useQuery(projectsQuery)
+  const { projectId, environment } = useScope()
+  const navigate = useNavigate()
+  const project = projects.data?.items.find((p) => p.id === projectId)
+  // Filters and open records belong to the old scope, so a scope change returns to the list.
+  const change = (scope: { project?: string; env: Environment }) => void navigate({ to: '/messages', search: scope })
+  return (
+    <div className="space-y-2 p-3">
+      <select aria-label="Project" className={selectClass} value={projectId ?? ''} onChange={(e) => change({ project: e.target.value, env: environment })}>
+        {projects.data?.items.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+      </select>
+      <select aria-label="Environment" className={selectClass} value={environment} onChange={(e) => change({ project: projectId, env: e.target.value as Environment })}>
+        {(project?.environments ?? [environment]).map((env) => <option key={env} value={env}>{humanize(env)}</option>)}
+      </select>
+    </div>
+  )
+}
+
+function Navigation({ onNavigate, onSearch }: { onNavigate?: () => void; onSearch: () => void }) {
+  const { data: session } = useQuery(sessionQuery)
+  const client = useQueryClient()
+  const signOut = useMutation({ mutationFn: () => api('/session', { method: 'DELETE' }), onSuccess: () => client.resetQueries() })
+  return (
+    <div className="flex h-full flex-col bg-sidebar text-sidebar-foreground">
+      <div className="px-4 pt-3 text-sm font-semibold">Mailculvert</div>
+      <ScopePicker />
+      <nav aria-label="Main" className="flex-1 space-y-0.5 px-2">
+        {pages.map(({ to, label, icon: Icon }) => (
+          <Link key={to} to={to} onClick={onNavigate} className="flex h-8 items-center gap-2 rounded-md px-2 text-sm hover:bg-sidebar-accent aria-[current=page]:bg-sidebar-accent aria-[current=page]:font-medium aria-[current=page]:text-sidebar-accent-foreground">
+            <Icon aria-hidden className="size-4" /> {label}
+          </Link>
+        ))}
+      </nav>
+      <div className="space-y-0.5 border-t p-2">
+        <Button variant="ghost" className="w-full justify-start" onClick={onSearch}><Search aria-hidden /> Search <kbd className="ml-auto text-xs text-muted-foreground">Ctrl K</kbd></Button>
+        <Button variant="ghost" className="w-full justify-start" onClick={() => signOut.mutate()}><LogOut aria-hidden /> <span className="truncate">Sign out {session?.user.display_name}</span></Button>
+      </div>
+    </div>
+  )
+}
+
+export function Shell() {
+  const stream = useEventStream()
+  const setup = useQuery(setupQuery)
+  const navigate = useNavigate()
+  const { pathname } = useLocation()
+  const [menu, setMenu] = useState(false)
+  const [palette, setPalette] = useState(false)
+
+  useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        setPalette((open) => !open)
+      } else if (event.key === '/' && !(event.target as HTMLElement).closest('input, textarea, select, [contenteditable]')) {
+        const field = document.querySelector<HTMLInputElement>('[data-page-search]')
+        if (field) {
+          event.preventDefault()
+          field.focus()
+        }
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+
+  const run = (action: () => void) => () => {
+    setPalette(false)
+    action()
+  }
+  const search = () => { setMenu(false); setPalette(true) }
+  return (
+    <div className="flex h-dvh flex-col md:flex-row">
+      <a href="#content" className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded focus:bg-background focus:px-3 focus:py-2 focus:outline-2 focus:outline-ring">Skip to content</a>
+      <aside className="hidden w-56 shrink-0 border-r md:block"><Navigation onSearch={search} /></aside>
+      <div className="flex items-center gap-2 border-b bg-sidebar px-2 py-1.5 md:hidden">
+        <Button variant="ghost" size="icon" aria-label="Open navigation" onClick={() => setMenu(true)}><Menu aria-hidden /></Button>
+        <span className="text-sm font-semibold">Mailculvert</span>
+      </div>
+      <Sheet open={menu} onOpenChange={setMenu}>
+        <SheetContent side="left" className="w-64 gap-0 p-0">
+          <SheetHeader className="sr-only"><SheetTitle>Navigation</SheetTitle></SheetHeader>
+          <Navigation onNavigate={() => setMenu(false)} onSearch={search} />
+        </SheetContent>
+      </Sheet>
+      <main id="content" tabIndex={-1} className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
+        {stream === 'reconnecting' && <p role="status" className="border-b bg-warning/10 px-4 py-1.5 text-sm md:px-6">Live updates are disconnected. What you see may be out of date. Reconnecting.</p>}
+        {setup.data && setup.data.state !== 'complete' && pathname !== '/setup' && (
+          <p className="border-b px-4 py-1.5 text-sm md:px-6">Sending is not set up yet. <Link to="/setup" className="font-medium text-primary underline underline-offset-2">Continue setup</Link></p>
+        )}
+        <div className="min-h-0 flex-1 overflow-auto"><Outlet /></div>
+      </main>
+      <CommandDialog open={palette} onOpenChange={setPalette} title="Search" description="Go to a page or change the theme">
+        <Command>
+          <CommandInput placeholder="Go to a page or change the theme" />
+          <CommandList>
+            <CommandEmpty>Nothing matches.</CommandEmpty>
+            <CommandGroup heading="Go to">
+              {pages.map(({ to, label, icon: Icon }) => <CommandItem key={to} onSelect={run(() => void navigate({ to }))}><Icon aria-hidden /> {label}</CommandItem>)}
+            </CommandGroup>
+            <CommandGroup heading="Theme">
+              <CommandItem onSelect={run(() => setTheme('light'))}><Sun aria-hidden /> Light</CommandItem>
+              <CommandItem onSelect={run(() => setTheme('dark'))}><Moon aria-hidden /> Dark</CommandItem>
+              <CommandItem onSelect={run(() => setTheme('system'))}><Monitor aria-hidden /> Match system</CommandItem>
+            </CommandGroup>
+          </CommandList>
+        </Command>
+      </CommandDialog>
+      <VerifyPrompt />
+      <Toaster />
+    </div>
+  )
+}

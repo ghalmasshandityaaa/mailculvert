@@ -1,0 +1,192 @@
+//! Quota reservations (architecture section 8).
+
+use mailculvert_domain::{
+    id::{AttemptId, LimitId},
+    quota::{ChargingRule, Limit, LimitOwner, Load, Settlement, Usage},
+    time::Timestamp,
+};
+
+use crate::{
+    dialect::{Arg, Row, Tx, args, marks},
+    error::Fault,
+    journal::Ids,
+    signed,
+};
+
+const LIMIT_COLUMNS: &str = "id, owner_kind, owner_id, unit, cap, period";
+
+pub(crate) fn limit(row: &Row) -> Result<Limit, Fault> {
+    Ok(Limit::new(
+        row.parse("id")?,
+        LimitOwner::from_parts(row.text("owner_kind")?, row.text("owner_id")?)?,
+        row.parse("unit")?,
+        row.number("cap")?,
+        row.json("period")?,
+    )?)
+}
+
+/// Every limit of these owners, in ascending ID order.
+pub(crate) async fn limits_of(tx: &mut Tx, owners: &[LimitOwner]) -> Result<Vec<Limit>, Fault> {
+    let mut limits = Vec::new();
+    for chunk in owners.chunks(100) {
+        let any = vec!["(owner_kind = ? AND owner_id = ?)"; chunk.len()].join(" OR ");
+        let args: Vec<Arg<'_>> = chunk
+            .iter()
+            .flat_map(|owner| args![owner.kind(), owner.id()])
+            .collect();
+        let sql = format!("SELECT {LIMIT_COLUMNS} FROM quota_limits WHERE {any}");
+        for row in tx.rows(sql, &args).await? {
+            limits.push(limit(&row)?);
+        }
+    }
+    limits.sort_unstable_by_key(Limit::id);
+    Ok(limits)
+}
+
+/// What is used of each limit in its current window, in the order of `limits`.
+pub(crate) async fn usage(
+    tx: &mut Tx,
+    limits: &[Limit],
+    now: Timestamp,
+) -> Result<Vec<Usage>, Fault> {
+    let mut usage = vec![Usage::default(); limits.len()];
+    for (chunk, usage) in limits.chunks(100).zip(usage.chunks_mut(100)) {
+        let mut args = Vec::with_capacity(chunk.len() * 3);
+        for limit in chunk {
+            let buckets = limit.period().window(now)?.buckets();
+            args.extend(args![limit.id(), buckets.start, buckets.end]);
+        }
+        let any =
+            vec!["(limit_id = ? AND bucket_at >= ? AND bucket_at < ?)"; chunk.len()].join(" OR ");
+        let sql = format!(
+            "SELECT limit_id, CAST(SUM(consumed) AS {{INT}}) AS consumed, CAST(SUM(reserved) AS {{INT}}) AS reserved
+             FROM quota_buckets WHERE {any} GROUP BY limit_id"
+        );
+        for row in tx.rows(sql, &args).await? {
+            let id: LimitId = row.parse("limit_id")?;
+            let used = Usage {
+                consumed: row.number("consumed")?,
+                reserved: row.number("reserved")?,
+            };
+            for (slot, _) in usage.iter_mut().zip(chunk).filter(|(_, l)| l.id() == id) {
+                *slot = used;
+            }
+        }
+    }
+    Ok(usage)
+}
+
+/// Reserves what the attempt needs from every limit of `owners`. Returns the first limit without room;
+/// the caller then rolls the transaction back.
+pub(crate) async fn reserve(
+    tx: &mut Tx,
+    ids: &mut Ids<'_>,
+    attempt: AttemptId,
+    owners: &[LimitOwner],
+    (load, charging): (Load, ChargingRule),
+    now: Timestamp,
+) -> Result<Result<Vec<(Limit, u64)>, Limit>, Fault> {
+    let known = limits_of(tx, owners).await?;
+    if known.is_empty() {
+        return Ok(Ok(Vec::new()));
+    }
+    // One order for everybody, so that two attempts that share limits cannot deadlock.
+    for limit in &known {
+        tx.execute(
+            "UPDATE quota_limits SET lock_seq = lock_seq + 1 WHERE id = ?",
+            &args![limit.id()],
+        )
+        .await?;
+    }
+    // Read again under the lock: a cap may have changed since.
+    let sql = format!(
+        "SELECT {LIMIT_COLUMNS} FROM quota_limits WHERE id IN ({}) ORDER BY id",
+        marks(known.len())
+    );
+    let locked_ids: Vec<Arg<'_>> = known.iter().map(|limit| limit.id().into()).collect();
+    let rows = tx.rows(sql, &locked_ids).await?;
+    let limits = rows.iter().map(limit).collect::<Result<Vec<_>, _>>()?;
+
+    let usage = usage(tx, &limits, now).await?;
+    let mut reserved = Vec::with_capacity(limits.len());
+    for (limit, usage) in limits.into_iter().zip(usage) {
+        let amount = limit.demand(load, charging);
+        if !limit.fits(amount, usage) {
+            return Ok(Err(limit));
+        }
+        reserved.push((limit, amount));
+    }
+    for (limit, amount) in &reserved {
+        let bucket = limit.period().window(now)?.bucket();
+        let amount = signed(*amount)?;
+        let updated = tx
+            .execute(
+                "UPDATE quota_buckets SET reserved = reserved + ? WHERE limit_id = ? AND bucket_at = ?",
+                &args![amount, limit.id(), bucket],
+            )
+            .await?;
+        // The lock on the limit keeps anybody else from adding the bucket in between.
+        if updated == 0 {
+            tx.execute(
+                "INSERT INTO quota_buckets (limit_id, bucket_at, consumed, reserved) VALUES (?, ?, 0, ?)",
+                &args![limit.id(), bucket, amount],
+            )
+            .await?;
+        }
+        tx.execute(
+            "INSERT INTO quota_reservations (id, attempt_id, limit_id, bucket_at, amount, consumed, state)
+             VALUES (?, ?, ?, ?, ?, 0, 'reserved')",
+            &args![ids.reservation(), attempt, limit.id(), bucket, amount],
+        )
+        .await?;
+    }
+    Ok(Ok(reserved))
+}
+
+/// Ends every reservation of an attempt. `decide` gets the limit and the reserved amount.
+///
+/// The limits themselves are not locked: settling never raises consumed plus reserved, so a reservation
+/// that runs at the same time can only see too little room, not too much.
+pub(crate) async fn settle(
+    tx: &mut Tx,
+    attempt: AttemptId,
+    decide: impl Fn(LimitId, u64) -> Option<Settlement>,
+) -> Result<(), Fault> {
+    let rows = tx
+        .rows(
+            "SELECT id, limit_id, bucket_at, amount FROM quota_reservations
+             WHERE attempt_id = ? AND state = 'reserved' ORDER BY limit_id",
+            &args![attempt],
+        )
+        .await?;
+    for row in rows {
+        let limit: LimitId = row.parse("limit_id")?;
+        let amount: u64 = row.number("amount")?;
+        let (consumed, released) = match decide(limit, amount) {
+            Some(Settlement::Commit { consumed, released }) => (consumed, released),
+            Some(Settlement::Release { released }) => (0, released),
+            Some(Settlement::Hold { consumed }) => (consumed, 0),
+            None => (0, 0),
+        };
+        if consumed.checked_add(released) != Some(amount) {
+            return Err(Fault::corrupt("quota settlement"));
+        }
+        let consumed = signed(consumed)?;
+        let updated = tx
+            .execute(
+                "UPDATE quota_buckets SET reserved = reserved - ?, consumed = consumed + ?
+                 WHERE limit_id = ? AND bucket_at = ?",
+                &args![signed(amount)?, consumed, limit, row.int("bucket_at")?],
+            )
+            .await?;
+        if updated != 1 {
+            return Err(Fault::corrupt("quota bucket"));
+        }
+        tx.execute(
+            "UPDATE quota_reservations SET state = 'settled', consumed = ? WHERE id = ?",
+            &args![consumed, row.text("id")?],
+        )
+        .await?;
+    }
+    Ok(())
+}

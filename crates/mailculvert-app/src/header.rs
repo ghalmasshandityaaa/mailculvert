@@ -1,0 +1,377 @@
+//! What every input checks about a raw message while it streams past. Never changes a byte.
+
+/// RFC 5322 section 3.6: at most once. Two `From` fields let two readers see two senders.
+const UNIQUE: &[&str] = &[
+    "from",
+    "date",
+    "sender",
+    "reply-to",
+    "to",
+    "cc",
+    "bcc",
+    "message-id",
+    "in-reply-to",
+    "references",
+    "subject",
+];
+
+/// Fields that control a provider (architecture section 12), or that this gateway reserves.
+const FORBIDDEN_PREFIXES: &[&str] = &[
+    "x-smtpapi",
+    "x-ses-",
+    "x-mailgun-",
+    "x-pm-",
+    "x-mj-",
+    "x-mailjet-",
+    "x-mailin-",
+    "x-sib-",
+    "x-mailersend-",
+    "x-smtp2go-",
+    "x-msys-",
+    "x-mc-",
+    "resend-",
+    "x-mailculvert-",
+];
+
+/// Whether the field would change how a provider treats the message.
+pub(crate) fn is_forbidden(name: &[u8]) -> bool {
+    FORBIDDEN_PREFIXES.iter().any(|prefix| {
+        name.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
+    })
+}
+
+/// The length of one line. Longer values are not worth keeping as a reference.
+const MAX_MESSAGE_ID: usize = 998;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderFault {
+    Malformed(&'static str),
+    Forbidden,
+    Loop,
+}
+
+/// Expects lines that end in CRLF, as [`LineCheck`] and the SMTP data decoder guarantee.
+pub struct HeaderScanner {
+    max_size: usize,
+    max_hops: usize,
+    size: usize,
+    /// The current line, when it is split over chunks.
+    line: Vec<u8>,
+    /// One bit per entry of `UNIQUE`.
+    seen: u16,
+    hops: usize,
+    any_field: bool,
+    in_message_id: bool,
+    message_id: Vec<u8>,
+    done: bool,
+}
+
+impl HeaderScanner {
+    pub fn new(max_size: usize, max_hops: usize) -> Self {
+        Self {
+            max_size,
+            max_hops,
+            size: 0,
+            line: Vec::new(),
+            seen: 0,
+            hops: 0,
+            any_field: false,
+            in_message_id: false,
+            message_id: Vec::new(),
+            done: false,
+        }
+    }
+
+    pub fn push(&mut self, mut chunk: &[u8]) -> Result<(), HeaderFault> {
+        while !self.done && !chunk.is_empty() {
+            let end = chunk.iter().position(|b| *b == b'\n').map(|at| at + 1);
+            let (part, rest) = chunk.split_at(end.unwrap_or(chunk.len()));
+            self.size += part.len();
+            if self.size > self.max_size {
+                return Err(HeaderFault::Malformed("The message header is too large."));
+            }
+            if end.is_none() {
+                self.line.extend_from_slice(part);
+            } else if self.line.is_empty() {
+                self.end_line(part)?;
+            } else {
+                let mut line = std::mem::take(&mut self.line);
+                line.extend_from_slice(part);
+                self.end_line(&line)?;
+            }
+            chunk = rest;
+        }
+        Ok(())
+    }
+
+    /// The `Message-ID`, if the message has a usable one.
+    pub fn finish(mut self) -> Result<Option<String>, HeaderFault> {
+        if !self.done {
+            let line = std::mem::take(&mut self.line);
+            if !line.is_empty() {
+                self.end_line(&line)?;
+            }
+            self.end_header()?;
+        }
+        let id = self.message_id.trim_ascii();
+        let usable = id.len() <= MAX_MESSAGE_ID
+            && id.starts_with(b"<")
+            && id.ends_with(b">")
+            && id.contains(&b'@')
+            && id.iter().all(u8::is_ascii_graphic);
+        Ok(usable.then(|| String::from_utf8_lossy(id).into_owned()))
+    }
+
+    fn end_header(&mut self) -> Result<(), HeaderFault> {
+        self.done = true;
+        if self.seen & 1 == 0 {
+            return Err(HeaderFault::Malformed("The message has no From field."));
+        }
+        Ok(())
+    }
+
+    fn end_line(&mut self, line: &[u8]) -> Result<(), HeaderFault> {
+        let line = line.strip_suffix(b"\r\n").unwrap_or(line);
+        if line.is_empty() {
+            return self.end_header();
+        }
+        if !line.is_ascii() {
+            return Err(HeaderFault::Malformed(
+                "The message header must be ASCII; encode other text as in RFC 2047.",
+            ));
+        }
+        if line.iter().any(|b| b.is_ascii_control() && *b != b'\t') {
+            return Err(HeaderFault::Malformed(
+                "The message header contains a control character.",
+            ));
+        }
+        if matches!(line[0], b' ' | b'\t') {
+            // Some readers take a line of only spaces for the end of the header, others do not.
+            if !self.any_field || line.trim_ascii().is_empty() {
+                return Err(HeaderFault::Malformed("A header line is folded wrongly."));
+            }
+            if self.in_message_id && self.message_id.len() <= MAX_MESSAGE_ID {
+                self.message_id.extend_from_slice(line);
+            }
+            return Ok(());
+        }
+        let name = line.split(|b| *b == b':').next().unwrap_or_default();
+        if name.is_empty() || name.len() == line.len() || !name.iter().all(u8::is_ascii_graphic) {
+            return Err(HeaderFault::Malformed(
+                "A header line has no valid field name.",
+            ));
+        }
+        self.field(name, &line[name.len() + 1..])
+    }
+
+    fn field(&mut self, name: &[u8], value: &[u8]) -> Result<(), HeaderFault> {
+        self.any_field = true;
+        self.in_message_id = false;
+        if is_forbidden(name) {
+            return Err(HeaderFault::Forbidden);
+        }
+        if name.eq_ignore_ascii_case(b"received") {
+            self.hops += 1;
+            if self.hops >= self.max_hops {
+                return Err(HeaderFault::Loop);
+            }
+        }
+        if let Some(index) = UNIQUE
+            .iter()
+            .position(|unique| name.eq_ignore_ascii_case(unique.as_bytes()))
+        {
+            if self.seen & (1 << index) != 0 {
+                return Err(HeaderFault::Malformed(
+                    "A header field that may appear once is repeated.",
+                ));
+            }
+            self.seen |= 1 << index;
+            if UNIQUE[index] == "message-id" {
+                self.in_message_id = true;
+                self.message_id.extend_from_slice(value);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// RFC 5322 section 2.1.1, without CRLF.
+const MAX_LINE: usize = 998;
+
+/// Only CRLF ends a line. For inputs whose protocol does not check that itself.
+#[derive(Default)]
+pub struct LineCheck {
+    length: usize,
+    after_cr: bool,
+}
+
+impl LineCheck {
+    const BARE: HeaderFault =
+        HeaderFault::Malformed("The message has a CR or LF on its own; lines must end with CR LF.");
+
+    pub fn push(&mut self, chunk: &[u8]) -> Result<(), HeaderFault> {
+        for piece in chunk.split_inclusive(|b| matches!(b, b'\r' | b'\n')) {
+            if std::mem::take(&mut self.after_cr) {
+                if piece != b"\n" {
+                    return Err(Self::BARE);
+                }
+                self.length = 0;
+                continue;
+            }
+            self.after_cr = piece.ends_with(b"\r");
+            self.length += piece.len() - usize::from(self.after_cr);
+            if piece.ends_with(b"\n") {
+                return Err(Self::BARE);
+            }
+            if self.length > MAX_LINE {
+                return Err(HeaderFault::Malformed("A line of the message is too long."));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<(), HeaderFault> {
+        if self.after_cr {
+            Err(Self::BARE)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scan(message: &str) -> Result<Option<String>, HeaderFault> {
+        let whole = {
+            let mut scanner = HeaderScanner::new(1000, 5);
+            scanner
+                .push(message.as_bytes())
+                .and_then(|()| scanner.finish())
+        };
+        for size in 1..5 {
+            let mut scanner = HeaderScanner::new(1000, 5);
+            let split = message
+                .as_bytes()
+                .chunks(size)
+                .try_for_each(|chunk| scanner.push(chunk))
+                .and_then(|()| scanner.finish());
+            assert_eq!(split, whole, "chunks of {size}");
+        }
+        whole
+    }
+
+    #[test]
+    fn finds_the_message_id_in_any_case_and_folding() {
+        for (field, expected) in [
+            ("Message-ID: <a@example.com>", Some("<a@example.com>")),
+            ("MESSAGE-id:<a@example.com>  ", Some("<a@example.com>")),
+            ("Message-ID:\r\n\t<a@example.com>", Some("<a@example.com>")),
+            ("Message-ID: a@example.com", None),
+            ("Message-ID: <a b@example.com>", None),
+            ("Message-ID:", None),
+            ("X-Message-ID: <a@example.com>", None),
+        ] {
+            let message = format!("From: a@example.com\r\n{field}\r\nTo: b\r\n\r\nbody\r\n");
+            assert_eq!(scan(&message), Ok(expected.map(str::to_owned)), "{field}");
+        }
+    }
+
+    #[test]
+    fn the_body_is_not_searched() {
+        let message = "From: a\r\n\r\nMessage-ID: <a@example.com>\r\nX-SMTPAPI: {}\r\n\u{fc}\r\n";
+        assert_eq!(scan(message), Ok(None));
+        assert_eq!(scan("From: a\r\n"), Ok(None), "a message may have no body");
+    }
+
+    #[test]
+    fn refuses_malformed_headers() {
+        for header in [
+            "",
+            "\r\n",
+            "Subject: no sender\r\n",
+            "From: a\r\nFrom: b\r\n",
+            "From: a\r\nsubject: 1\r\nSubject: 2\r\n",
+            " folded first\r\nFrom: a\r\n",
+            "From: a\r\n \r\nTo: b\r\n",
+            "From: a\r\nno colon here\r\n",
+            "From: a\r\n: no name\r\n",
+            "From : a\r\n",
+            "From: a\r\nSub ject: a\r\n",
+            "From: a\r\nSubject: b\u{fc}cher\r\n",
+            "From: a\r\nSubject: \0\r\n",
+        ] {
+            let result = scan(&format!("{header}\r\nbody\r\n"));
+            assert!(
+                matches!(result, Err(HeaderFault::Malformed(_))),
+                "{header:?} {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_fields_that_control_a_provider() {
+        for name in [
+            "X-SMTPAPI",
+            "x-ses-configuration-set",
+            "X-Mailgun-Tag",
+            "X-PM-Message-Stream",
+            "X-MJ-TemplateID",
+            "Resend-Idempotency-Key",
+            "X-Mailculvert-Anything",
+        ] {
+            let message = format!("From: a\r\n{name}: v\r\n\r\n");
+            assert_eq!(scan(&message), Err(HeaderFault::Forbidden), "{name}");
+        }
+        assert_eq!(
+            scan("From: a\r\nX-Session: v\r\nResent-To: b\r\n\r\n"),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn only_crlf_ends_a_line() {
+        let long = "x".repeat(MAX_LINE);
+        for (text, good) in [
+            ("a\r\nb\r\n".to_owned(), true),
+            ("\r\n\r\nno end".to_owned(), true),
+            (format!("{long}\r\n{long}\r\n"), true),
+            (format!("{long}x\r\n"), false),
+            ("a\nb".to_owned(), false),
+            ("a\rb".to_owned(), false),
+            ("a\r\r\n".to_owned(), false),
+            ("a\r\n\n".to_owned(), false),
+            ("a\r".to_owned(), false),
+        ] {
+            for size in [1, 2, 3, 5000] {
+                let mut check = LineCheck::default();
+                let result = text
+                    .as_bytes()
+                    .chunks(size)
+                    .try_for_each(|chunk| check.push(chunk))
+                    .and_then(|()| check.finish());
+                assert_eq!(result.is_ok(), good, "{text:?} in chunks of {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn counts_hops() {
+        let message = |hops| format!("{}From: a\r\n\r\n", "Received: x\r\n".repeat(hops));
+        assert_eq!(scan(&message(4)), Ok(None));
+        assert_eq!(scan(&message(5)), Err(HeaderFault::Loop));
+    }
+
+    #[test]
+    fn limits_the_size() {
+        let message = |filler| format!("From: a\r\nX: {}\r\n\r\n", "x".repeat(filler));
+        // 9 for From, 5 around the filler, 2 for the empty line.
+        assert_eq!(scan(&message(1000 - 16)), Ok(None));
+        assert!(matches!(
+            scan(&message(1000 - 15)),
+            Err(HeaderFault::Malformed(_))
+        ));
+    }
+}

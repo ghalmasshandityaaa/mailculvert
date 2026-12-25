@@ -1,0 +1,43 @@
+# docker compose up -d
+# Add a local test mailbox with: docker compose --profile sandbox up -d
+name: mailculvert
+
+services:
+  mailculvert:
+    build: .
+    image: mailculvert:local
+    restart: unless-stopped
+    # Longer than the gateway's own drain deadline, so running deliveries can finish.
+    stop_grace_period: 45s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "127.0.0.1:${MAILCULVERT_HTTP_PORT:-8080}:8080"
+      - "127.0.0.1:${MAILCULVERT_SMTP_PORT:-2525}:2525"
+      - "127.0.0.1:${MAILCULVERT_SMTPS_PORT:-4650}:4650"
+    environment:
+      # The dashboard shows these to applications.
+      MAILCULVERT_PUBLIC_HOST: ${MAILCULVERT_PUBLIC_HOST:-}
+      MAILCULVERT_PUBLIC_SMTP_PORT: ${MAILCULVERT_SMTP_PORT:-2525}
+      MAILCULVERT_PUBLIC_SMTPS_PORT: ${MAILCULVERT_SMTPS_PORT:-4650}
+    volumes:
+      - data:/data
+      # Back up this volume separately. Without it, stored mail and credentials cannot be decrypted.
+      - keys:/keys
+
+  mailpit:
+    profiles: [sandbox]
+    image: axllent/mailpit:v1.35.1
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Holds its database; the messages are gone when the container stops.
+    tmpfs: [/tmp]
+    ports:
+      - "127.0.0.1:${MAILPIT_UI_PORT:-8026}:8025"
+
+volumes:
+  data:
+  keys:

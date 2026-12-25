@@ -1,0 +1,85 @@
+//! One internal error type for everything that runs inside a transaction.
+
+use std::error::Error;
+
+use mailculvert_app::{
+    admin::ChangeError,
+    ports::{LeaseError, StoreError},
+};
+use mailculvert_domain::{quota::QuotaError, state::InvalidTransition};
+
+pub(crate) type Source = Box<dyn Error + Send + Sync>;
+
+#[derive(Debug)]
+pub(crate) enum Fault {
+    /// A deadlock, a serialization failure or a busy database. The transaction was rolled back, so
+    /// running it again is safe.
+    Contention(Source),
+    /// A unique constraint already holds this value.
+    Duplicate(Source),
+    Lost,
+    NotFound,
+    Stale,
+    LastAccount,
+    Refused(InvalidTransition),
+    Store(StoreError),
+}
+
+impl Fault {
+    pub const fn corrupt(what: &'static str) -> Self {
+        Self::Store(StoreError::Corrupt(what))
+    }
+}
+
+impl From<StoreError> for Fault {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<InvalidTransition> for Fault {
+    fn from(error: InvalidTransition) -> Self {
+        Self::Refused(error)
+    }
+}
+
+impl From<QuotaError> for Fault {
+    fn from(_: QuotaError) -> Self {
+        Self::corrupt("quota limit")
+    }
+}
+
+impl From<Fault> for StoreError {
+    fn from(fault: Fault) -> Self {
+        match fault {
+            Fault::Store(error) => error,
+            Fault::Contention(source) | Fault::Duplicate(source) => Self::Unavailable(source),
+            Fault::Refused(_) => Self::Corrupt("state transition"),
+            Fault::Lost | Fault::NotFound | Fault::Stale | Fault::LastAccount => {
+                Self::Corrupt("missing row")
+            }
+        }
+    }
+}
+
+impl From<Fault> for LeaseError {
+    fn from(fault: Fault) -> Self {
+        match fault {
+            Fault::Lost => Self::Lost,
+            other => Self::Store(other.into()),
+        }
+    }
+}
+
+impl From<Fault> for ChangeError {
+    fn from(fault: Fault) -> Self {
+        match fault {
+            Fault::NotFound => Self::NotFound,
+            Fault::Stale => Self::Stale,
+            Fault::Duplicate(_) => Self::Duplicate,
+            Fault::LastAccount => Self::LastAccount,
+            Fault::Refused(error) => Self::Refused(error),
+            other => Self::Store(other.into()),
+        }
+    }
+}

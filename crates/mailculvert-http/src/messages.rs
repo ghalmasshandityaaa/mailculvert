@@ -1,0 +1,271 @@
+//! Messages for the dashboard, and its test message.
+
+use axum::{extract::State, http::StatusCode};
+use mailculvert_app::{
+    admin::{MessageCursor, MessageFilter, TestDraft},
+    identity::right,
+    submit::{Body, Structured},
+};
+use mailculvert_domain::{
+    error::ErrorCode,
+    id::MessageId,
+    permission::Scope,
+    state::MessageState,
+    submission::{
+        EmailAddress, EnvelopeSender, Environment, HeaderMailbox, HeaderText, Headers, MessageClass,
+    },
+    time::Timestamp,
+};
+use serde::{Deserialize, Serialize};
+use utoipa::{IntoParams, ToSchema};
+
+use crate::{
+    App,
+    access::SignedIn,
+    extract::{Id, Json, Query, parse_id, parse_time},
+    page::{Page, Paging, whole},
+    problem::{Failure, Problem},
+    submission::{SubmissionResult, submit_structured},
+    views::{self, Addresses, code},
+};
+
+const MAX_QUERY: usize = 200;
+const TEST_SUBJECT: &str = "Mailculvert test message";
+const TEST_TEXT: &str = "This message shows that Mailculvert can send mail through this account.\n";
+
+#[derive(Deserialize, Serialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct MessageQuery {
+    workspace_id: Option<String>,
+    project_id: Option<String>,
+    /// Only together with `project_id`.
+    #[param(value_type = Option<code::Environment>)]
+    environment: Option<Environment>,
+    #[param(value_type = Option<code::MessageState>)]
+    state: Option<MessageState>,
+    #[param(value_type = Option<code::MessageClass>)]
+    class: Option<MessageClass>,
+    /// Messages with an attempt through this account.
+    account_id: Option<String>,
+    /// Accepted at or after this time.
+    from: Option<String>,
+    /// Accepted before this time.
+    to: Option<String>,
+    /// A complete message, submission, request or upstream identifier.
+    q: Option<String>,
+    /// A complete recipient address.
+    recipient: Option<String>,
+    /// Shows complete addresses where the caller holds `message.read_sensitive`. Audited.
+    #[serde(default, skip_serializing)]
+    reveal: bool,
+    #[serde(skip_serializing)]
+    limit: Option<u32>,
+    #[serde(skip_serializing)]
+    cursor: Option<String>,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct RevealQuery {
+    /// Shows complete addresses if the caller holds `message.read_sensitive`. Audited.
+    #[serde(default)]
+    reveal: bool,
+}
+
+#[derive(Deserialize, Serialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct TimelineQuery {
+    #[serde(skip_serializing)]
+    limit: Option<u32>,
+    #[serde(skip_serializing)]
+    cursor: Option<String>,
+}
+
+impl MessageQuery {
+    fn filter(&self) -> Result<MessageFilter, Failure> {
+        let time = |path, text: &Option<String>| {
+            let text = text.as_deref();
+            text.map(|text| parse_time(path, text)).transpose()
+        };
+        let recipient = self.recipient.as_deref().map(str::parse::<EmailAddress>);
+        let recipient = recipient.transpose().map_err(|_| {
+            Failure::field("recipient", "invalid", "This is not a complete address.")
+        })?;
+        if self.q.as_ref().is_some_and(|q| q.len() > MAX_QUERY) {
+            return Err(Failure::field("q", "too_long", "This is too long."));
+        }
+        let account = self.account_id.as_deref();
+        Ok(MessageFilter {
+            state: self.state,
+            class: self.class,
+            account: account.map(|id| parse_id("account_id", id)).transpose()?,
+            from: time("from", &self.from)?,
+            to: time("to", &self.to)?,
+            query: self.q.clone(),
+            recipient,
+        })
+    }
+}
+
+/// `<microseconds>/<id>`
+fn parse_position<T: std::str::FromStr>(text: &str) -> Option<(Timestamp, T)> {
+    let (at, id) = text.split_once('/')?;
+    Some((Timestamp::from_micros(at.parse().ok()?), id.parse().ok()?))
+}
+
+/// Newest first.
+#[utoipa::path(get, path = "/api/v1/messages", tag = "messages", params(MessageQuery),
+    responses((status = 200, body = Page<views::MessageSummary>), (status = 403, body = Problem), (status = 404, body = Problem)))]
+pub async fn list(
+    State(app): State<App>,
+    SignedIn(session): SignedIn,
+    Query(query): Query<MessageQuery>,
+) -> Result<axum::Json<Page<views::MessageSummary>>, Failure> {
+    let caller = &session.caller;
+    let paging = Paging::new(&("messages", &query), query.limit)?;
+    let filter = query.filter()?;
+    let within = app
+        .within(
+            caller,
+            query.workspace_id.as_deref(),
+            query.project_id.as_deref(),
+            query.environment,
+        )
+        .await?;
+    let reach = caller.reach(right::MessageRead, within)?;
+    let after = paging.position(query.cursor.as_deref(), parse_position)?;
+    let after = after.map(|(created_at, id)| MessageCursor { created_at, id });
+    let messages = app
+        .admin
+        .messages(&reach, &filter, after, paging.fetch())
+        .await?;
+    let shown = messages.iter().take(paging.limit as usize);
+    let revealed = shown
+        .map(|message| (message.id, message.scope()))
+        .filter(|(_, scope)| views::addresses_for(caller, query.reveal, *scope) == Addresses::Full);
+    app.admin.record_reveal(caller, revealed).await?;
+    let page = paging.page(
+        messages,
+        |message| format!("{}/{}", message.created_at.as_micros(), message.id),
+        |message| {
+            let addresses = views::addresses_for(caller, query.reveal, message.scope());
+            views::MessageSummary::new(message, addresses)
+        },
+    );
+    Ok(axum::Json(page))
+}
+
+#[utoipa::path(get, path = "/api/v1/messages/{id}", tag = "messages", params(("id" = String, Path), RevealQuery),
+    responses((status = 200, body = views::Message), (status = 404, body = Problem)))]
+pub async fn read(
+    State(app): State<App>,
+    SignedIn(session): SignedIn,
+    Id(id): Id<MessageId>,
+    Query(query): Query<RevealQuery>,
+) -> Result<axum::Json<views::Message>, Failure> {
+    let caller = &session.caller;
+    let reach = caller.reach(right::MessageRead, Scope::Instance)?;
+    let message = app.admin.message(&reach, id).await?;
+    let scope = message.summary.scope();
+    let addresses = views::addresses_for(caller, query.reveal, scope);
+    if addresses == Addresses::Full {
+        app.admin.record_reveal(caller, [(id, scope)]).await?;
+    }
+    Ok(axum::Json(views::Message::new(message, addresses)))
+}
+
+/// Oldest first.
+#[utoipa::path(get, path = "/api/v1/messages/{id}/timeline", tag = "messages",
+    params(("id" = String, Path), TimelineQuery),
+    responses((status = 200, body = Page<views::TimelineEvent>), (status = 404, body = Problem)))]
+pub async fn timeline(
+    State(app): State<App>,
+    SignedIn(session): SignedIn,
+    Id(id): Id<MessageId>,
+    Query(query): Query<TimelineQuery>,
+) -> Result<axum::Json<Page<views::TimelineEvent>>, Failure> {
+    // A message rarely has more events than the largest page, and the dashboard reads only one.
+    let limit = query.limit.or(Some(200));
+    let paging = Paging::new(&("timeline", id, &query), limit)?;
+    let after = paging.position(query.cursor.as_deref(), parse_position)?;
+    let reach = session.caller.reach(right::MessageRead, Scope::Instance)?;
+    let events = app
+        .admin
+        .timeline(&reach, id, after, paging.fetch())
+        .await?;
+    let page = paging.page(
+        events,
+        |event| format!("{}/{}", event.at.as_micros(), event.id),
+        Into::into,
+    );
+    Ok(axum::Json(page))
+}
+
+/// Oldest first, all on one page: a policy limits how many there can be.
+#[utoipa::path(get, path = "/api/v1/messages/{id}/attempts", tag = "messages", params(("id" = String, Path)),
+    responses((status = 200, body = Page<views::Attempt>), (status = 404, body = Problem)))]
+pub async fn attempts(
+    State(app): State<App>,
+    SignedIn(session): SignedIn,
+    Id(id): Id<MessageId>,
+) -> Result<axum::Json<Page<views::Attempt>>, Failure> {
+    let reach = session.caller.reach(right::MessageRead, Scope::Instance)?;
+    let attempts = app.admin.attempts(&reach, id).await?;
+    Ok(axum::Json(whole(
+        attempts.into_iter().map(Into::into).collect(),
+    )))
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SendTest {
+    project_id: String,
+    #[schema(value_type = code::Environment)]
+    environment: Environment,
+    account_id: String,
+    from: String,
+    to: String,
+}
+
+/// Sends one short message through exactly this account.
+#[utoipa::path(post, path = "/api/v1/messages/test", tag = "messages", request_body = SendTest,
+    responses((status = 202, body = SubmissionResult), (status = 403, body = Problem),
+        (status = 404, body = Problem), (status = 422, body = Problem)))]
+pub async fn send_test(
+    State(app): State<App>,
+    SignedIn(session): SignedIn,
+    Json(body): Json<SendTest>,
+) -> Result<(StatusCode, axum::Json<SubmissionResult>), Failure> {
+    let caller = &session.caller;
+    let project = parse_id("project_id", &body.project_id)?;
+    let account = parse_id("account_id", &body.account_id)?;
+    let tenant = app.admin.tenant(caller, project, body.environment).await?;
+    let proof = caller.authorize(right::MessageTest, Scope::Environment(tenant))?;
+    let draft = TestDraft {
+        account,
+        from: body.from,
+        to: body.to,
+    };
+    let (submitter, envelope) = app.admin.prepare_test(proof, draft).await?;
+    let EnvelopeSender::Mailbox(from) = envelope.sender.clone() else {
+        return Err(ErrorCode::Internal.into());
+    };
+    let mailbox = |address| HeaderMailbox {
+        name: None,
+        address,
+    };
+    let subject = HeaderText::try_from(TEST_SUBJECT.to_owned());
+    let message = Structured {
+        from: mailbox(from),
+        reply_to: Vec::new(),
+        to: envelope.recipients.iter().cloned().map(mailbox).collect(),
+        cc: Vec::new(),
+        subject: subject.map_err(|_| ErrorCode::Internal)?,
+        headers: Headers::default(),
+        body: Body::Text(TEST_TEXT),
+    };
+    submit_structured(&app, submitter, envelope, message).await
+}

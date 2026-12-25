@@ -1,0 +1,28 @@
+# Runs a published image. Needs only this file: no clone, build context or source mount.
+#   MAILCULVERT_IMAGE=<registry>/<namespace>/mailculvert:<version> docker compose -f compose.image.yaml up -d
+name: mailculvert
+
+services:
+  mailculvert:
+    image: ${MAILCULVERT_IMAGE:?set MAILCULVERT_IMAGE to a version-pinned image}
+    restart: unless-stopped
+    stop_grace_period: 45s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "127.0.0.1:${MAILCULVERT_HTTP_PORT:-8080}:8080"
+      - "127.0.0.1:${MAILCULVERT_SMTP_PORT:-2525}:2525"
+      - "127.0.0.1:${MAILCULVERT_SMTPS_PORT:-4650}:4650"
+    environment:
+      # The dashboard shows these to applications.
+      MAILCULVERT_PUBLIC_HOST: ${MAILCULVERT_PUBLIC_HOST:-}
+      MAILCULVERT_PUBLIC_SMTP_PORT: ${MAILCULVERT_SMTP_PORT:-2525}
+      MAILCULVERT_PUBLIC_SMTPS_PORT: ${MAILCULVERT_SMTPS_PORT:-4650}
+    volumes:
+      - data:/data
+      - keys:/keys
+
+volumes:
+  data:
+  keys:

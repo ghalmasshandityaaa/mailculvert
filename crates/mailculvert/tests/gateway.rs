@@ -1,0 +1,300 @@
+//! The program as an operator runs it: first start, configuration errors, restarts.
+
+mod support;
+
+use std::{fs, sync::atomic::Ordering, time::Duration};
+
+use reqwest::Method;
+use serde_json::Value;
+use support::*;
+use testcontainers::{
+    GenericImage, ImageExt,
+    core::{IntoContainerPort, WaitFor},
+    runners::AsyncRunner,
+};
+use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_message_arrives_unchanged_and_survives_a_restart() {
+    let mailpit = Mailpit::start().await;
+    let mut installation = Installation::new("first-message");
+    let gateway = installation.start().await;
+    println!("ready after {:?}", gateway.started_in);
+    let mut api = Api::new(&gateway, None);
+    let ready = api.get("/readyz").await;
+    assert_eq!(
+        (&ready["ready"], &ready["live_traffic_ready"]),
+        (&true.into(), &false.into())
+    );
+
+    let (mut api, login) = set_up(&mut installation, &gateway, &mailpit).await;
+    let refused = installation.run("setup-code");
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("administrator exists"));
+
+    let certificate = installation.certificate();
+    let mut smtp = Smtp::start_tls(gateway.smtp, &certificate).await.unwrap();
+    smtp.sign_in(&login).await.unwrap();
+    let sent = message("first");
+    let reply = smtp.send(&sent).await.unwrap();
+    assert!(reply.starts_with("250"), "{reply}");
+    let id = eventually("the message", async || {
+        Some(mailpit.messages().await.get("first")?[0].clone())
+    })
+    .await;
+    let raw = mailpit.raw(&id).await;
+    assert!(
+        raw.ends_with(sent.as_bytes()),
+        "{}",
+        String::from_utf8_lossy(&raw)
+    );
+
+    let accepted = reply.split_whitespace().last().unwrap().to_owned();
+    let path = format!("/api/v1/messages/{accepted}");
+    eventually("the result", async || {
+        (api.get(&path).await["state"] == "provider_accepted").then_some(())
+    })
+    .await;
+    let timeline = api.list(&format!("{path}/timeline?limit=50")).await;
+    let kinds: Vec<_> = timeline.iter().filter_map(|e| e["kind"].as_str()).collect();
+    println!("timeline: {kinds:?}");
+    assert!(kinds.len() >= 3, "{kinds:?}");
+    let before = (
+        api.get("/api/v1/accounts").await,
+        api.get("/api/v1/credentials").await,
+    );
+
+    // Synchronous mode answers after the delivery, over the other listener.
+    let synchronous = credential(&mut installation, &mut api, "synchronous").await;
+    let mut smtps = Smtp::implicit_tls(gateway.smtps, &certificate)
+        .await
+        .unwrap();
+    smtps.sign_in(&synchronous).await.unwrap();
+    let reply = smtps.send(&message("second")).await.unwrap();
+    assert!(reply.starts_with("250"), "{reply}");
+    assert!(mailpit.messages().await.contains_key("second"));
+
+    // A session that waits for its next command is told that the server goes away.
+    let (status, took) = gateway.terminate().await;
+    assert!(status.success(), "{status}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    let farewell = smtp.ask("").await.unwrap();
+    assert!(farewell.starts_with("421"), "{farewell}");
+
+    let gateway = installation.start().await;
+    let mut api = Api::new(&gateway, api.session.clone());
+    assert_eq!(api.get("/api/v1/accounts").await, before.0);
+    let credentials = api.list("/api/v1/credentials?limit=50").await;
+    assert_eq!(credentials.len(), 2);
+    assert!(credentials.contains(&before.1["items"][0]));
+    assert_eq!(api.get(&path).await["state"], "provider_accepted");
+    assert_eq!(installation.certificate(), certificate);
+
+    // Nobody listens any more, so the message fails before anything was sent and is not kept.
+    mailpit.container.stop().await.unwrap();
+    let mut smtps = Smtp::implicit_tls(gateway.smtps, &certificate)
+        .await
+        .unwrap();
+    smtps.sign_in(&synchronous).await.unwrap();
+    let reply = smtps.send(&message("third")).await.unwrap();
+    assert!(reply.starts_with("451"), "{reply}");
+    assert_eq!(api.list("/api/v1/messages?state=dead").await.len(), 1);
+
+    assert!(gateway.terminate().await.0.success());
+    installation.assert_no_secret_was_logged();
+}
+
+#[tokio::test]
+async fn refuses_to_start_when_it_would_do_harm() {
+    let mut installation = Installation::new("refusals");
+    let early = installation.run("setup-code");
+    assert!(!early.status.success());
+    assert!(
+        !installation.directory.join("data").exists(),
+        "it creates nothing"
+    );
+
+    let gateway = installation.start().await;
+    let second = installation.refusal();
+    assert!(
+        second.contains("another instance is using the database"),
+        "{second}"
+    );
+    installation.set("HTTP_LISTEN", gateway.http.to_string());
+    assert!(installation.run("healthcheck").status.success());
+    assert!(
+        installation.run("setup-code").status.success(),
+        "it now stores a verifier"
+    );
+    gateway.terminate().await;
+    assert!(!installation.run("healthcheck").status.success());
+
+    let key = installation.directory.join("keys/key-1");
+    let saved = fs::read(&key).unwrap();
+    fs::remove_file(&key).unwrap();
+    let missing = installation.refusal();
+    assert!(missing.contains("version 1 is missing"), "{missing}");
+    assert!(missing.contains("restore the backup"), "{missing}");
+    assert!(!key.exists(), "no new key may hide the loss");
+    fs::write(&key, saved).unwrap();
+    let open = installation.refusal();
+    assert!(open.contains("chmod go-rwx"), "{open}");
+
+    installation.set("WORKERS", "many");
+    let invalid = installation.refusal();
+    assert!(invalid.contains("workers"), "{invalid}");
+}
+
+#[tokio::test]
+async fn a_taken_address_is_named_and_the_process_ends() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut installation = Installation::new("taken-address");
+    installation.set("SMTPS_LISTEN", taken.local_addr().unwrap().to_string());
+    let text = installation.refusal();
+    assert!(
+        text.contains("smtps_listen cannot use the address"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_replaced_certificate_is_used_without_dropping_sessions() {
+    let mut installation = Installation::new("certificate");
+    let issue = || rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+    let (old, new) = (issue(), issue());
+    let certificate = installation.directory.join("cert.pem");
+    let private_key = installation.directory.join("key.pem");
+    let install = |issued: &rcgen::CertifiedKey<rcgen::KeyPair>| {
+        fs::write(&certificate, issued.cert.pem()).unwrap();
+        fs::write(&private_key, issued.signing_key.serialize_pem()).unwrap();
+    };
+    install(&old);
+    installation.set("TLS_CERTIFICATE", &certificate);
+    installation.set("TLS_PRIVATE_KEY", &private_key);
+    let gateway = installation.start().await;
+    let mut session = Smtp::start_tls(gateway.smtp, old.cert.der()).await.unwrap();
+    install(&new);
+    eventually("the new certificate", async || {
+        Smtp::start_tls(gateway.smtp, new.cert.der()).await.ok()
+    })
+    .await;
+    assert!(session.ask("NOOP").await.unwrap().starts_with("250"));
+    assert!(CertificateDer::from_pem_file(&certificate).unwrap() == *new.cert.der());
+    gateway.kill().await;
+}
+
+#[tokio::test]
+async fn a_second_signal_ends_the_shutdown_at_once() {
+    let mailpit = Mailpit::start().await;
+    let mut installation = Installation::new("second-signal");
+    let gateway = installation.start().await;
+    let (mut api, login) = set_up(&mut installation, &gateway, &mailpit).await;
+    let certificate = installation.certificate();
+    let mut smtp = Smtp::start_tls(gateway.smtp, &certificate).await.unwrap();
+    smtp.sign_in(&login).await.unwrap();
+    // Message data that never ends keeps the shutdown waiting.
+    for command in [
+        format!("MAIL FROM:<{SENDER}>"),
+        format!("RCPT TO:<{RECIPIENT}>"),
+        "DATA".into(),
+    ] {
+        smtp.ask(&command).await.unwrap();
+    }
+    gateway.signal("-TERM");
+    eventually("the shutdown", async || {
+        installation
+            .output()
+            .contains("process.stopping")
+            .then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (status, took) = gateway.terminate().await;
+    assert!(!status.success());
+    assert!(took < Duration::from_secs(3), "{took:?}");
+
+    let gateway = installation.start().await;
+    api = Api::new(&gateway, api.session);
+    let (_, messages) = api.call(Method::GET, "/api/v1/messages", Value::Null).await;
+    assert_eq!(messages["items"], Value::Array(Vec::new()));
+    gateway.kill().await;
+}
+
+/// Two instances may share a server database, and the URL with its password can come from a file.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_instances_work_on_one_postgres_database() {
+    let database = GenericImage::new("postgres", "18")
+        .with_exposed_port(5432.tcp())
+        // The image starts the server once to set it up, and then for good.
+        .with_wait_for(WaitFor::message_on_stdout(
+            "PostgreSQL init process complete",
+        ))
+        .with_wait_for(WaitFor::message_on_stderr("ready to accept connections"))
+        .with_env_var("POSTGRES_PASSWORD", "canary-database")
+        .start()
+        .await
+        .unwrap();
+    let port = database.get_host_port_ipv4(5432).await.unwrap();
+    let mailpit = Mailpit::start().await;
+    let mut installation = Installation::new("postgres");
+    let url = installation.directory.join("url");
+    let text = format!("postgres://postgres:canary-database@127.0.0.1:{port}/postgres\n");
+    fs::write(&url, text).unwrap();
+    installation.set("DATABASE_URL_FILE", &url);
+    let first = installation.start().await;
+    let (mut api, login) = set_up(&mut installation, &first, &mailpit).await;
+
+    installation.set("DATA_DIR", installation.directory.join("second"));
+    let second = installation.start().await;
+    first.terminate().await;
+    let pem = installation
+        .directory
+        .join("second/tls/mailculvert.localhost.pem");
+    let certificate = CertificateDer::from_pem_file(pem).unwrap();
+    let mut smtp = Smtp::start_tls(second.smtp, &certificate).await.unwrap();
+    smtp.sign_in(&login).await.unwrap();
+    assert!(
+        smtp.send(&message("shared"))
+            .await
+            .unwrap()
+            .starts_with("250")
+    );
+    api = Api::new(&second, api.session);
+    eventually("the message", async || {
+        let sent = api.list("/api/v1/messages?state=provider_accepted").await;
+        (sent.len() == 1).then_some(())
+    })
+    .await;
+    assert!(mailpit.messages().await.contains_key("shared"));
+    assert!(second.terminate().await.0.success());
+    installation.assert_no_secret_was_logged();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_that_stalls_costs_log_events_and_nothing_else() {
+    let installation = Installation::new("stalled-log");
+    let gateway = installation.start().await;
+    installation.stalled.store(true, Ordering::Relaxed);
+    // More events than the queue and the pipe hold.
+    let mut clients = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let mut api = Api::new(&gateway, None);
+        clients.spawn(async move {
+            for _ in 0..1500 {
+                api.call(Method::GET, "/healthz", Value::Null).await;
+            }
+        });
+    }
+    while let Some(finished) = clients.join_next().await {
+        finished.unwrap();
+    }
+    installation.stalled.store(false, Ordering::Relaxed);
+    eventually("the count of dropped events", async || {
+        installation
+            .output()
+            .contains("log.events_dropped")
+            .then_some(())
+    })
+    .await;
+    assert!(gateway.terminate().await.0.success());
+}

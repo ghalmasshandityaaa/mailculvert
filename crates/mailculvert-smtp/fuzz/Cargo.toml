@@ -1,0 +1,27 @@
+[package]
+name = "mailculvert-smtp-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+mailculvert-smtp = { path = "..", features = ["fuzzing"] }
+
+[[bin]]
+name = "line_reader"
+path = "fuzz_targets/line_reader.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "header_block"
+path = "fuzz_targets/header_block.rs"
+test = false
+doc = false
+
+# Not part of the main workspace: it needs a nightly compiler.
+[workspace]
