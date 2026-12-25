@@ -1,25 +1,28 @@
 //! The provider kinds of this build and the transports of their accounts. The form fields of each
 //! kind are in `mailculvert_app::admin::PROVIDERS`; docs/provider-guide.md says how to add one.
 
-// The providers that are added next use the rest of the shared parts. Remove each `allow` when
-// nothing needs it any more.
-#[allow(dead_code)]
 mod api;
 mod aws;
+mod brevo;
 #[cfg(test)]
 mod conformance;
 mod content;
-#[allow(dead_code)]
+mod gmail;
+mod mailersend;
+mod mailgun;
+mod mailjet;
+mod microsoft365;
 mod oauth;
+mod postmark;
 mod resend;
+mod sendgrid;
 mod ses;
 mod smtp;
+mod smtp2go;
 mod sns;
 #[cfg(test)]
 mod tests;
-#[allow(dead_code)]
 mod vendor;
-#[allow(dead_code)]
 mod webhook;
 
 use std::{
@@ -53,7 +56,21 @@ use sns::Sns;
 use webhook::Webhook;
 
 /// One line per provider.
-const KINDS: &[Kind] = &[smtp::KIND, smtp::MAILPIT, ses::KIND, resend::KIND];
+const KINDS: &[Kind] = &[
+    smtp::KIND,
+    smtp::MAILPIT,
+    ses::KIND,
+    resend::KIND,
+    gmail::KIND,
+    microsoft365::KIND,
+    mailgun::KIND,
+    sendgrid::KIND,
+    brevo::KIND,
+    postmark::KIND,
+    mailjet::KIND,
+    smtp2go::KIND,
+    mailersend::KIND,
+];
 
 /// What the store holds for one account. Deliberately without `Debug`.
 #[derive(Clone)]
@@ -106,9 +123,7 @@ const fn invalid(field: &'static str, problem: &'static str) -> InvalidSettings 
 
 /// What a transport needs besides its own settings.
 struct Context {
-    #[allow(dead_code)]
     account: (AccountId, i64),
-    #[allow(dead_code)]
     accounts: Arc<dyn AccountSource>,
     max_connections: NonZeroUsize,
     egress: Egress,
@@ -119,6 +134,33 @@ struct Context {
 }
 
 impl Context {
+    /// The access tokens of this account. A rotated refresh token goes into the secret
+    /// `refresh_token`.
+    fn token_cache(
+        &self,
+        endpoint: &str,
+        grant: oauth::Grant,
+    ) -> Result<Arc<oauth::TokenCache>, InvalidSettings> {
+        let endpoint = endpoint.parse();
+        let endpoint = endpoint.map_err(|_| invalid("settings", "the token URL is not valid"))?;
+        let origin = oauth::Origin {
+            accounts: Arc::clone(&self.accounts),
+            update: SecretUpdate {
+                account: self.account.0,
+                version: self.account.1,
+                field: "refresh_token",
+            },
+        };
+        let clock = Arc::clone(&self.clock);
+        Ok(oauth::TokenCache::new(
+            self.http_client()?,
+            clock,
+            endpoint,
+            grant,
+            origin,
+        ))
+    }
+
     /// Reads the certificate authorities from disk.
     fn http_client(&self) -> Result<HttpClient, InvalidSettings> {
         HttpClient::new(self.egress.clone(), self.authorities.clone(), api::LIMITS)

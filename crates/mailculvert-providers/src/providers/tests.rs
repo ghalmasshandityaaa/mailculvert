@@ -43,6 +43,10 @@ async fn every_form_that_can_be_filled_in_makes_a_transport() {
             assert_eq!(manifest.is_some(), is_offered, "{} {name}", form.kind);
             let Some(manifest) = manifest else { continue };
             assert_eq!(manifest.capture_only, form.capture_only, "{}", form.kind);
+            // Which of its fields are needed depends on the sign-in; gmail.rs covers them.
+            if form.kind == "gmail" {
+                continue;
+            }
             for optional in [false, true] {
                 for account in filled(form, name, optional) {
                     let shown = Value::Object(account.settings.clone());

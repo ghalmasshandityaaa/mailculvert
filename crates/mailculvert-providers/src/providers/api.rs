@@ -129,7 +129,7 @@ impl Answer {
             429 => Class::Throttled,
             400..=499 => Class::Unsuitable,
             // 500, 502 and 504 can come after the message was taken.
-            _ => Class::Transient,
+            _ => return Verdict::Unclear,
         };
         Verdict::Refused(Refusal::new(class, String::new()))
     }
@@ -157,8 +157,6 @@ pub enum Stored<'a> {
 pub enum Encoding {
     Plain,
     Base64,
-    /// Without padding.
-    Base64Url,
 }
 
 pub enum DraftBody {
@@ -186,6 +184,9 @@ pub const NOT_STRUCTURED: Unsuitable = Unsuitable("raw_mime_not_supported");
 pub trait Api: Send + Sync + 'static {
     /// The vendor takes the recipients of raw MIME from its header, or does not say otherwise.
     const RECIPIENTS_FROM_HEADER: bool = false;
+    /// The credentials allow no request that proves more than the sign-in. The connection test of
+    /// [`SignIn::OAuth`] then only asks for a new token, and neither `probe` nor `probed` is used.
+    const SIGN_IN_IS_THE_PROOF: bool = false;
 
     fn draft(
         &self,
@@ -321,6 +322,11 @@ impl<A: Api> HttpTransport<A> {
                 return all(outcome, level);
             }
         };
+        // A token is a secret too, and only the request knows which one it went with.
+        let token = match self.sign_in {
+            SignIn::OAuth(_) => request.headers.get(AUTHORIZATION).cloned(),
+            _ => None,
+        };
         let response = match self.client.send(request, commit).await {
             Ok(response) => response,
             Err(error) => {
@@ -355,7 +361,9 @@ impl<A: Api> HttpTransport<A> {
             tokens.discard().await;
         }
         tracing::info!(attempt = %message.attempt, status, "provider.http.answered");
-        self.report(message, &answer, verdict)
+        let token = token.as_ref().and_then(|value| value.to_str().ok());
+        let token = token.and_then(|value| value.strip_prefix("Bearer "));
+        self.report(message, &answer, verdict, token)
     }
 
     fn report(
@@ -363,6 +371,7 @@ impl<A: Api> HttpTransport<A> {
         message: &OutboundMessage<'_>,
         answer: &Answer,
         verdict: Verdict,
+        token: Option<&str>,
     ) -> SendReport {
         let mut addresses: Vec<&str> = message.recipients.iter().map(|r| r.as_str()).collect();
         if let EnvelopeSender::Mailbox(sender) = message.sender {
@@ -376,7 +385,10 @@ impl<A: Api> HttpTransport<A> {
             Some(Reply {
                 code: answer.status,
                 enhanced: None,
-                text: secrets.remove(text),
+                text: secrets.remove(&match token {
+                    Some(token) => text.replace(token, "[redacted]").into(),
+                    None => std::borrow::Cow::Borrowed(text),
+                }),
             })
         };
         let count = message.recipients.len();
@@ -442,6 +454,19 @@ impl<A: Api> HttpTransport<A> {
             account: &self.secrets,
             message: &[],
         };
+        if A::SIGN_IN_IS_THE_PROOF
+            && let SignIn::OAuth(tokens) = &self.sign_in
+        {
+            // A token from before would hide a revoked grant.
+            tokens.discard().await;
+            let result = tokens.token().await.map(|_| {
+                "The provider issued an access token. These credentials allow no request that \
+                    would prove more."
+                    .to_owned()
+            });
+            let result = result.map_err(|error| error.to_string());
+            return vec![step("sign_in", result, started)];
+        }
         let mut request = match self.api.probe() {
             Ok(request) => request,
             Err(Unsuitable(reason)) => {
@@ -509,19 +534,11 @@ async fn encode(
     let mut out = before;
     out.reserve_exact(match encoding {
         Encoding::Plain => size + after.len(),
-        Encoding::Base64 | Encoding::Base64Url => size.div_ceil(3) * 4 + after.len(),
+        Encoding::Base64 => size.div_ceil(3) * 4 + after.len(),
     });
     let mut push = |bytes: &[u8]| match encoding {
         Encoding::Plain => out.extend_from_slice(bytes),
         Encoding::Base64 => out.extend_from_slice(base64::encode(bytes).as_bytes()),
-        Encoding::Base64Url => {
-            let text = base64::encode(bytes);
-            out.extend(text.trim_end_matches('=').bytes().map(|b| match b {
-                b'+' => b'-',
-                b'/' => b'_',
-                b => b,
-            }));
-        }
     };
     let mut carried: Vec<u8> = Vec::with_capacity(3);
     let mut reader = source.open().await?;
@@ -643,12 +660,10 @@ mod tests {
     async fn the_body_is_encoded_the_same_in_any_chunks() {
         let content: Vec<u8> = (0..=255).cycle().take(1000).collect();
         let whole = format!("<{}>", base64::encode(&content));
-        let url = whole.replace('+', "-").replace('/', "_").replace('=', "");
         for chunk in [1, 2, 3, 4, 5, 100, 1000] {
             let source = StoredBody::in_chunks(&content, chunk);
             for (encoding, expected) in [
                 (Encoding::Base64, whole.as_bytes()),
-                (Encoding::Base64Url, url.as_bytes()),
                 (Encoding::Plain, &[b"<", &content[..], b">"].concat()),
             ] {
                 let out = encode(&source, b"<".to_vec(), &encoding, b">")

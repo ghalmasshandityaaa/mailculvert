@@ -359,3 +359,33 @@ async fn the_system_resolver_obeys_the_policy() {
     let allowing = egress.allowing("localhost", port).unwrap();
     assert!(allowing.open(to("localhost", port)).await.is_ok());
 }
+
+#[tokio::test]
+async fn checking_applies_every_rule_and_connects_to_nothing() {
+    let script = Script::new();
+    script.name("db.internal", &[&["10.0.0.5", "fd00::5"]]);
+    script.name("db.example", &[&["8.8.8.8", "8.8.4.4"]]);
+    script.name("mixed.example", &[&["8.8.8.8", "10.0.0.5"]]);
+    let egress = script.egress();
+    let public = egress.check(to("db.example", 5432)).await.unwrap();
+    assert_eq!(
+        public,
+        ["8.8.8.8:5432", "8.8.4.4:5432"].map(|a| a.parse().unwrap())
+    );
+    let refused = Err(EgressError::NotAllowed(Private));
+    assert_eq!(egress.check(to("db.internal", 5432)).await, refused);
+    assert_eq!(egress.check(to("mixed.example", 5432)).await, refused);
+    let plain = |host| Destination {
+        internal_only: true,
+        ..to(host, 5432)
+    };
+    let refused = Err(EgressError::NeedsEncryption);
+    assert_eq!(egress.check(plain("db.internal")).await, refused);
+    let allowing = egress.allowing("db.internal", 5432).unwrap();
+    let internal = allowing.check(plain("db.internal")).await.unwrap();
+    assert_eq!(
+        internal,
+        ["10.0.0.5:5432", "[fd00::5]:5432"].map(|a| a.parse().unwrap())
+    );
+    assert!(script.dialed().is_empty());
+}

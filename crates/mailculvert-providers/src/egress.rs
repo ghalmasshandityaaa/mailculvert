@@ -1,4 +1,5 @@
-//! The one way out. Every outgoing connection of the gateway is opened by [`Egress::open`].
+//! The one way out. Every outgoing connection of the gateway is opened by [`Egress::open`], or goes
+//! to an address from [`Egress::check`].
 
 mod address;
 #[cfg(test)]
@@ -108,9 +109,19 @@ impl Egress {
         })
     }
 
-    /// Connects to an address that was checked. One forbidden address refuses the whole host,
-    /// because the next lookup could return only that one.
+    /// Connects to an address that was checked.
     pub async fn open(&self, to: Destination<'_>) -> Result<TcpStream, EgressError> {
+        let addresses = self.check(to).await?;
+        self.connect(&addresses).await
+    }
+
+    /// The addresses that [`Self::open`] would try, in its order and never empty, for a client
+    /// that opens its own sockets. It must connect to one of these and not to the name, which could
+    /// lead elsewhere by then, and check again for every new connection. TLS still needs the name.
+    ///
+    /// One forbidden address refuses the whole host, because the next lookup could return only
+    /// that one.
+    pub async fn check(&self, to: Destination<'_>) -> Result<Vec<SocketAddr>, EgressError> {
         let host = parse_host(to.host)?;
         let is_allowed = self
             .allowed
@@ -133,7 +144,8 @@ impl Egress {
                 class => return Err(EgressError::Forbidden(class)),
             }
         }
-        self.connect(&addresses, to.port).await
+        let with_port = |address| SocketAddr::new(address, to.port);
+        Ok(addresses.into_iter().map(with_port).collect())
     }
 
     async fn resolve(&self, host: Host) -> Result<Vec<IpAddr>, EgressError> {
@@ -149,11 +161,11 @@ impl Egress {
             .ok_or(EgressError::Unresolved)
     }
 
-    async fn connect(&self, addresses: &[IpAddr], port: u16) -> Result<TcpStream, EgressError> {
+    async fn connect(&self, addresses: &[SocketAddr]) -> Result<TcpStream, EgressError> {
         let mut last = io::ErrorKind::TimedOut;
         let attempts = async {
             for address in addresses {
-                let dial = self.network.dial(SocketAddr::new(*address, port));
+                let dial = self.network.dial(*address);
                 last = match timeout(ADDRESS_TIMEOUT, dial).await {
                     Ok(Ok(stream)) => return Some(stream),
                     Ok(Err(error)) => error.kind(),

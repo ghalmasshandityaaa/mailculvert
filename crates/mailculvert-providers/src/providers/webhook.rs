@@ -1,6 +1,6 @@
 //! Events that a provider reports about messages it accepted.
 
-use aws_lc_rs::{constant_time::verify_slices_are_equal, hmac};
+use aws_lc_rs::{constant_time::verify_slices_are_equal, digest, hmac};
 use hyper::header::AUTHORIZATION;
 use mailculvert_domain::{state::ProviderEvent, submission::EmailAddress, time::Timestamp};
 use mailculvert_smtp::base64;
@@ -144,6 +144,13 @@ pub(super) fn is_hmac_sha256(key: &[u8], parts: &[&[u8]], tag: &[u8]) -> bool {
         tag,
     )
     .is_ok()
+}
+
+/// For a vendor that names no ID for one event: made of what stays the same when it calls again.
+/// Hashed, because the parts name the recipient.
+pub(super) fn event_id(parts: &[&str]) -> String {
+    let parts = parts.join("\0");
+    base64::encode(digest::digest(&digest::SHA256, parts.as_bytes()).as_ref())
 }
 
 /// Reads an RFC 3339 time.

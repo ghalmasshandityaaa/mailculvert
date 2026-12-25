@@ -396,11 +396,11 @@ mod tests {
         let setup = setup(refresh(), 0, &[(200, rotated)]).await;
         {
             let mut call = std::pin::pin!(setup.cache.token());
-            // Until the request is under way.
-            while setup.server.connections() == 0 {
+            // Until the provider has rotated the token and its answer is on the way.
+            while setup.server.requests().is_empty() {
                 tokio::select! {
                     biased;
-                    _ = &mut call => panic!("it was quicker than the connection"),
+                    _ = &mut call => panic!("it was quicker than this test"),
                     () = tokio::task::yield_now() => {}
                 }
             }

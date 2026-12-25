@@ -285,7 +285,7 @@ mod tests {
         let mail = registry(
             account.clone(),
             world.script.egress(),
-            &[world.authority.clone()],
+            std::slice::from_ref(&world.authority),
         );
         let context = mail.context((account_id(), 1), connections);
         let authority = [tokens_site.authority.clone()];

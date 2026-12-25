@@ -18,7 +18,7 @@ use tokio::{
 use tracing_subscriber::fmt::MakeWriter;
 
 use super::*;
-use crate::testing::{Commit, Do, Server, Stored, World, addresses};
+use crate::testing::{Commit, Do, Server, Stored, World, addresses, ok};
 
 /// 2026-12-25T12:00:00Z
 pub const NOW: Timestamp = Timestamp::from_micros(1_798_200_000_000_000);
@@ -104,6 +104,50 @@ pub fn registry(
     registry
 }
 
+/// The path of a call to an unsigned webhook through the registry: the secret in the URL, as basic
+/// authentication or as a bearer token opens it, and nothing else does. Returns the events.
+pub async fn unsigned_receive(kind: &str, settings: Value, body: &str) -> Vec<WebhookEvent> {
+    const SECRET: &str = "wh-Canary";
+    let egress = crate::testing::Script::new().egress();
+    let account = stored(kind, settings.clone(), &[("webhook_secret", SECRET)]);
+    let with_secret = registry(account, egress.clone(), &[]);
+    let without_secret = registry(stored(kind, settings, &[]), egress, &[]);
+    let call = async |registry: &ProviderRegistry, authorization: Option<&str>, path| {
+        let headers = match authorization {
+            Some(value) => crate::testing::headers(&[("authorization", value)]),
+            None => crate::testing::headers(&[]),
+        };
+        let call = WebhookCall {
+            headers: &headers,
+            body: body.as_bytes(),
+            path_secret: path,
+        };
+        registry.receive(account_id(), 1, call).await
+    };
+    let basic = |pair: &str| {
+        let pair = mailculvert_smtp::base64::encode(pair.as_bytes());
+        format!("Basic {pair}")
+    };
+    let events = call(&with_secret, None, Some(SECRET)).await.unwrap();
+    for header in [format!("Bearer {SECRET}"), basic(&format!("any:{SECRET}"))] {
+        let again = call(&with_secret, Some(&header), None).await;
+        assert_eq!(again.as_ref(), Ok(&events), "{header}");
+    }
+    let refused = Err(WebhookRefusal::NotAuthentic);
+    for (header, path) in [
+        (None, None),
+        (None, Some("wh-canary")),
+        (Some("Bearer other".to_owned()), None),
+        (Some(basic(&format!("{SECRET}:other"))), None),
+    ] {
+        let result = call(&with_secret, header.as_deref(), path).await;
+        assert_eq!(result, refused, "{header:?} {path:?}");
+    }
+    let result = call(&without_secret, None, Some(SECRET)).await;
+    assert_eq!(result, Err(WebhookRefusal::NotConfigured));
+    events
+}
+
 // Logs ----------------------------------------------------------------------------------------
 
 /// Everything that is logged on this thread until it is dropped, on every level.
@@ -161,15 +205,29 @@ pub struct Subject {
     pub host: &'static str,
 }
 
+/// Token endpoints of vendors with OAuth. Every `connect` puts a server behind them that issues
+/// the same token each time.
+const TOKEN_HOSTS: [&str; 2] = ["oauth2.googleapis.com", "login.microsoftonline.com"];
+const TOKEN_ADDRESS: &str = "9.9.9.9";
+/// Kinds whose API connection test is the token request and nothing else.
+const SIGN_IN_ONLY: [&str; 2] = ["gmail", "microsoft365"];
+
 impl Subject {
     fn world(&self) -> World {
-        World::new(&[(self.host, "8.8.8.8")])
+        let [google, microsoft] = TOKEN_HOSTS;
+        World::new(&[
+            (self.host, "8.8.8.8"),
+            (google, TOKEN_ADDRESS),
+            (microsoft, TOKEN_ADDRESS),
+        ])
     }
 
     async fn connect(&self, world: &World) -> Arc<dyn Transport> {
         let account = stored(self.kind, self.settings.clone(), self.secrets);
         let authorities = [world.authority.clone()];
         let registry = registry(account, world.script.egress(), &authorities);
+        let token = r#"{"access_token":"kit-token","expires_in":3600}"#;
+        world.serve(TOKEN_ADDRESS, move |_| ok(token)).await;
         registry.connect(account_id(), 1).await.unwrap()
     }
 
@@ -257,6 +315,11 @@ impl HttpKit {
         report
     }
 
+    /// For a vendor that documents no answer for a used-up allowance.
+    pub async fn run_without_quota(self) {
+        self.run_all(false).await;
+    }
+
     async fn expect(&self, context: &str, expected: Outcome, reply: Do) -> SendReport {
         let reply = Mutex::new(Some(reply));
         let next = move || reply.lock().unwrap().take().unwrap();
@@ -266,9 +329,13 @@ impl HttpKit {
     }
 
     pub async fn run(self) {
+        self.run_all(true).await;
+    }
+
+    async fn run_all(self, documents_quota: bool) {
         let logs = Logs::capture();
         self.accepts().await;
-        self.explains_refusals().await;
+        self.explains_refusals(documents_quota).await;
         self.survives_nonsense().await;
         self.keeps_the_commit_point().await;
         self.tests_without_sending().await;
@@ -292,7 +359,11 @@ impl HttpKit {
             let mut commit = Commit::new();
             let report = self.send(&*transport, &mut commit).await;
             assert_eq!(outcomes(&report), [Outcome::Accepted; 3]);
-            assert_eq!(report.upstream_id.as_deref(), Some(id));
+            // Empty for a vendor that gives no ID.
+            assert_eq!(
+                report.upstream_id.as_deref(),
+                Some(id).filter(|id| !id.is_empty())
+            );
             assert_eq!((commit.calls, server.requests().len()), (1, round));
         }
         assert_eq!(server.connections(), 1, "the connection is reused");
@@ -305,7 +376,7 @@ impl HttpKit {
         (self.check)(&requests[0]);
     }
 
-    async fn explains_refusals(&self) {
+    async fn explains_refusals(&self, documents_quota: bool) {
         for (source, status, body, expected) in self.refusals {
             let context = format!("{source} {status} {body}");
             let report = self
@@ -333,10 +404,11 @@ impl HttpKit {
             self.refusals.iter().any(|r| throttled(&r)),
             "no documented throttling"
         );
-        assert!(
+        assert_eq!(
             self.refusals
                 .iter()
-                .any(|(.., e)| *e == Outcome::QuotaExhausted)
+                .any(|(.., e)| *e == Outcome::QuotaExhausted),
+            documents_quota
         );
         assert!(
             self.refusals
@@ -356,7 +428,7 @@ impl HttpKit {
     }
 
     async fn survives_nonsense(&self) {
-        let (accepted, ..) = self.accepted;
+        let (accepted, _, _, id) = self.accepted;
         for body in [
             "",
             "{}",
@@ -366,6 +438,10 @@ impl HttpKit {
             "{\"id\":",
             "{\"id\":7,\"MessageId\":[]}",
         ] {
+            // Without an ID to miss, the status with an empty body is the documented success.
+            if id.is_empty() && body.is_empty() {
+                continue;
+            }
             let reply = answer(accepted, "", body);
             self.expect(&format!("success with {body:?}"), Outcome::Unknown, reply)
                 .await;
@@ -427,15 +503,24 @@ impl HttpKit {
     }
 
     async fn tests_without_sending(&self) {
+        // Where the answers to the test come from.
+        let sign_in_only = SIGN_IN_ONLY.contains(&self.subject.kind);
+        let at = if sign_in_only {
+            TOKEN_ADDRESS
+        } else {
+            "8.8.8.8"
+        };
         let world = self.subject.world();
         let transport = self.subject.connect(&world).await;
+        if sign_in_only {
+            world.serve(at, |_| Do::Close).await;
+        }
         let steps = transport.test().await;
         assert_eq!(steps[0].status, TestStatus::Failed, "{steps:?}");
         for (status, body, passes) in self.probes {
-            let server = world
-                .serve("8.8.8.8", move |_| answer(*status, "", body))
-                .await;
-            let steps = self.subject.connect(&world).await.test().await;
+            let transport = self.subject.connect(&world).await;
+            let server = world.serve(at, move |_| answer(*status, "", body)).await;
+            let steps = transport.test().await;
             let failed = steps.iter().any(|step| step.status == TestStatus::Failed);
             assert_eq!(!failed, *passes, "{status} {body}: {steps:?}");
             self.subject
@@ -449,13 +534,16 @@ impl HttpKit {
             .map(|(_, value)| *value)
             .collect();
         let (status, body) = (self.refusal_saying)(&secrets.join(" "));
-        let server = world
-            .serve("8.8.8.8", move |_| answer(status, "", &body))
-            .await;
-        let steps = self.subject.connect(&world).await.test().await;
+        let transport = self.subject.connect(&world).await;
+        let server = world.serve(at, move |_| answer(status, "", &body)).await;
+        let steps = transport.test().await;
         self.subject
             .assert_clean(&format!("{steps:?}"), "the connection test");
         self.assert_nothing_sent(&server);
+        if sign_in_only {
+            let dialed = world.script.dialed();
+            assert!(!dialed.iter().any(|to| to.starts_with("8.8.8.8")));
+        }
     }
 
     fn assert_nothing_sent(&self, server: &Server) {
@@ -516,6 +604,15 @@ pub async fn smtp_server(
     world: &World,
     script: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
 ) -> Arc<Mutex<Talk>> {
+    listen(world, false, script).await
+}
+
+/// With `starttls`, TLS starts after a plain `STARTTLS`, as on port 587.
+async fn listen(
+    world: &World,
+    starttls: bool,
+    script: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+) -> Arc<Mutex<Talk>> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     world
         .script
@@ -527,37 +624,58 @@ pub async fn smtp_server(
     let heard = Arc::clone(&talk);
     tokio::spawn(async move {
         loop {
-            let (stream, _) = listener.accept().await.unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            if starttls && upgrade(&mut stream).await.is_err() {
+                continue;
+            }
             if let Ok(stream) = acceptor.accept(stream).await {
-                let _ = serve_smtp(Box::new(stream), &script, &heard).await;
+                let _ = serve_smtp(Box::new(stream), !starttls, &script, &heard).await;
             }
         }
     });
     talk
 }
 
+/// The plain part before TLS. The client sends nothing ahead of a reply.
+async fn upgrade(stream: &mut tokio::net::TcpStream) -> std::io::Result<()> {
+    for reply in ["220 ready", "250-ready\r\n250 STARTTLS", "220 go"] {
+        stream.write_all(format!("{reply}\r\n").as_bytes()).await?;
+        if reply != "220 go" {
+            let mut buffer = [0; 512];
+            if stream.read(&mut buffer).await? == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn serve_smtp(
     mut stream: BoxStream,
+    greets: bool,
     script: &(impl Fn(&str) -> Option<String> + Send + Sync),
     heard: &Mutex<Talk>,
 ) -> std::io::Result<()> {
     let mut input = String::new();
-    let mut command = "GREETING".to_owned();
+    // Empty after `STARTTLS`: the client speaks first.
+    let mut command = if greets { "GREETING" } else { "" }.to_owned();
     loop {
         let usual = match command.split([' ', ':']).next().unwrap() {
             "GREETING" => "220 ready",
-            "EHLO" => "250-ready\r\n250-8BITMIME\r\n250 AUTH PLAIN LOGIN",
+            "EHLO" => "250-ready\r\n250-8BITMIME\r\n250 AUTH PLAIN LOGIN XOAUTH2",
             "AUTH" => "235 welcome",
             "DATA" => "354 go",
             "QUIT" => "221 bye",
             _ => "250 ok",
         };
-        let reply = script(&command).unwrap_or_else(|| usual.to_owned());
-        if reply.is_empty() {
-            return Ok(());
+        if !command.is_empty() {
+            let reply = script(&command).unwrap_or_else(|| usual.to_owned());
+            if reply.is_empty() {
+                return Ok(());
+            }
+            stream.write_all(format!("{reply}\r\n").as_bytes()).await?;
+            stream.flush().await?;
         }
-        stream.write_all(format!("{reply}\r\n").as_bytes()).await?;
-        stream.flush().await?;
         let end = if command == "DATA" {
             "\r\n.\r\n"
         } else {
@@ -597,10 +715,11 @@ impl SmtpKit {
 
     async fn send(
         &self,
+        starttls: bool,
         script: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
     ) -> (SendReport, usize, Arc<Mutex<Talk>>) {
         let world = self.subject.world();
-        let talk = smtp_server(&world, script).await;
+        let talk = listen(&world, starttls, script).await;
         let transport = self.subject.connect(&world).await;
         let (recipients, message) = (self.recipients(), Stored::raw(RAW));
         let mut commit = Commit::new();
@@ -613,13 +732,22 @@ impl SmtpKit {
     }
 
     pub async fn run(self) {
+        self.run_all(false).await;
+    }
+
+    /// For a server without a port for implicit TLS.
+    pub async fn run_starttls(self) {
+        self.run_all(true).await;
+    }
+
+    async fn run_all(self, starttls: bool) {
         let logs = Logs::capture();
         let count = self.recipients().len();
         let (accepted, id) = self.accepted;
         let to = |command: &str, stage: &str| command.split([' ', ':']).next() == Some(stage);
 
         let (report, commits, talk) = self
-            .send(move |c| to(c, "DOT").then(|| accepted.to_owned()))
+            .send(starttls, move |c| to(c, "DOT").then(|| accepted.to_owned()))
             .await;
         assert_eq!(outcomes(&report), vec![Outcome::Accepted; count]);
         assert_eq!((report.upstream_id.as_deref(), commits), (id, 1));
@@ -633,27 +761,35 @@ impl SmtpKit {
         // One recipient of several is refused.
         let refuse =
             move |c: &str| (to(c, "RCPT") && c.contains(TO[1])).then(|| "550 5.1.1 no".into());
-        let (report, commits, _) = self.send(refuse).await;
+        let (report, commits, _) = self.send(starttls, refuse).await;
         let mut expected = vec![Outcome::Accepted; count];
         expected[1] = Outcome::PermanentRejection;
         assert_eq!((outcomes(&report), commits), (expected, 1));
 
         for (source, stage, reply, expected) in self.refusals {
             let refuse = move |c: &str| to(c, stage).then(|| (*reply).to_owned());
-            let (report, commits, _) = self.send(refuse).await;
+            let (report, commits, _) = self.send(starttls, refuse).await;
             let context = format!("{source} {stage} {reply}: {report:?}");
             assert_eq!(outcomes(&report), vec![*expected; count], "{context}");
             assert_eq!(commits, usize::from(*stage == "DOT"), "{context}");
         }
-        // Repeats what it was told.
-        let secrets: Vec<&str> = self
+        // Repeats what it was told. With OAuth that is the token, never what the token is made of.
+        let is_oauth = self
             .subject
             .secrets
             .iter()
-            .map(|(_, value)| *value)
-            .collect();
+            .any(|(name, _)| *name == "client_secret");
+        let secrets: Vec<&str> = if is_oauth {
+            vec!["kit-token"]
+        } else {
+            let secrets = self.subject.secrets.iter();
+            secrets.map(|(_, value)| *value).collect()
+        };
         let said = format!("550 no {} for {} via {}", TO[0], HIDDEN, secrets.join(" "));
-        self.send(move |c| to(c, "DOT").then(|| said.clone())).await;
+        let (report, ..) = self
+            .send(starttls, move |c| to(c, "DOT").then(|| said.clone()))
+            .await;
+        assert!(!format!("{report:?}").contains("kit-token"), "{report:?}");
 
         for (stage, reply, expected, commits) in [
             ("AUTH", "", Outcome::PreSubmissionFailure, 0),
@@ -662,7 +798,9 @@ impl SmtpKit {
             ("DOT", "", Outcome::Unknown, 1),
             ("DOT", "nonsense", Outcome::Unknown, 1),
         ] {
-            let (report, called, _) = self.send(move |c| to(c, stage).then(|| reply.into())).await;
+            let (report, called, _) = self
+                .send(starttls, move |c| to(c, stage).then(|| reply.into()))
+                .await;
             assert_eq!(
                 outcomes(&report),
                 vec![expected; count],
@@ -671,7 +809,7 @@ impl SmtpKit {
             assert_eq!(called, commits, "{stage} {reply}");
         }
 
-        self.tests_without_sending().await;
+        self.tests_without_sending(starttls).await;
         if self.recipients_from_header {
             let world = self.subject.world();
             let transport = self.subject.connect(&world).await;
@@ -688,9 +826,9 @@ impl SmtpKit {
         self.subject.assert_clean(&logs.text(), "the log");
     }
 
-    async fn tests_without_sending(&self) {
+    async fn tests_without_sending(&self, starttls: bool) {
         let world = self.subject.world();
-        let talk = smtp_server(&world, |_| None).await;
+        let talk = listen(&world, starttls, |_| None).await;
         let steps = self.subject.connect(&world).await.test().await;
         assert!(
             steps.iter().all(|step| step.status == TestStatus::Passed),
@@ -703,7 +841,7 @@ impl SmtpKit {
             "{commands:?}"
         );
         let refuse = |c: &str| c.starts_with("AUTH").then(|| format!("535 not {c}"));
-        smtp_server(&world, refuse).await;
+        listen(&world, starttls, refuse).await;
         let steps = self.subject.connect(&world).await.test().await;
         assert!(
             steps.iter().any(|step| step.status == TestStatus::Failed),

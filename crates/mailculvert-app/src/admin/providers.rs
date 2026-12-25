@@ -1,9 +1,18 @@
 //! What the dashboard needs to know to configure an account of each provider.
 
+mod brevo;
+mod gmail;
+mod mailersend;
+mod mailgun;
+mod mailjet;
 mod mailpit;
+mod microsoft365;
+mod postmark;
 mod resend;
+mod sendgrid;
 mod ses;
 mod smtp;
+mod smtp2go;
 
 use mailculvert_crypto::Secret;
 use mailculvert_domain::routing::AccountKind;
@@ -87,7 +96,21 @@ const TRANSPORT: Field = required(
 );
 
 /// One line per provider, in the order the dashboard shows them.
-pub const PROVIDERS: &[ProviderManifest] = &[smtp::FORM, ses::FORM, resend::FORM, mailpit::FORM];
+pub const PROVIDERS: &[ProviderManifest] = &[
+    smtp::FORM,
+    ses::FORM,
+    resend::FORM,
+    gmail::FORM,
+    microsoft365::FORM,
+    mailgun::FORM,
+    sendgrid::FORM,
+    brevo::FORM,
+    postmark::FORM,
+    mailjet::FORM,
+    smtp2go::FORM,
+    mailersend::FORM,
+    mailpit::FORM,
+];
 
 impl ProviderManifest {
     pub fn find(kind: &str) -> Option<&'static Self> {
