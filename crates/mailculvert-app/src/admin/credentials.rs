@@ -24,7 +24,6 @@ use crate::{
         storage,
     },
     ports::Clock,
-    runtime::is_urgent,
     submit::Submitter,
 };
 
@@ -175,7 +174,7 @@ impl Administration {
         let Scope::Environment(tenant) = proof.scope() else {
             return Err(ErrorCode::ValidationFailed.into());
         };
-        if draft.allowed_classes.iter().copied().any(is_urgent) {
+        if draft.allowed_classes.iter().any(|class| class.is_urgent()) {
             caller.authorize(right::ClassHighPriority, proof.scope())?;
         }
         caller.verified_within(RECENT)?;

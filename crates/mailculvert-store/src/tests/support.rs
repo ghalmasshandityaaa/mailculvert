@@ -420,8 +420,8 @@ pub async fn add_limit(
     let (kind, period) = (owner.kind(), serde_json::to_string(&period).unwrap());
     exec(
         store,
-        "INSERT INTO quota_limits (id, owner_kind, owner_id, unit, cap, period, lock_seq, version)
-         VALUES (?, ?, ?, ?, ?, ?, 0, 1)",
+        "INSERT INTO quota_limits (id, owner_kind, owner_id, purpose, unit, cap, period, lock_seq, version)
+         VALUES (?, ?, ?, 'cap', ?, ?, ?, 0, 1)",
         &args![id, kind, owner.id(), unit.as_str(), cap as i64, period],
     )
     .await;
@@ -442,7 +442,7 @@ impl Site {
         let document = serde_json::to_string(&policy).unwrap();
         exec(
             &self.store,
-            "INSERT INTO routing_policies (id, workspace_id, name, active_version) VALUES (?, ?, 'policy', 1)",
+            "INSERT INTO routing_policies (id, workspace_id, name, active_version, edit) VALUES (?, ?, 'policy', 1, 1)",
             &args![self.policy, self.tenant.workspace],
         )
         .await;

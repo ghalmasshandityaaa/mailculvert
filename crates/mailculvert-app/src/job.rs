@@ -36,6 +36,7 @@ use tokio::{sync::watch, time::Instant};
 
 use crate::{
     dispatch::{Delivery, Dispatcher, RecipientResult, Stop, Verdict},
+    operate::SimulationError,
     ports::{
         AccountRecord, BoxFuture, ClaimedJob, Clock, CommitPoint, DispatchStore, JobOrder, Lease,
         LeaseError, OutboundMessage, PastAttemptRow, PayloadReader, PayloadSource, PayloadStore,
@@ -168,6 +169,9 @@ impl<'a, S: DispatchStore, P: PayloadStore, A: Providers> Run<'a, S, P, A> {
         if replay {
             if self.forbids_replay(&check, now) {
                 return self.hold(NEVER).await;
+            }
+            if check.order == JobOrder::Requeue {
+                return self.hold(now).await;
             }
         } else if let Some((end, reason)) = self.apply(&check, now)? {
             return self.release(end, now, reason).await;
@@ -635,9 +639,13 @@ impl<'a, S: DispatchStore, P: PayloadStore, A: Providers> Run<'a, S, P, A> {
         } else if !check.sender_allowed {
             let code = ErrorCode::SenderNotAuthorized;
             (LeaseEnd::Done, code, RecipientLifecycle::reject, "sender")
-        } else if check.order == JobOrder::Pause {
+        } else if let Some(end) = match check.order {
+            JobOrder::Pause => Some(LeaseEnd::Pause),
+            JobOrder::Requeue => Some(LeaseEnd::Requeue),
+            JobOrder::Proceed | JobOrder::Cancel => None,
+        } {
             if self.deadline.is_none() {
-                return Ok(Some((LeaseEnd::Pause, None)));
+                return Ok(Some((end, None)));
             }
             // The caller is told that nothing was sent, so nothing may wait either.
             let code = ErrorCode::NoEligibleRoute;
@@ -651,7 +659,7 @@ impl<'a, S: DispatchStore, P: PayloadStore, A: Providers> Run<'a, S, P, A> {
     }
 
     fn forbids_replay(&self, check: &Recheck, now: Timestamp) -> bool {
-        check.order != JobOrder::Proceed
+        matches!(check.order, JobOrder::Pause | JobOrder::Cancel)
             || !check.sender_allowed
             || now >= self.job.submission.expires_at()
             || self
@@ -928,6 +936,35 @@ impl<'a, S: DispatchStore, P: PayloadStore, A: Providers> Run<'a, S, P, A> {
             first.started_at,
             manifest.idempotency?,
         ))
+    }
+
+    /// Decides as [`Self::turn`] would, once for every group of recipients that share a rule. Takes no
+    /// permit and writes nothing.
+    pub async fn simulate(
+        mut self,
+        policy: Option<Policy>,
+        seed: u64,
+    ) -> Result<Vec<Decision>, SimulationError> {
+        let now = self.dispatcher.clock.now();
+        let inputs = self.routing_inputs(now).await.map_err(|stop| match stop {
+            Stop::Store(error) => SimulationError::Store(error),
+            _ => SimulationError::NoPolicy,
+        })?;
+        let mut targets = self.targets(false);
+        if targets.is_empty() {
+            targets = (0..self.job.recipients.len()).collect();
+            self.past.clear();
+        }
+        let request = self.request(&inputs, &targets, false).await;
+        let request = request.map_err(|error| match error {
+            StoreError::Corrupt(_) => SimulationError::PayloadUnreadable,
+            error => SimulationError::Store(error),
+        })?;
+        let policy = policy.as_ref().or(inputs.policy.as_ref());
+        let policy = policy.ok_or(SimulationError::NoPolicy)?;
+        Ok(self
+            .dispatcher
+            .decide_all(policy, &inputs, request, now, seed))
     }
 
     /// What a synchronous caller may be told. Only recorded facts count: without a completed

@@ -24,7 +24,8 @@ use mailculvert_domain::{
     rules::SenderPattern,
     state::{
         AccountState, AttemptLifecycle, AttemptOutcome, AttemptPhase, JobLifecycle, JobState,
-        LeaseEnd, MessageState, RecipientLifecycle, RecipientOutcome, RecipientState,
+        LeaseEnd, MessageState, OperatorOrder, RecipientLifecycle, RecipientOutcome,
+        RecipientState,
     },
     submission::{EnvelopeSender, Environment, MessageClass, Origin, Submission, TenantScope},
     time::Timestamp,
@@ -60,6 +61,8 @@ pub(crate) struct Job {
     pub fence: i64,
     pub attempt_count: i64,
     pub run_at: Timestamp,
+    pub expires_at: Timestamp,
+    pub requested: Option<OperatorOrder>,
     size: i64,
 }
 
@@ -67,7 +70,8 @@ impl Job {
     pub async fn load(tx: &mut Tx, id: JobId) -> Result<Self, Fault> {
         let row = tx
             .row(
-                "SELECT j.message_id, j.class, j.state, j.fence, j.attempt_count, j.run_at,
+                "SELECT j.message_id, j.class, j.state, j.fence, j.attempt_count, j.run_at, j.expires_at,
+                   j.requested_order,
                    m.workspace_id, m.project_id, m.environment, m.size_bytes, s.credential_id
                  FROM jobs j JOIN messages m ON m.id = j.message_id JOIN submissions s ON s.id = m.submission_id
                  WHERE j.id = ?",
@@ -85,6 +89,8 @@ impl Job {
             fence: row.int("fence")?,
             attempt_count: row.int("attempt_count")?,
             run_at: row.time("run_at")?,
+            expires_at: row.time("expires_at")?,
+            requested: row.opt_parse("requested_order")?,
             size: row.int("size_bytes")?,
         })
     }
@@ -196,6 +202,9 @@ pub(crate) async fn close_attempt(
 ) -> Result<(), Fault> {
     let outcome = closed.outcome().ok_or(Fault::corrupt("attempt outcome"))?;
     let reply_codes = codes(reply);
+    let accepted = achieved.iter();
+    let accepted = accepted.filter(|one| one.outcome == RecipientOutcome::Accepted);
+    let accepted = accepted.count();
     tx.execute(
         "UPDATE attempts SET phase = ?, outcome = ?, upstream_id = ?, smtp_code = ?, enhanced_code = ?, error = ?,
            finished_at = ? WHERE id = ?",
@@ -218,6 +227,8 @@ pub(crate) async fn close_attempt(
         "attempt_finished",
         json!({
             "outcome": outcome,
+            "recipients": achieved.len(),
+            "accepted": accepted,
             "smtp_code": reply_codes.smtp,
             "enhanced_code": reply_codes.enhanced,
         }),
@@ -293,9 +304,6 @@ pub(crate) async fn close_attempt(
         )
         .await?;
     }
-    let accepted = achieved
-        .iter()
-        .filter(|one| one.outcome == RecipientOutcome::Accepted);
     journal.metric(json!({
         "kind": "attempt_finished",
         "attempt": attempt.id,
@@ -308,7 +316,7 @@ pub(crate) async fn close_attempt(
         "ordinal": attempt.ordinal,
         "outcome": outcome,
         "recipients": achieved.len(),
-        "accepted": accepted.count(),
+        "accepted": accepted,
         "bytes": job.size,
         "started_at": attempt.started_at,
         "finished_at": now,
@@ -330,15 +338,16 @@ pub(crate) async fn recipient_states(
     rows.iter().map(|row| row.parse("state")).collect()
 }
 
-async fn derive_message(tx: &mut Tx, message: MessageId) -> Result<(), Fault> {
+async fn derive_message(tx: &mut Tx, message: MessageId) -> Result<Vec<RecipientState>, Fault> {
     let states = recipient_states(tx, message).await?;
-    let state = MessageState::derive(states).ok_or(Fault::corrupt("message state"))?;
+    let state =
+        MessageState::derive(states.iter().copied()).ok_or(Fault::corrupt("message state"))?;
     tx.execute(
         "UPDATE messages SET state = ? WHERE id = ?",
         &args![state.as_str(), message],
     )
     .await?;
-    Ok(())
+    Ok(states)
 }
 
 pub(crate) struct Ending<'a> {
@@ -374,11 +383,31 @@ pub(crate) async fn end_lease(
         ],
     )
     .await?;
-    derive_message(tx, job.message).await?;
+    let states = derive_message(tx, job.message).await?;
     if state.is_terminal() {
+        let is_failed = |state: &RecipientState| {
+            matches!(
+                state,
+                RecipientState::Rejected | RecipientState::Expired | RecipientState::Dead
+            )
+        };
+        let mut dead = None;
+        if states.iter().any(is_failed) {
+            let first = "SELECT reason FROM recipients WHERE message_id = ? AND reason IS NOT NULL
+                         AND state IN ('rejected', 'expired', 'dead') ORDER BY position LIMIT 1";
+            let first = tx.row(first, &args![job.message]).await?;
+            let first = first.as_ref().map(|row| row.text("reason")).transpose()?;
+            let reason = ending.reason.or(first).unwrap_or(state.as_str());
+            dead = Some((now, reason.to_owned()));
+        }
         tx.execute(
-            "UPDATE messages SET finished_at = ? WHERE id = ?",
-            &args![now, job.message],
+            "UPDATE messages SET finished_at = ?, dead_at = ?, dead_reason = ? WHERE id = ?",
+            &args![
+                now,
+                dead.as_ref().map(|(at, _)| *at),
+                dead.as_ref().map(|(_, reason)| reason.as_str()),
+                job.message
+            ],
         )
         .await?;
     }
@@ -420,67 +449,66 @@ pub(crate) async fn suppressed_recipients(
     rows.iter().map(|row| row.parse("id")).collect()
 }
 
-#[derive(Clone, Copy)]
+/// What takes turns: the jobs of one project environment.
+#[derive(Clone)]
 struct Candidate {
     id: JobId,
-    project: ProjectId,
+    lane: String,
 }
 
-/// The next `limit` due jobs of a class: the first of every project, then the second of every project,
-/// and so on. Each round goes through the projects in ID order, starting behind `last`. Takes no lock,
+/// The next `limit` due jobs of a class: the first of every lane, then the second of every lane, and so
+/// on. Each round goes through the lanes in ID order, starting behind `last`. Takes no lock,
 /// because PostgreSQL allows none on a ranking.
 async fn candidates(
     tx: &mut Tx,
     class: MessageClass,
     now: Timestamp,
-    last: Option<ProjectId>,
+    last: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Candidate>, Fault> {
-    let (sql, class_arguments) = tx.dialect().due_projects();
+    let (sql, class_arguments) = tx.dialect().due_lanes();
     let mut arguments = vec![Arg::from(class.as_str()); class_arguments];
-    let behind = last.map(|id| id.to_string()).unwrap_or_default();
-    arguments.extend(args![now, behind, signed(limit as u64)?]);
-    let projects = tx.rows(sql, &arguments).await?;
+    let behind = last.unwrap_or_default();
+    arguments.extend(args![now, class.as_str(), behind, signed(limit as u64)?]);
+    let lanes = tx.rows(sql, &arguments).await?;
 
-    // With one job from every other project, no project can contribute more than this.
-    let depth = signed((limit - projects.len().min(limit) + 1) as u64)?;
+    // With one job from every other lane, no lane can contribute more than this.
+    let depth = signed((limit - lanes.len().min(limit) + 1) as u64)?;
     let mut ranked = Vec::new();
     // SQLite allows 500 terms in a compound SELECT.
-    for projects in projects.chunks(200) {
+    for lanes in lanes.chunks(200) {
         let mut sql = String::new();
-        let mut arguments = Vec::with_capacity(projects.len() * 4);
-        for (i, project) in projects.iter().enumerate() {
+        let mut arguments = Vec::with_capacity(lanes.len() * 4);
+        for (i, lane) in lanes.iter().enumerate() {
             let union = if i == 0 { "" } else { " UNION ALL " };
             sql.push_str(union);
-            sql.push_str("SELECT id, project_id, due_at FROM (SELECT id, project_id, due_at FROM jobs {FORCE jobs_due}
-                          WHERE class = ? AND due_project_id = ? AND due_at <= ? ORDER BY due_at, id LIMIT ?) q");
+            sql.push_str("SELECT id, lane, due_at FROM (SELECT id, lane, due_at FROM jobs {FORCE jobs_due}
+                          WHERE class = ? AND due_lane = ? AND due_at <= ? ORDER BY due_at, id LIMIT ?) q");
             sql.push_str(&i.to_string());
-            arguments.extend(args![
-                class.as_str(),
-                project.text("project_id")?,
-                now,
-                depth
-            ]);
+            arguments.extend(args![class.as_str(), lane.text("lane")?, now, depth]);
         }
         let mut due = Vec::new();
         for row in tx.rows(sql, &arguments).await? {
             due.push((
-                row.parse::<ProjectId>("project_id")?,
+                row.text("lane")?.to_owned(),
                 row.int("due_at")?,
                 row.parse::<JobId>("id")?,
             ));
         }
         due.sort_unstable();
         let mut turn = 0_usize;
-        let mut before = None;
-        for (project, _, id) in due {
-            turn = if before == Some(project) { turn + 1 } else { 0 };
-            before = Some(project);
-            ranked.push((turn, Candidate { id, project }));
+        let mut before = String::new();
+        for (lane, _, id) in due {
+            turn = if before == lane { turn + 1 } else { 0 };
+            before.clone_from(&lane);
+            ranked.push((turn, Candidate { id, lane }));
         }
     }
-    let wrapped = |project| last.is_some_and(|last| project <= last);
-    ranked.sort_unstable_by_key(|(turn, job)| (*turn, wrapped(job.project), job.project));
+    let wrapped = |lane: &str| last.is_some_and(|last| lane <= last);
+    ranked.sort_unstable_by(|(turn, job), (other_turn, other)| {
+        let key = (turn, wrapped(&job.lane), &job.lane);
+        key.cmp(&(other_turn, wrapped(&other.lane), &other.lane))
+    });
     ranked.truncate(limit);
     Ok(ranked.into_iter().map(|(_, job)| job).collect())
 }
@@ -491,7 +519,7 @@ async fn lock_due(
     tx: &mut Tx,
     class: MessageClass,
     now: Timestamp,
-    last: Option<ProjectId>,
+    last: Option<&str>,
     count: usize,
 ) -> Result<Vec<(Candidate, JobState)>, Fault> {
     let mut locked = Vec::with_capacity(count);
@@ -516,13 +544,13 @@ async fn lock_due(
             states.insert(row.parse::<JobId>("id")?, row.parse::<JobState>("state")?);
         }
         let mine = fresh.iter();
-        locked.extend(mine.filter_map(|job| Some((*job, *states.get(&job.id)?))));
+        locked.extend(mine.filter_map(|job| Some((job.clone(), *states.get(&job.id)?))));
     }
     Ok(locked)
 }
 
-/// Claimed jobs, and the project served last in each class.
-type Claim = (Vec<ClaimedJob>, Vec<(MessageClass, ProjectId)>);
+/// Claimed jobs, and the lane served last in each class.
+type Claim = (Vec<ClaimedJob>, Vec<(MessageClass, String)>);
 
 impl Store {
     pub(crate) async fn claim_jobs(
@@ -535,9 +563,9 @@ impl Store {
         let mut jobs = Vec::new();
         let mut served = Vec::new();
         for (class, count) in &request.quota {
-            let last = self.last_served().get(class).copied();
-            let locked = lock_due(tx, *class, now, last, *count as usize).await?;
-            served.extend(locked.last().map(|(job, _)| (*class, job.project)));
+            let last = self.last_served().get(class).cloned();
+            let locked = lock_due(tx, *class, now, last.as_deref(), *count as usize).await?;
+            served.extend(locked.last().map(|(job, _)| (*class, job.lane.clone())));
             jobs.extend(locked.into_iter().map(|(job, state)| (job.id, state)));
         }
         if jobs.is_empty() {
@@ -567,7 +595,7 @@ impl Store {
         Ok(End::Commit((claimed, served)))
     }
 
-    fn last_served(&self) -> MutexGuard<'_, HashMap<MessageClass, ProjectId>> {
+    fn last_served(&self) -> MutexGuard<'_, HashMap<MessageClass, String>> {
         self.last_served
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -709,7 +737,7 @@ impl Store {
         Ok(result)
     }
 
-    fn open_envelope(&self, row: &Row, message: MessageId) -> Result<Submission, Fault> {
+    pub(crate) fn open_envelope(&self, row: &Row, message: MessageId) -> Result<Submission, Fault> {
         let context = FieldContext {
             table: "messages",
             column: "envelope_enc",
@@ -997,19 +1025,22 @@ impl Store {
         let mut tx = self.db.read().await?;
         let row = tx
             .row(
-                "SELECT j.requested_order, j.message_id, m.id, m.workspace_id, m.project_id, m.environment,
-                   m.envelope_enc
+                "SELECT j.requested_order, j.lane, j.class, j.message_id, m.id, m.workspace_id, m.project_id,
+                   m.environment, m.envelope_enc
                  FROM jobs j JOIN messages m ON m.id = j.message_id
                  WHERE j.id = ? AND j.fence = ? AND j.state = 'leased'",
                 &args![lease.job, lease.fence],
             )
             .await?
             .ok_or(Fault::Lost)?;
-        let order = match row.opt_text("requested_order")? {
+        let paused = "SELECT 1 AS paused FROM queue_pauses WHERE lane IN ('', ?) AND class IN ('', ?) LIMIT 1";
+        let part = args![row.text("lane")?, row.text("class")?];
+        let order = match row.opt_parse("requested_order")? {
+            Some(OperatorOrder::Pause) => JobOrder::Pause,
+            Some(OperatorOrder::Cancel) => JobOrder::Cancel,
+            Some(OperatorOrder::Resume) => return Err(Fault::corrupt("requested_order")),
+            None if tx.row(paused, &part).await?.is_some() => JobOrder::Requeue,
             None => JobOrder::Proceed,
-            Some("pause") => JobOrder::Pause,
-            Some("cancel") => JobOrder::Cancel,
-            Some(_) => return Err(Fault::corrupt("requested_order")),
         };
         let message = row.parse("message_id")?;
         let submission = self.open_envelope(&row, message)?;
@@ -1089,7 +1120,7 @@ fn drop_recipient(from: RecipientState, wanted: RecipientState) -> Result<Recipi
     Ok(dropped.state())
 }
 
-async fn change_recipient(
+pub(crate) async fn change_recipient(
     tx: &mut Tx,
     journal: &mut Journal,
     recipient: RecipientId,
@@ -1112,7 +1143,7 @@ async fn change_recipient(
     Ok(())
 }
 
-async fn sender_allowed(
+pub(crate) async fn sender_allowed(
     tx: &mut Tx,
     submission: &Submission,
     now: Timestamp,
@@ -1151,7 +1182,7 @@ async fn sender_allowed(
         .any(|pattern| pattern.matches(&parts.sender)))
 }
 
-fn sealed_payload(row: &Row) -> Result<SealedPayload, Fault> {
+pub(crate) fn sealed_payload(row: &Row) -> Result<SealedPayload, Fault> {
     Ok(SealedPayload {
         id: row.parse("payload_id")?,
         inline: row

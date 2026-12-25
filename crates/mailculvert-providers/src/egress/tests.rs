@@ -1,10 +1,90 @@
 use std::{io::ErrorKind, net::SocketAddr};
 
+use hickory_resolver::{
+    config::{ConnectionConfig, NameServerConfig, ResolverConfig},
+    net::runtime::TokioRuntimeProvider,
+    proto::{
+        op::{Message, ResponseCode},
+        rr::{Name, Record, rdata},
+    },
+};
 use mailculvert_smtp::client::Connector;
-use tokio::{net::TcpListener, time::Instant};
+use tokio::{
+    net::{TcpListener, UdpSocket},
+    time::Instant,
+};
 
 use super::{AddressClass::*, *};
 use crate::testing::{SILENT, Script};
+
+/// A name server on this host, so that the real resolver reads real answers.
+async fn name_server() -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buffer = [0; 512];
+        loop {
+            let (length, from) = socket.recv_from(&mut buffer).await.unwrap();
+            let request = Message::from_vec(&buffer[..length]).unwrap();
+            let query = request.queries[0].clone();
+            let mut response = Message::response(request.metadata.id, request.metadata.op_code);
+            response.metadata.recursion_desired = true;
+            response.metadata.recursion_available = true;
+            response.add_query(query.clone());
+            let name = |text: &str| Name::from_ascii(text).unwrap();
+            let record = |owner: &str, data: RData| Record::from_rdata(name(owner), 60, data);
+            let parts = vec!["v=spf1 ".to_owned(), "-all".to_owned()];
+            let text = record(
+                "txt.test.",
+                RData::TXT(rdata::TXT::try_new(parts.into_iter().map(String::into_bytes)).unwrap()),
+            );
+            let alias = record("alias.test.", RData::CNAME(rdata::CNAME(name("TXT.test."))));
+            match (query.name().to_ascii().as_str(), query.query_type()) {
+                ("txt.test.", RecordType::TXT) => {
+                    response.add_answer(text);
+                }
+                ("alias.test.", RecordType::TXT) => {
+                    response.add_answer(alias).add_answer(text);
+                }
+                ("alias.test.", RecordType::CNAME) => {
+                    response.add_answer(alias);
+                }
+                ("null.test.", RecordType::MX) => {
+                    let null = RData::MX(rdata::MX::new(0, Name::root()));
+                    response.add_answer(record("null.test.", null));
+                }
+                ("gone.test.", _) => response.metadata.response_code = ResponseCode::NXDomain,
+                ("broken.test.", _) => response.metadata.response_code = ResponseCode::ServFail,
+                _ => {}
+            }
+            let response = response.to_vec().unwrap();
+            socket.send_to(&response, from).await.unwrap();
+        }
+    });
+    address
+}
+
+#[tokio::test]
+async fn records_and_failures_are_told_apart() {
+    let server = name_server().await;
+    let mut connection = ConnectionConfig::udp();
+    connection.port = server.port();
+    let server = NameServerConfig::new(server.ip(), true, vec![connection]);
+    let config = ResolverConfig::from_parts(None, Vec::new(), vec![server]);
+    let builder = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
+    let network = SystemNetwork(builder.build().unwrap());
+    let ask = |name, kind| network.records(name, kind);
+    let split = DnsRecord::Txt(vec![b"v=spf1 ".to_vec(), b"-all".to_vec()]);
+    assert_eq!(ask("txt.test", DnsKind::Txt).await, Ok(vec![split.clone()]));
+    assert_eq!(ask("alias.test", DnsKind::Txt).await, Ok(vec![split]));
+    let target = DnsRecord::Cname("txt.test".to_owned());
+    assert_eq!(ask("alias.test", DnsKind::Cname).await, Ok(vec![target]));
+    let null = DnsRecord::Mx(0, String::new());
+    assert_eq!(ask("null.test", DnsKind::Mx).await, Ok(vec![null]));
+    assert_eq!(ask("gone.test", DnsKind::Txt).await, Ok(Vec::new()));
+    assert_eq!(ask("empty.test", DnsKind::Txt).await, Ok(Vec::new()));
+    assert_eq!(ask("broken.test", DnsKind::Txt).await, Err(DnsFailed));
+}
 
 /// The script refuses every connection, so this is what a permitted destination looks like.
 const PERMITTED: EgressError = EgressError::Unreachable(ErrorKind::ConnectionRefused);

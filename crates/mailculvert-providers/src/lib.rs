@@ -2,6 +2,7 @@
 //!
 //! The rules are in `docs/architecture.md` sections 5 and 12.
 
+pub mod dns;
 pub mod egress;
 pub mod http;
 pub mod providers;

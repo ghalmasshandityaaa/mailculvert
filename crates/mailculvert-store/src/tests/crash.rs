@@ -28,7 +28,10 @@ use super::support::{
     Directory, NOW, Site, add_limit, add_site, at, entry, new_account, new_credential, open,
     pending, request, state_change,
 };
-use crate::{AuditCheck, Db, Store};
+use crate::{
+    AuditCheck, Db, MigrateError, Store,
+    migrate::{MIGRATIONS, Migration, migrate},
+};
 
 const STOP_AT: &str = "MAILCULVERT_TEST_STOP_AT";
 const SITE: &str = "MAILCULVERT_TEST_SITE";
@@ -361,4 +364,71 @@ async fn check(site: &Site, reports: &[String], stop_at: u32) -> String {
     let states = site.recipient_states(message).await;
     assert_eq!(states, [State::ProviderAccepted; 2], "stop {stop_at}");
     outcome.to_owned()
+}
+
+/// A newer version, started by mistake while the gateway runs.
+#[tokio::test]
+#[ignore = "the child process of `a_newer_version_cannot_migrate_under_a_running_one`"]
+async fn newer_version() {
+    let Ok(path) = std::env::var(SITE) else {
+        return;
+    };
+    let db = Db::sqlite(Path::new(&path)).await.unwrap();
+    let mut migrations = MIGRATIONS.to_vec();
+    migrations.push(Migration {
+        version: 2,
+        source: "CREATE TABLE newer (x BIGINT NOT NULL); DROP TABLE outbox;",
+    });
+    match migrate(&db, &migrations, at(1)).await {
+        Ok(()) => say("migrated"),
+        Err(MigrateError::InUse) => say("refused"),
+        Err(error) => panic!("{error}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newer_version_cannot_migrate_under_a_running_one() {
+    let directory = Directory::new();
+    let path = directory.path().join("live");
+    let db = Db::sqlite(&path).await.unwrap();
+    db.migrate(NOW).await.unwrap();
+    let newer = || {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::crash::newer_version",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(SITE, &path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        let word = text.lines().find_map(|line| line.strip_prefix('@'));
+        word.map(str::to_owned)
+    };
+    let schema = async || {
+        let db = Db::sqlite(&path).await.unwrap();
+        let mut tx = db.read().await.unwrap();
+        let sql = "SELECT name || COALESCE(sql, '') AS text FROM sqlite_master
+                   UNION ALL SELECT 'version ' || version FROM schema_migrations ORDER BY 1";
+        let rows = tx.rows(sql, &[]).await.unwrap();
+        let texts = rows.iter().map(|row| row.text("text").unwrap().to_owned());
+        texts.collect::<Vec<_>>()
+    };
+    let before = schema().await;
+    assert_eq!(newer().as_deref(), Some("refused"));
+    assert_eq!(schema().await, before);
+    db.check_schema().await.unwrap();
+
+    // Once the older one has ended, the newer one may, and the older one then refuses in its turn.
+    db.close().await;
+    drop(db);
+    assert_eq!(newer().as_deref(), Some("migrated"));
+    assert_ne!(schema().await, before);
+    let db = Db::sqlite(&path).await.unwrap();
+    for refused in [db.check_schema().await, db.migrate(at(2)).await] {
+        let newer = matches!(refused, Err(MigrateError::NewerDatabase { found: 2, .. }));
+        assert!(newer, "{refused:?}");
+    }
 }

@@ -8,8 +8,8 @@ use mailculvert_domain::{
     id::{AccountId, PolicyId, PoolId, WorkspaceId},
     permission::Scope,
     routing::{
-        AccountKind, AttemptLimits, Catalog, ExclusionReason, Member, Policy, PolicyDraft, Pool,
-        Sampling, Strategy, Target,
+        AccountKind, AttemptLimits, Catalog, Cost, ExclusionReason, Member, Policy, PolicyDraft,
+        Pool, Sampling, Strategy, Target,
     },
     rules::{Action, Name, SenderPattern},
     state::{AccountState, BreakerState},
@@ -108,7 +108,7 @@ pub(super) fn parse_senders(
     senders
 }
 
-pub(super) fn parse_name(text: String, errors: &mut Vec<FieldError>) -> Option<Name> {
+pub(crate) fn parse_name(text: String, errors: &mut Vec<FieldError>) -> Option<Name> {
     let name = Name::try_from(text).ok();
     if name.is_none() {
         errors.push(FieldError::new(
@@ -365,6 +365,35 @@ impl Administration {
         };
         let changed = self.store.change_account_state(change, audit).await?;
         tracing::info!(event = "account.state_changed", account = %account.id, state = %state);
+        self.changes
+            .publish(account.scope(), Subject::Account(account.id));
+        Ok(changed)
+    }
+
+    /// What a message or a recipient costs through this account, for routing by price.
+    pub async fn set_account_cost(
+        &self,
+        proof: Proof<'_, right::ProviderManage>,
+        id: AccountId,
+        cost: Option<Cost>,
+        version: i64,
+    ) -> Result<Account, Refusal> {
+        let scope = proof.scope();
+        let account = self.account_in(scope, id).await?;
+        let change = (
+            Some(json!({ "cost": account.cost })),
+            Some(json!({ "cost": cost })),
+        );
+        let audit = AuditEntry::by(
+            proof.caller(),
+            &*self.entropy,
+            account.scope(),
+            "account.cost",
+            id.to_string(),
+            change,
+        );
+        let changed = self.store.set_account_cost(scope, id, version, cost, audit);
+        let changed = changed.await?;
         self.changes
             .publish(account.scope(), Subject::Account(account.id));
         Ok(changed)

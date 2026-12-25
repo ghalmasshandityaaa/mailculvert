@@ -6,12 +6,12 @@ use mailculvert_app::{
     admin::ChangeError,
     ports::{LeaseError, StoreError},
 };
-use mailculvert_domain::{quota::QuotaError, state::InvalidTransition};
+use mailculvert_domain::{quota::QuotaError, rules::Problems, state::InvalidTransition};
 
-pub(crate) type Source = Box<dyn Error + Send + Sync>;
+pub type Source = Box<dyn Error + Send + Sync>;
 
 #[derive(Debug)]
-pub(crate) enum Fault {
+pub enum Fault {
     /// A deadlock, a serialization failure or a busy database. The transaction was rolled back, so
     /// running it again is safe.
     Contention(Source),
@@ -21,6 +21,9 @@ pub(crate) enum Fault {
     NotFound,
     Stale,
     LastAccount,
+    /// More would be given back than was used.
+    BelowZero,
+    Policy(Problems),
     Refused(InvalidTransition),
     Store(StoreError),
 }
@@ -55,9 +58,12 @@ impl From<Fault> for StoreError {
             Fault::Store(error) => error,
             Fault::Contention(source) | Fault::Duplicate(source) => Self::Unavailable(source),
             Fault::Refused(_) => Self::Corrupt("state transition"),
-            Fault::Lost | Fault::NotFound | Fault::Stale | Fault::LastAccount => {
-                Self::Corrupt("missing row")
-            }
+            Fault::Lost
+            | Fault::NotFound
+            | Fault::Stale
+            | Fault::LastAccount
+            | Fault::BelowZero
+            | Fault::Policy(_) => Self::Corrupt("missing row"),
         }
     }
 }
@@ -78,6 +84,8 @@ impl From<Fault> for ChangeError {
             Fault::Stale => Self::Stale,
             Fault::Duplicate(_) => Self::Duplicate,
             Fault::LastAccount => Self::LastAccount,
+            Fault::BelowZero => Self::BelowZero,
+            Fault::Policy(problems) => Self::Policy(problems),
             Fault::Refused(error) => Self::Refused(error),
             other => Self::Store(other.into()),
         }

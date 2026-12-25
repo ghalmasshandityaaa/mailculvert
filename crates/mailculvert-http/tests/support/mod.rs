@@ -4,18 +4,30 @@
 #[path = "../../../mailculvert-app/tests/memory/mod.rs"]
 pub mod memory;
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 
 use mailculvert_app::{
     admin::{
-        Account, Administration, AttemptRecord, Changes, Credential, CredentialAccess,
-        CredentialKind, MessageDetail, MessageSummary, RecipientDetail, TimelineEvent,
+        Account, AdminStore as _, Administration, AttemptRecord, Changes, Credential,
+        CredentialAccess, CredentialKind, MessageDetail, MessageSummary, NewAccount,
+        RecipientDetail, TimelineEvent,
     },
     dispatch::{Config as Dispatching, Dispatcher},
-    identity::Identity,
+    identity::{Actor, AuditEntry, Identity},
+    operate::{
+        LimitRecord, LimitStore as _, NewPolicy, NewSuppressions, Operations, PolicyStore as _,
+        Reason, SuppressionStore as _,
+    },
     ports::{
-        BoxFuture, Clock, CommitPoint, OutboundMessage, SendReport, TestStatus, TestStep,
-        Transport, TransportKind,
+        AcceptRequest, BoxFuture, Clock, CommitPoint, OutboundMessage, SealedPayload, SendReport,
+        SubmissionStore, TestStatus, TestStep, Transport, TransportKind,
     },
     runtime::{Manifest, Providers},
 };
@@ -24,12 +36,14 @@ use mailculvert_domain::{
     error::DomainError,
     id::*,
     permission::{BuiltinRole, Scope},
-    quota::Provider,
-    routing::AccountKind,
+    quota::{Limit, LimitOwner, Period, Provider, Purpose, Unit},
+    routing::{AccountKind, PolicyDocument},
+    rules::Name,
     state::*,
     submission::*,
 };
 use mailculvert_http::{Config, Intake, Services, router, serve};
+use mailculvert_store::{Db, Store, sql::Arg};
 use mailculvert_testkit::{
     MemoryPayloads, MemoryStore, ScriptedProviders, SeededEntropy, TestClock, fixture,
 };
@@ -80,7 +94,31 @@ impl Transport for PassingTransport {
     }
 }
 
+/// The SQLite file of one site, removed at the end.
+pub struct Directory(std::path::PathBuf);
+
+impl Directory {
+    fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("site-{}-{next}", std::process::id());
+        let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 pub struct Site {
+    /// What operators work on. A real store, because its rules are in SQL.
+    pub store: Store,
+    pub db: Db,
+    _directory: Directory,
     pub address: SocketAddr,
     pub clock: Arc<TestClock>,
     pub keyring: Arc<Keyring>,
@@ -133,6 +171,13 @@ pub async fn site_with(change: impl FnOnce(&mut Config), intake: Option<Arc<dyn 
             poll: Duration::from_secs(1),
         },
     );
+    let dispatcher = dispatcher.unwrap();
+    let directory = Directory::new();
+    let db = Db::sqlite(&directory.0.join("site.db")).await.unwrap();
+    db.migrate(fixture::START).await.unwrap();
+    let entropy = Arc::new(SeededEntropy::new(6));
+    let store = Store::open(db.clone(), keyring.clone(), entropy);
+    let store = store.await.unwrap();
     let mut config = Config::new("mx.example.com".parse().unwrap());
     change(&mut config);
     let services = Services {
@@ -144,8 +189,14 @@ pub async fn site_with(change: impl FnOnce(&mut Config), intake: Option<Arc<dyn 
             Arc::new(SeededEntropy::new(4)),
             changes.clone(),
         ),
+        operations: Operations::new(
+            Arc::new(store.clone()),
+            dispatcher.clone(),
+            Arc::new(SeededEntropy::new(7)),
+            changes.clone(),
+        ),
         credentials: CredentialAccess::new(Arc::new(admin.clone()), keyring.clone(), clock.clone()),
-        intake: intake.unwrap_or_else(|| Arc::new(dispatcher.unwrap())),
+        intake: intake.unwrap_or_else(|| Arc::new(dispatcher)),
         clock: clock.clone(),
         entropy: Arc::new(SeededEntropy::new(5)),
     };
@@ -156,6 +207,9 @@ pub async fn site_with(change: impl FnOnce(&mut Config), intake: Option<Arc<dyn 
     let grace = Duration::from_secs(2);
     let server = tokio::spawn(serve(listener, router, stopping.clone(), grace));
     Site {
+        store,
+        db,
+        _directory: directory,
         address,
         clock: clock.clone(),
         identity: Arc::new(identity(2)),
@@ -318,6 +372,36 @@ pub fn credential_id(n: u8) -> CredentialId {
     CredentialId::new(fixture::START, [n; 10])
 }
 
+pub fn replay_id(n: u8) -> MessageId {
+    MessageId::new(fixture::START, [n + 100; 10])
+}
+
+pub fn policy_id(n: u8) -> PolicyId {
+    PolicyId::new(fixture::START, [n; 10])
+}
+
+pub fn limit_id(n: u8) -> LimitId {
+    LimitId::new(fixture::START, [n; 10])
+}
+
+pub fn suppression_id(n: u8) -> SuppressionId {
+    SuppressionId::new(fixture::START, [n; 10])
+}
+
+/// Sends everything through account `n`.
+pub fn policy_document(n: u8) -> PolicyDocument {
+    let pool = vec![fixture::pool(n, &[n]).unwrap()];
+    fixture::policy(n, pool).unwrap().into()
+}
+
+/// Identifiers that no test names.
+fn random() -> [u8; 10] {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let mut bytes = [250; 10];
+    bytes[..4].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+    bytes
+}
+
 impl Site {
     pub fn browser(&self) -> Browser {
         let base = format!("http://{}", self.address);
@@ -366,6 +450,7 @@ impl Site {
             secrets_set: vec!["password".to_owned()],
             senders: vec![("@example.com".parse().unwrap(), Some(fixture::START))],
             max_concurrency: 5,
+            cost: None,
             version: 1,
         };
         let recipient = RecipientDetail {
@@ -404,6 +489,7 @@ impl Site {
             kind: "accepted".to_owned(),
             recipient_id: None,
             attempt_id: None,
+            account_name: None,
             detail: json!({ "recipients": 1, "size": 1234 }),
         };
         let attempt = AttemptRecord {
@@ -432,6 +518,143 @@ impl Site {
         rows.messages.insert(message_id(n), message);
         drop(rows);
         self.api_key(n, n, |_| {});
+    }
+
+    /// Runs one statement on the store of the operators.
+    pub async fn sql(&self, sql: &'static str, arguments: &[Arg<'_>]) {
+        let mut tx = self.db.begin().await.unwrap();
+        tx.execute(sql, arguments).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    /// A workspace, if it is new, and its project in the store of the operators.
+    pub async fn found(&self, tenant: TenantScope) {
+        let (workspace, project) = (tenant.workspace, tenant.project);
+        let new = "INSERT INTO workspaces (id, name, created_at) SELECT ?, 'w', 0
+                   WHERE NOT EXISTS (SELECT 1 FROM workspaces WHERE id = ?)";
+        self.sql(new, &[workspace.into(), workspace.into()]).await;
+        let new = "INSERT INTO projects (id, workspace_id, name, created_at) VALUES (?, ?, ?, 0)";
+        self.sql(new, &[project.into(), workspace.into(), project.into()])
+            .await;
+    }
+
+    /// Puts into tenant `n` what operators work on: an account, a bound policy, a waiting message, a
+    /// replay, a limit of the project and a suppression. Texts contain `canary-<n>`.
+    pub async fn equip(&self, n: u8) {
+        let tenant = fixture::tenant(n);
+        let canary = format!("canary-{n}");
+        self.found(tenant).await;
+        let audit = || AuditEntry {
+            id: AuditId::new(fixture::START, random()),
+            at: fixture::START,
+            actor: Actor::Console,
+            scope: Scope::Instance,
+            action: "fixture",
+            resource: String::new(),
+            before: None,
+            after: None,
+            source: None,
+            request: None,
+        };
+        let name = || Name::try_from(canary.clone()).unwrap();
+        let account = NewAccount {
+            id: fixture::account_id(n),
+            workspace: Some(tenant.workspace),
+            provider: "smtp".parse().unwrap(),
+            kind: AccountKind::Live,
+            name: name(),
+            settings: json!({}),
+            secrets: Vec::new(),
+            senders: Vec::new(),
+            max_concurrency: 5,
+            created_at: fixture::START,
+        };
+        self.store.create_account(account, audit()).await.unwrap();
+        let policy = NewPolicy {
+            id: policy_id(n),
+            workspace: tenant.workspace,
+            name: name(),
+            document: policy_document(n),
+            created_by: canary.clone(),
+            now: fixture::START,
+        };
+        self.store.create_policy(policy, audit()).await.unwrap();
+        self.sql(
+            "INSERT INTO policy_bindings (project_id, environment, policy_id) VALUES (?, 'production', ?)",
+            &[tenant.project.into(), policy_id(n).into()],
+        )
+        .await;
+        for (message, parent) in [(message_id(n), None), (replay_id(n), Some(message_id(n)))] {
+            self.waiting(n, message, parent).await;
+        }
+        let owner = LimitOwner::Project(tenant.project);
+        let limit = LimitRecord {
+            limit: Limit::new(limit_id(n), owner, Unit::Messages, 10, Period::Hour).unwrap(),
+            purpose: Purpose::Cap,
+            scope: project(n),
+            version: 1,
+        };
+        self.store.create_limit(limit, audit()).await.unwrap();
+        let suppressions = NewSuppressions {
+            workspace: tenant.workspace,
+            project: Some(tenant.project),
+            addresses: vec![(
+                suppression_id(n),
+                format!("{canary}@example.net").parse().unwrap(),
+            )],
+            reason: Reason::parse(&canary).unwrap(),
+            expires_at: None,
+            now: fixture::START,
+        };
+        let added = self.store.add_suppressions(suppressions, audit());
+        added.await.unwrap();
+    }
+
+    async fn waiting(&self, n: u8, message: MessageId, parent: Option<MessageId>) {
+        let now = fixture::START;
+        let parts = SubmissionParts {
+            version: ContractVersion::V1,
+            tenant: fixture::tenant(n),
+            origin: Origin::Smtp {
+                credential: credential_id(n),
+            },
+            sender: "app@example.com".to_owned().try_into().unwrap(),
+            recipients: vec!["ann@example.net".parse().unwrap()].try_into().unwrap(),
+            class: MessageClass::Transactional,
+            mode: DeliveryMode::Durable,
+            received_at: now,
+            send_at: None,
+            expires_at: None,
+            idempotency_key: None,
+            content: Content::RawMime(BodyRef {
+                sha256: [1; 32],
+                size: 9,
+            }),
+        };
+        let request = AcceptRequest {
+            submission_id: SubmissionId::new(now, random()),
+            message_id: message,
+            job_id: JobId::new(now, random()),
+            recipient_ids: vec![RecipientId::new(now, random())],
+            request_id: RequestId::new(now, random()),
+            external_request_id: None,
+            external_message_id: None,
+            smtp_session_id: None,
+            parent_message_id: parent,
+            submission: parts.try_into().unwrap(),
+            payload: SealedPayload {
+                id: PayloadId::new(now, random()),
+                inline: Some(b"sealed".as_slice().into()),
+                wrapped_key: b"key".as_slice().into(),
+                key_version: 1,
+                ciphertext_sha256: [2; 32],
+                plain_size: 9,
+            },
+            fingerprint: [3; 32],
+            idempotency_expires_at: now,
+            lease: None,
+        };
+        SubmissionStore::accept(&self.store, request).await.unwrap();
     }
 
     /// Credential `n` for tenant `t`; the return value is its secret.

@@ -4,12 +4,15 @@
 //!
 //! | Kind | Detail |
 //! |---|---|
-//! | `accepted` | `recipients`, `size` |
+//! | `accepted` | `ingress`, `recipients`, `size`, `replay_of` for a replay |
 //! | `job_state` | `from`, `to`, `reason`, `fence` |
 //! | `attempt_prepared` | `account`, `ordinal`, `recipients`: they are `sending` from here on |
 //! | `attempt_committing` | |
-//! | `attempt_finished` | `outcome`, `smtp_code`, `enhanced_code` |
+//! | `attempt_finished` | `outcome`, `recipients`, `accepted`, `smtp_code`, `enhanced_code` |
 //! | `recipient_state` | `from`, `to`, `reason`, `smtp_code`, `enhanced_code` |
+//! | `order_requested` | `order`, which the next attempt will find; `resume` withdraws a pause |
+//! | `unknown_resolved` | `resolution`: `accepted` or `resend` |
+//! | `replayed` | `replay`: the new message |
 //!
 //! A detail holds codes, numbers and identifiers. Text from a provider or a client never gets in.
 
@@ -50,6 +53,10 @@ impl<'a> Ids<'a> {
         tail[..2].copy_from_slice(&self.made.min(0xFFF).to_be_bytes());
         self.made = self.made.saturating_add(1);
         tail
+    }
+
+    pub fn adjustment(&mut self) -> EventId {
+        EventId::new(self.now, self.tail())
     }
 
     pub fn reservation(&mut self) -> ReservationId {
@@ -93,14 +100,28 @@ impl Journal {
         self.message = message;
     }
 
-    pub fn accepted(&mut self, recipients: usize, size: u64) {
-        let detail = json!({ "recipients": recipients, "size": size });
+    pub fn accepted(
+        &mut self,
+        ingress: &str,
+        recipients: usize,
+        size: u64,
+        replay_of: Option<MessageId>,
+    ) {
+        let mut detail = json!({ "ingress": ingress, "recipients": recipients, "size": size });
+        if let Some(original) = replay_of {
+            detail["replay_of"] = json!(original);
+        }
         self.push(None, None, "accepted", detail);
     }
 
     pub fn job(&mut self, from: JobState, to: JobState, reason: Option<&str>, fence: i64) {
         let detail = json!({ "from": from, "to": to, "reason": reason, "fence": fence });
         self.push(None, None, "job_state", detail);
+    }
+
+    /// What an operator did with the message.
+    pub fn operator(&mut self, kind: &'static str, detail: Value) {
+        self.push(None, None, kind, detail);
     }
 
     pub fn attempt(&mut self, attempt: AttemptId, kind: &'static str, detail: Value) {

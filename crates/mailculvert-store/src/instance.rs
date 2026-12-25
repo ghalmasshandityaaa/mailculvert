@@ -1,56 +1,33 @@
 //! The registry of running instances.
 
-use std::{
-    fs::{File, TryLockError},
-    path::PathBuf,
-};
-
 use mailculvert_app::ports::StoreError;
 use mailculvert_domain::{id::InstanceId, time::Timestamp};
 
 use crate::{
     Store,
     db::{End, transact},
-    dialect::args,
+    dialect::{Dialect, args},
     error::Fault,
 };
 
 /// Rows of instances that died without leaving are dropped after a day.
 const FORGET_AFTER_MICROS: i64 = 24 * 3600 * 1_000_000;
 
-#[derive(Debug, thiserror::Error)]
-pub enum InstanceError {
-    /// SQLite serves one instance. Several need PostgreSQL or MySQL.
-    #[error("another instance is using this database")]
-    AlreadyRunning,
-    #[error(transparent)]
-    Store(#[from] StoreError),
-}
-
-/// A registered instance. On SQLite it holds a lock on `<database>.lock`, which the operating system
-/// releases when the process ends in any way, so a crash never blocks the next start.
-#[must_use = "dropping it lets another instance start on the same SQLite database"]
+/// A registered instance.
 pub struct Instance {
     store: Store,
     id: InstanceId,
-    _lock: Option<File>,
 }
 
 impl Store {
-    /// Call before the first claim. Command line tools that run next to the server do not register.
-    pub async fn register(
-        &self,
-        id: InstanceId,
-        now: Timestamp,
-    ) -> Result<Instance, InstanceError> {
-        let path = self.db.lock_file();
-        let single = path.is_some();
-        let lock = match path {
-            Some(path) => tokio::task::spawn_blocking(move || lock(path))
-                .await
-                .map_err(|error| StoreError::Unavailable(Box::new(error)))??,
-            None => None,
-        };
+    /// Call after `Db::migrate` and before the first claim. Command line tools that run next to the server
+    /// do not register.
+    pub async fn register(&self, id: InstanceId, now: Timestamp) -> Result<Instance, StoreError> {
+        if !self.db.is_held() {
+            let reason = "the database was not migrated by this process";
+            return Err(StoreError::Unavailable(reason.into()));
+        }
+        let single = self.db.dialect() == Dialect::Sqlite;
         // Holding the lock proves that every other row on SQLite belongs to a dead process.
         let forget = if single {
             i64::MAX
@@ -79,11 +56,10 @@ impl Store {
             .await?;
             Ok(End::Commit(()))
         });
-        registered.map_err(StoreError::from)?;
+        registered?;
         Ok(Instance {
             store: self.clone(),
             id,
-            _lock: lock,
         })
     }
 
@@ -105,22 +81,6 @@ impl Store {
                 .collect::<Result<Vec<_>, Fault>>()
         };
         Ok(load.await?)
-    }
-}
-
-fn lock(path: PathBuf) -> Result<Option<File>, InstanceError> {
-    let unavailable =
-        |error: std::io::Error| InstanceError::Store(StoreError::Unavailable(Box::new(error)));
-    let file = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .map_err(unavailable)?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(TryLockError::WouldBlock) => Err(InstanceError::AlreadyRunning),
-        Err(TryLockError::Error(error)) => Err(unavailable(error)),
     }
 }
 

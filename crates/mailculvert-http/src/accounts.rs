@@ -1,12 +1,13 @@
 use axum::{
     extract::State,
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode},
 };
 use mailculvert_app::{admin::AccountDraft, identity::right};
 use mailculvert_crypto::Secret;
 use mailculvert_domain::{
     id::{AccountId, WorkspaceId},
     permission::Scope,
+    routing::Cost,
     state::AccountState,
 };
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,7 @@ use utoipa::{IntoParams, ToSchema};
 use crate::{
     App,
     access::SignedIn,
-    extract::{Id, Json, Query, parse_id},
+    extract::{Id, Json, Query, if_match, parse_id, required_if_match},
     page::{Page, Paging},
     problem::{Failure, Problem},
     views::{self, code},
@@ -156,15 +157,42 @@ pub async fn change_state(
     Ok(axum::Json(account.into()))
 }
 
-/// The version from `If-Match: "3"`.
-fn if_match(headers: &HeaderMap) -> Result<Option<i64>, Failure> {
-    let Some(value) = headers.get(header::IF_MATCH) else {
-        return Ok(None);
-    };
-    let version = value.to_str().ok();
-    let version = version.and_then(|v| v.strip_prefix('"')?.strip_suffix('"')?.parse().ok());
-    version.map(Some).ok_or_else(|| {
-        let message = "Send the version in quotes, such as \"3\".";
-        Failure::field("If-Match", "invalid", message)
-    })
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetAccountCost {
+    /// Per message or recipient, whichever the provider charges for. Null when it is not known.
+    #[schema(value_type = Option<views::Money>)]
+    cost: Option<Cost>,
+}
+
+/// The price that routing by cost compares.
+#[utoipa::path(put, path = "/api/v1/accounts/{id}/cost", tag = "accounts", request_body = SetAccountCost,
+    params(("id" = String, Path), ("If-Match" = String, Header)),
+    responses((status = 200, body = views::Account), (status = 403, body = Problem), (status = 404, body = Problem),
+        (status = 412, body = Problem), (status = 422, body = Problem)))]
+pub async fn set_cost(
+    State(app): State<App>,
+    SignedIn(session): SignedIn,
+    Id(id): Id<AccountId>,
+    headers: HeaderMap,
+    Json(body): Json<SetAccountCost>,
+) -> Result<axum::Json<views::Account>, Failure> {
+    let scope = app.admin.locate_account(&session.caller, id).await?;
+    let proof = session.caller.authorize(right::ProviderManage, scope)?;
+    let version = required_if_match(&headers)?;
+    if body
+        .cost
+        .is_some_and(|cost| i64::try_from(cost.micros).is_err())
+    {
+        return Err(Failure::field(
+            "cost.micros",
+            "invalid",
+            "This is too large.",
+        ));
+    }
+    let account = app
+        .admin
+        .set_account_cost(proof, id, body.cost, version)
+        .await?;
+    Ok(axum::Json(account.into()))
 }

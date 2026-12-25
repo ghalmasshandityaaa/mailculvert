@@ -15,12 +15,16 @@ mod identity;
 mod instance;
 mod journal;
 mod keys;
+mod limits;
 mod migrate;
+mod operate;
+mod policies;
 mod quota;
 mod read;
 mod recover;
 mod routing;
 mod scope;
+mod suppressions;
 #[cfg(test)]
 mod tests;
 mod upkeep;
@@ -32,14 +36,24 @@ use std::{
 
 use mailculvert_app::ports::{Entropy, StoreError};
 use mailculvert_crypto::Keyring;
-use mailculvert_domain::{id::ProjectId, submission::MessageClass, time::Timestamp};
+use mailculvert_domain::{submission::MessageClass, time::Timestamp};
 
 pub use admin::AccountConnection;
 pub use audit::AuditCheck;
 pub use db::Db;
-pub use instance::{Instance, InstanceError};
+pub use instance::Instance;
 pub use keys::KeyUsage;
 pub use migrate::MigrateError;
+
+/// The SQL layer, shared with the metrics store, which has a database of its own.
+pub mod sql {
+    pub use crate::{
+        db::Db,
+        dialect::{Arg, Dialect, Row, Tx, marks},
+        error::{Fault, Source},
+        migrate::{Migration, migrate},
+    };
+}
 
 use dialect::{Tx, args};
 use error::Fault;
@@ -53,9 +67,9 @@ pub struct Store {
     entropy: Arc<dyn Entropy>,
     /// The epoch this process started with. A different one in the database means it was replaced.
     epoch: i64,
-    /// The project that was served last in each class. The next claim starts behind it, so that a project
+    /// The lane that was served last in each class. The next claim starts behind it, so that a project
     /// with a long backlog cannot keep the others waiting.
-    last_served: Arc<Mutex<HashMap<MessageClass, ProjectId>>>,
+    last_served: Arc<Mutex<HashMap<MessageClass, String>>>,
 }
 
 impl Store {

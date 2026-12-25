@@ -15,9 +15,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
 
+pub mod document;
+pub mod operate;
+
 /// Schemas of the domain's code enums, which know nothing about OpenAPI.
 pub mod code {
-    use mailculvert_domain::{state, submission};
+    use mailculvert_domain::{quota, replay, routing, state, submission};
     use utoipa::{
         PartialSchema, ToSchema,
         openapi::{ObjectBuilder, RefOr, Schema, schema::Type},
@@ -48,6 +51,14 @@ pub mod code {
         BreakerState: state::BreakerState;
         MessageState: state::MessageState;
         RecipientState: state::RecipientState;
+        JobState: state::JobState;
+        OperatorOrder: state::OperatorOrder;
+        AttemptOutcome: state::AttemptOutcome;
+        ReplayRefusal: replay::ReplayRefusal;
+        Strategy: routing::Strategy;
+        Weekday: quota::Weekday;
+        LimitPurpose: quota::Purpose;
+        LimitUnit: quota::Unit;
     }
 }
 
@@ -237,6 +248,14 @@ impl From<&admin::ProviderManifest> for ProviderManifest {
     }
 }
 
+/// Millionths of the currency unit.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct Money {
+    pub micros: u64,
+    /// ISO 4217, such as `USD`.
+    pub currency: String,
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AccountSender {
     pub pattern: String,
@@ -264,6 +283,9 @@ pub struct Account {
     pub secrets_set: Vec<String>,
     pub senders: Vec<AccountSender>,
     pub max_concurrency: u32,
+    /// Per message or recipient, whichever the provider charges for.
+    #[schema(required)]
+    pub cost: Option<Money>,
     pub capture_only: bool,
     pub version: i64,
     pub blocked_reasons: Vec<String>,
@@ -291,6 +313,10 @@ impl From<admin::Account> for Account {
             breaker: account.breaker,
             senders: senders.collect(),
             max_concurrency: account.max_concurrency,
+            cost: account.cost.map(|cost| Money {
+                micros: cost.micros,
+                currency: cost.currency.to_string(),
+            }),
             capture_only: account.kind == AccountKind::CaptureOnly,
             version: account.version,
             blocked_reasons: texts(account.blocked_reasons()),
@@ -546,35 +572,20 @@ pub struct TimelineEvent {
     pub detail: Value,
 }
 
-impl From<admin::TimelineEvent> for TimelineEvent {
-    fn from(event: admin::TimelineEvent) -> Self {
+impl From<admin::TimelineEntry> for TimelineEvent {
+    fn from(entry: admin::TimelineEntry) -> Self {
+        let event = entry.event;
         Self {
             id: event.id.to_string(),
             at: time(event.at),
             recipient_id: event.recipient_id.map(|id| id.to_string()),
             attempt_id: event.attempt_id.map(|id| id.to_string()),
-            summary: summarize(&event.kind, &event.detail),
+            summary: entry
+                .summary
+                .unwrap_or_else(|| event.kind.replace('_', " ")),
             kind: event.kind,
             detail: event.detail,
         }
-    }
-}
-
-/// One sentence for an event of the store's journal. A kind this version does not know keeps its code.
-fn summarize(kind: &str, detail: &Value) -> String {
-    let words = |field: &str| {
-        let code = detail.get(field).and_then(Value::as_str);
-        code.map(|code| code.replace('_', " "))
-    };
-    let because = words("reason").map_or_else(String::new, |reason| format!(": {reason}"));
-    match (kind, words("to"), words("outcome")) {
-        ("accepted", ..) => "Accepted and stored".to_owned(),
-        ("job_state", Some(to), _) => format!("Delivery is now {to}{because}"),
-        ("recipient_state", Some(to), _) => format!("A recipient is now {to}{because}"),
-        ("attempt_prepared", ..) => "An account was chosen and quota reserved".to_owned(),
-        ("attempt_committing", ..) => "Handing the message over to the provider".to_owned(),
-        ("attempt_finished", _, Some(outcome)) => format!("The attempt ended: {outcome}"),
-        _ => kind.replace('_', " "),
     }
 }
 
@@ -792,29 +803,5 @@ mod tests {
         );
         let denied = RoutingDecision::new(json!({ "route": { "kind": "deny" } }));
         assert!(denied.path.is_empty());
-    }
-
-    #[test]
-    fn events_read_as_sentences() {
-        for (kind, detail, text) in [
-            (
-                "accepted",
-                json!({ "recipients": 1 }),
-                "Accepted and stored",
-            ),
-            (
-                "job_state",
-                json!({ "from": "leased", "to": "held", "reason": "outcome_unknown" }),
-                "Delivery is now held: outcome unknown",
-            ),
-            (
-                "attempt_finished",
-                json!({ "outcome": "transient_rejection" }),
-                "The attempt ended: transient rejection",
-            ),
-            ("something_new", json!({}), "something new"),
-        ] {
-            assert_eq!(summarize(kind, &detail), text);
-        }
     }
 }

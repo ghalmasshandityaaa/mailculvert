@@ -4,16 +4,24 @@
 use std::{sync::Arc, time::Duration};
 
 use mailculvert_app::{
+    admin::ChangeError,
     dispatch::{Config, Dispatcher},
+    identity::{Actor, AuditEntry},
+    operate::{
+        MessageControl as _, OrderOutcome, ReplayIds, ReplayOrder, Replayed, ResolveUnknown,
+    },
     ports::{AccountRecord, Clock},
     runtime::Manifest,
     submit::{Body, Envelope, Structured, SubmitError, Submitted},
 };
 use mailculvert_domain::{
-    id::{InstanceId, MessageId},
+    id::{AuditId, InstanceId, JobId, MessageId, RecipientId, RequestId, SubmissionId},
+    permission::{Resource, Scope},
+    replay::ReplayTerms,
     routing::{Feature, Pool},
-    state::JobState,
+    state::{DuplicateRiskAcknowledged, JobState, OperatorOrder, UnknownResolution},
     submission::{HeaderMailbox, Headers, MessageClass},
+    time::Timestamp,
 };
 use mailculvert_testkit::{
     JobView, MemoryPayloads, MemoryStore, ScriptedProviders, SeededEntropy, TestClock, fixture,
@@ -189,6 +197,61 @@ impl World {
         self.job(message)
     }
 
+    pub async fn order(
+        &self,
+        message: MessageId,
+        order: OperatorOrder,
+    ) -> Result<OrderOutcome, ChangeError> {
+        let (scope, now) = (scope_of(message), self.clock.now());
+        self.store.order(scope, message, order, now, audit()).await
+    }
+
+    pub async fn resolve(&self, message: MessageId, resend: bool) -> Result<JobState, ChangeError> {
+        let request = ResolveUnknown {
+            scope: scope_of(message),
+            message,
+            resolution: if resend {
+                UnknownResolution::Resend(DuplicateRiskAcknowledged::confirmed_by_operator())
+            } else {
+                UnknownResolution::Accepted
+            },
+            now: self.clock.now(),
+        };
+        self.store.resolve(request, audit()).await
+    }
+
+    /// `n` makes the identifiers of the new message.
+    pub async fn replay(
+        &self,
+        message: MessageId,
+        n: u8,
+        expires_at: Option<Timestamp>,
+    ) -> Result<Replayed, ChangeError> {
+        let now = self.clock.now();
+        let recipients = self.job(message).recipients.len();
+        let id = |i: u8| [n, i, 0, 0, 0, 0, 0, 0, 0, 0];
+        let order = ReplayOrder {
+            ids: ReplayIds {
+                submission: SubmissionId::new(now, id(0)),
+                message: MessageId::new(now, id(0)),
+                job: JobId::new(now, id(0)),
+                recipients: (0..recipients)
+                    .map(|i| RecipientId::new(now, id(i as u8)))
+                    .collect(),
+            },
+            request: RequestId::new(now, id(0)),
+        };
+        let terms = ReplayTerms {
+            now,
+            send_at: None,
+            expires_at,
+        };
+        let scopes = [scope_of(message)];
+        self.store
+            .replay(&scopes, message, terms, order, audit())
+            .await
+    }
+
     pub fn deliveries(&self, address: &str) -> usize {
         let delivered = self.providers.delivered();
         let to = delivered.iter().flat_map(|d| &d.recipients);
@@ -197,6 +260,28 @@ impl World {
 
     pub fn elapsed(&self) -> Duration {
         self.clock.now().since(fixture::START)
+    }
+}
+
+fn scope_of(message: MessageId) -> Scope {
+    Scope::Resource {
+        tenant: fixture::tenant(1),
+        resource: Resource::Message(message),
+    }
+}
+
+pub fn audit() -> AuditEntry {
+    AuditEntry {
+        id: AuditId::new(fixture::START, [1; 10]),
+        at: fixture::START,
+        actor: Actor::Console,
+        scope: Scope::Instance,
+        action: "test",
+        resource: String::new(),
+        before: None,
+        after: None,
+        source: None,
+        request: None,
     }
 }
 

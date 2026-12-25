@@ -8,6 +8,7 @@ use std::{
 use mailculvert_app::{
     admin::{Administration, Changes, CredentialAccess, Subject},
     dispatch::{self, Dispatcher},
+    operate::{Engine, Operations},
     ports::{BoxFuture, Clock, Entropy, StoreError},
 };
 use mailculvert_crypto::Secret;
@@ -23,7 +24,7 @@ use mailculvert_providers::{
 };
 use mailculvert_smtp::server::{Server, ServerConfig, TlsMode};
 use mailculvert_spool::{FindReferenced, Placement, Spool, SpoolConfig};
-use mailculvert_store::{Instance, InstanceError, Store};
+use mailculvert_store::{Instance, Store};
 use tokio::{
     net::TcpListener,
     signal::unix::{Signal, SignalKind, signal},
@@ -235,14 +236,8 @@ impl Gateway {
         entropy.fill(&mut random);
         let id = InstanceId::new(clock.now(), random);
         let registered = storage.store.register(id, clock.now()).await;
-        let instance = registered.map_err(|error| match error {
-            InstanceError::AlreadyRunning => Fatal::new(format!(
-                "another instance is using the database in {}; stop it first, or use PostgreSQL or \
-                 MySQL to run several",
-                config.data_dir.display()
-            )),
-            error => Fatal::caused("the instance cannot be registered", error),
-        })?;
+        let instance = registered
+            .map_err(|error| Fatal::caused("the instance cannot be registered", error))?;
 
         let http = http_config(config);
         let spool = open_spool(config, &storage, http.max_message_size)?;
@@ -368,6 +363,12 @@ impl Gateway {
                 Arc::clone(&self.entropy),
                 self.changes.clone(),
             ),
+            operations: Operations::new(
+                store(),
+                Arc::clone(&self.dispatcher) as Arc<dyn Engine>,
+                Arc::clone(&self.entropy),
+                self.changes.clone(),
+            ),
             credentials: credentials(),
             intake: Arc::new(Arc::clone(&self.dispatcher)),
             clock: Arc::clone(&self.clock),
@@ -488,7 +489,7 @@ async fn heartbeat(instance: Arc<Instance>, clock: Arc<dyn Clock>) -> Result<(),
     }
 }
 
-/// Removes expired idempotency records, sessions and setup codes.
+/// Removes expired idempotency records, sessions and setup codes, and bodies that are kept no longer.
 async fn purge(store: Store, clock: Arc<dyn Clock>) -> Result<(), Fatal> {
     loop {
         loop {

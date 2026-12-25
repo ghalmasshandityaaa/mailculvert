@@ -18,7 +18,7 @@ use super::support::{
     Backend, INSTANCE, NOW, Site, add_account, add_credential, add_project, add_site, at, entry,
     keyring, new_account, new_credential, new_id, open, request, site, state_change,
 };
-use crate::{Instance, InstanceError, MigrateError, dialect::args};
+use crate::{MigrateError, dialect::args};
 
 pub async fn migrates_once_when_many_instances_start(backend: &Backend) {
     let database = backend.empty().await;
@@ -27,23 +27,44 @@ pub async fn migrates_once_when_many_instances_start(backend: &Backend) {
         let db = database.connect().await;
         starts.spawn(async move { db.migrate(NOW).await });
     }
-    for result in starts.join_all().await {
-        result.unwrap();
-    }
+    let results = starts.join_all().await;
     let db = database.connect().await;
+    if backend.is_sqlite() {
+        // One at a time: whoever comes while another one is there goes away.
+        assert!(results.iter().any(Result::is_ok));
+        let refused = results.iter().filter_map(|result| result.as_ref().err());
+        for error in refused {
+            assert!(matches!(error, MigrateError::InUse), "{error}");
+        }
+    } else {
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+    }
     db.migrate(at(5)).await.unwrap();
+    db.check_schema().await.unwrap();
     let site = add_site(&open(db, &keyring()).await).await;
     assert_eq!(site.count("schema_migrations").await, 1);
     assert_eq!(site.count("meta").await, 1);
 }
 
 pub async fn refuses_newer_changed_and_interrupted_schemas(backend: &Backend) {
+    let empty = backend.empty().await.connect().await;
+    assert!(matches!(
+        empty.check_schema().await,
+        Err(MigrateError::OlderDatabase {
+            found: 0,
+            supported: 1
+        })
+    ));
     let site = site(backend).await;
     let db = &site.store.db;
     site.run("UPDATE schema_migrations SET finished_at = NULL", &[])
         .await;
     assert!(matches!(
         db.migrate(NOW).await,
+        Err(MigrateError::Interrupted { version: 1 })
+    ));
+    assert!(matches!(
+        db.check_schema().await,
         Err(MigrateError::Interrupted { version: 1 })
     ));
     site.run(
@@ -55,15 +76,21 @@ pub async fn refuses_newer_changed_and_interrupted_schemas(backend: &Backend) {
         db.migrate(NOW).await,
         Err(MigrateError::ChecksumMismatch { version: 1 })
     ));
+    assert!(matches!(
+        db.check_schema().await,
+        Err(MigrateError::ChecksumMismatch { version: 1 })
+    ));
     site.run("UPDATE schema_migrations SET version = 99", &[])
         .await;
-    assert!(matches!(
-        db.migrate(NOW).await,
-        Err(MigrateError::NewerDatabase {
-            found: 99,
-            supported: 1
-        })
-    ));
+    for result in [db.migrate(NOW).await, db.check_schema().await] {
+        assert!(matches!(
+            result,
+            Err(MigrateError::NewerDatabase {
+                found: 99,
+                supported: 1
+            })
+        ));
+    }
 }
 
 pub async fn second_instance_is_refused_only_on_sqlite(backend: &Backend) {
@@ -72,29 +99,38 @@ pub async fn second_instance_is_refused_only_on_sqlite(backend: &Backend) {
     db.migrate(NOW).await.unwrap();
     let keyring = keyring();
     let first = open(db, &keyring).await;
-    let second = open(database.connect().await, &keyring).await;
-    let running: Instance = first.register(new_id!(InstanceId), NOW).await.unwrap();
+    let running = first.register(new_id!(InstanceId), NOW).await.unwrap();
     let site = add_site(&first).await;
     // Leased until the 60th second.
     let message = site.submit_leased(1).await.message_id;
-    let refused = second.register(new_id!(InstanceId), at(1)).await;
+
+    let db = database.connect().await;
+    let second = open(db.clone(), &keyring).await;
+    db.check_schema().await.unwrap();
     if !backend.is_sqlite() {
-        refused.unwrap().leave().await.unwrap();
+        db.migrate(at(1)).await.unwrap();
+        let other = second.register(new_id!(InstanceId), at(1)).await;
+        other.unwrap().leave().await.unwrap();
         running.heartbeat(at(9)).await.unwrap();
         let alive = second.instances(at(9)).await.unwrap();
         assert_eq!(alive, [(running.id(), at(9))]);
         assert_eq!(second.recover_expired(at(9), 10).await.unwrap(), 0);
         return;
     }
-    assert!(matches!(refused, Err(InstanceError::AlreadyRunning)));
+    assert!(matches!(db.migrate(at(1)).await, Err(MigrateError::InUse)));
+    let refused = second.register(new_id!(InstanceId), at(1)).await;
+    assert!(refused.is_err(), "nobody may get around the lock");
     assert_eq!(second.recover_expired(at(1), 10).await.unwrap(), 0);
     // A crash leaves the row and the lease behind, but not the lock.
-    drop(running);
+    drop((running, first, site));
+    db.migrate(at(2)).await.unwrap();
     let next = second.register(new_id!(InstanceId), at(2)).await.unwrap();
     let alive = second.instances(NOW).await.unwrap();
     assert_eq!(alive, [(next.id(), at(2))]);
     assert_eq!(second.recover_expired(at(2), 10).await.unwrap(), 1);
-    assert_eq!(site.job(message).await.0, "queued");
+    let job = "SELECT id FROM jobs WHERE state = 'queued' AND message_id = ?";
+    let mut tx = db.read().await.unwrap();
+    assert!(tx.row(job, &args![message]).await.unwrap().is_some());
 }
 
 pub async fn one_of_two_changes_to_a_version_wins(backend: &Backend) {

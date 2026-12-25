@@ -157,6 +157,10 @@ impl From<Refusal> for Failure {
                     "Somebody changed this since you loaded it. Load it again.",
                 )
             },
+            Refusal::NotPossible(error) => Self::with_detail(
+                ErrorCode::Conflict,
+                format!("This is not possible: {error}."),
+            ),
             Refusal::VerificationRequired => Self {
                 code: "verification_required",
                 title: "A recent verification is required.",

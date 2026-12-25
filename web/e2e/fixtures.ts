@@ -35,7 +35,7 @@ const attempt = (ordinal: number, outcome: string, account: number, name: string
 const event = (n: number, kind: string, text: string): TimelineEvent => ({ id: id('evt', n), at: at(300 - n * 20), kind, recipient_id: null, attempt_id: null, summary: text, detail: {} })
 const account = (n: number, name: string, state: Account['state'], extra: Partial<Account> = {}): Account => ({
   id: id('acc', n), workspace_id: null, provider: 'smtp', name, state, health: 'healthy', breaker: 'closed', settings: {}, secrets_set: [], senders: [{ pattern: '@example.com', verified_at: at(9000) }],
-  max_concurrency: 5, capture_only: false, version: 1, blocked_reasons: [], ...extra,
+  max_concurrency: 5, cost: null, capture_only: false, version: 1, blocked_reasons: [], ...extra,
 })
 
 export type Options = { setup?: SetupState; signedIn?: boolean; accounts?: Account[]; messages?: 'many' | 'none' | 'denied' | 'down' }

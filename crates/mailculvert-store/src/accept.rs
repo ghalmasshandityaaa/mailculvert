@@ -9,8 +9,8 @@ use mailculvert_app::ports::{
 use mailculvert_crypto::{FieldContext, Tenant};
 use mailculvert_domain::{
     id::{AccountId, CredentialId, MessageId, RecipientId, SourceId, SubmissionId, UserId},
-    state::{JobLifecycle, MessageState, RecipientLifecycle},
-    submission::{EnvelopeSender, Origin},
+    state::{JobLifecycle, MessageState, RecipientLifecycle, RecipientState},
+    submission::{EnvelopeSender, Origin, TenantScope},
     time::Timestamp,
 };
 
@@ -18,11 +18,10 @@ use crate::{
     Store,
     cipher::address_mac,
     db::{End, transact},
-    dialect::{Tx, args},
-    dispatch::suppressed_recipients,
+    dialect::{Arg, Tx, args, marks},
     error::Fault,
     hex,
-    journal::Journal,
+    journal::{Journal, ReplyCodes},
     sha256, signed,
 };
 
@@ -34,14 +33,18 @@ pub(crate) struct Sealed {
 }
 
 pub(crate) enum Outcome {
-    Created { suppressed: Vec<RecipientId> },
+    Created {
+        suppressed: Vec<RecipientId>,
+    },
     Existing(SubmissionId, MessageId),
     Conflict,
+    /// Nobody is left to send it to.
+    Suppressed,
 }
 
 /// The parts of [`Origin`] that have their own columns.
 #[derive(Default)]
-struct OriginColumns {
+pub(crate) struct OriginColumns {
     ingress: &'static str,
     credential: Option<CredentialId>,
     source: Option<SourceId>,
@@ -49,7 +52,7 @@ struct OriginColumns {
     account: Option<AccountId>,
 }
 
-fn origin_columns(origin: &Origin) -> OriginColumns {
+pub(crate) fn origin_columns(origin: &Origin) -> OriginColumns {
     match origin {
         Origin::Smtp { credential } => OriginColumns {
             ingress: "smtp",
@@ -75,6 +78,84 @@ fn origin_columns(origin: &Origin) -> OriginColumns {
     }
 }
 
+/// The job runs through this lane, and pauses name it.
+pub(crate) fn lane(tenant: TenantScope) -> String {
+    format!("{}/{}", tenant.project, tenant.environment)
+}
+
+fn first_state(suppressed: bool) -> RecipientState {
+    if suppressed {
+        RecipientState::Suppressed
+    } else {
+        RecipientLifecycle::queued().state()
+    }
+}
+
+/// Recipients of the request that may not get mail now.
+pub(crate) async fn suppressed_now(
+    tx: &mut Tx,
+    request: &AcceptRequest,
+    sealed: &Sealed,
+    now: Timestamp,
+) -> Result<Vec<RecipientId>, Fault> {
+    let tenant = request.submission.parts().tenant;
+    let mut found = Vec::new();
+    let all: Vec<_> = request
+        .recipient_ids
+        .iter()
+        .zip(&sealed.addresses)
+        .collect();
+    for chunk in all.chunks(500) {
+        let sql = format!(
+            "SELECT address_mac FROM suppressions
+             WHERE workspace_id = ? AND project_key IN ('', ?) AND (expires_at IS NULL OR expires_at > ?)
+               AND address_mac IN ({})",
+            marks(chunk.len())
+        );
+        let mut arguments = args![tenant.workspace, tenant.project, now].to_vec();
+        arguments.extend(chunk.iter().map(|(_, (_, mac))| Arg::from(mac)));
+        for row in tx.rows(sql, &arguments).await? {
+            let mac = row.text("address_mac")?;
+            let same = chunk.iter().filter(|(_, (_, own))| own == mac);
+            found.extend(same.map(|(id, _)| **id));
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    Ok(found)
+}
+
+pub(crate) async fn insert_submission(
+    tx: &mut Tx,
+    request: &AcceptRequest,
+    origin: &OriginColumns,
+) -> Result<(), Fault> {
+    let parts = request.submission.parts();
+    let (tenant, now) = (parts.tenant, parts.received_at);
+    tx.execute(
+        "INSERT INTO submissions (id, workspace_id, project_id, environment, ingress, credential_id, source_id,
+           user_id, account_id, request_id, external_request_id, smtp_session_id, received_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        &args![
+            request.submission_id,
+            tenant.workspace,
+            tenant.project,
+            tenant.environment.as_str(),
+            origin.ingress,
+            origin.credential,
+            origin.source,
+            origin.user,
+            origin.account,
+            request.request_id,
+            request.external_request_id.as_deref(),
+            request.smtp_session_id,
+            now,
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
 impl SubmissionStore for Store {
     async fn accept(&self, request: AcceptRequest) -> Result<Accepted, StoreError> {
         let sealed = self.seal(&request)?;
@@ -85,6 +166,7 @@ impl SubmissionStore for Store {
                 message_id,
             },
             Outcome::Conflict => Accepted::Conflict,
+            Outcome::Suppressed => Accepted::Suppressed,
             Outcome::Created { suppressed } => {
                 let leased = request.lease.is_some();
                 Accepted::Created {
@@ -103,7 +185,7 @@ fn leased_job(request: AcceptRequest, suppressed: &[RecipientId]) -> ClaimedJob 
         .map(|(id, address)| JobRecipient {
             id: *id,
             address: address.clone(),
-            state: RecipientLifecycle::queued().state(),
+            state: first_state(suppressed.contains(id)),
             suppressed: suppressed.contains(id),
         })
         .collect();
@@ -189,28 +271,12 @@ impl Store {
         {
             return Ok(End::Rollback(outcome));
         }
+        let suppressed = suppressed_now(tx, request, sealed, now).await?;
+        if suppressed.len() == request.recipient_ids.len() {
+            return Ok(End::Rollback(Outcome::Suppressed));
+        }
 
-        tx.execute(
-            "INSERT INTO submissions (id, workspace_id, project_id, environment, ingress, credential_id, source_id,
-               user_id, account_id, request_id, external_request_id, smtp_session_id, received_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            &args![
-                request.submission_id,
-                tenant.workspace,
-                tenant.project,
-                tenant.environment.as_str(),
-                origin.ingress,
-                origin.credential,
-                origin.source,
-                origin.user,
-                origin.account,
-                request.request_id,
-                request.external_request_id.as_deref(),
-                request.smtp_session_id,
-                now,
-            ],
-        )
-        .await?;
+        insert_submission(tx, request, &origin).await?;
         // Next to the submission, so that a concurrent request with the same key waits here before it
         // writes the rest.
         if let Some(key) = &key {
@@ -267,31 +333,51 @@ impl Store {
             ],
         )
         .await?;
-        self.insert_message(tx, request, sealed).await?;
-        self.insert_job(tx, request).await?;
-
-        let mut journal = Journal::new(request.message_id);
-        journal.accepted(request.recipient_ids.len(), payload.plain_size);
-        journal.write(tx, &mut self.ids(now)).await?;
-
-        let suppressed = if request.lease.is_some() {
-            suppressed_recipients(tx, &[request.message_id], now).await?
-        } else {
-            Vec::new()
-        };
+        self.insert_message(tx, request, sealed, &suppressed)
+            .await?;
         Ok(End::Commit(Outcome::Created { suppressed }))
     }
 
-    async fn insert_message(
+    /// Message, recipients, job and the first events. Submission and payload exist already.
+    pub(crate) async fn insert_message(
         &self,
         tx: &mut Tx,
         request: &AcceptRequest,
         sealed: &Sealed,
+        suppressed: &[RecipientId],
+    ) -> Result<(), Fault> {
+        self.insert_recipients(tx, request, sealed, suppressed)
+            .await?;
+        self.insert_job(tx, request).await?;
+        let parts = request.submission.parts();
+        let mut journal = Journal::new(request.message_id);
+        journal.accepted(
+            origin_columns(&parts.origin).ingress,
+            request.recipient_ids.len(),
+            request.payload.plain_size,
+            request.parent_message_id,
+        );
+        for id in suppressed {
+            let change = (first_state(false), first_state(true));
+            let codes = ReplyCodes::default();
+            journal.recipient(*id, None, change, Some("suppressed"), &codes);
+        }
+        journal.write(tx, &mut self.ids(parts.received_at)).await
+    }
+
+    async fn insert_recipients(
+        &self,
+        tx: &mut Tx,
+        request: &AcceptRequest,
+        sealed: &Sealed,
+        suppressed: &[RecipientId],
     ) -> Result<(), Fault> {
         let parts = request.submission.parts();
         let now = parts.received_at;
-        let queued = RecipientLifecycle::queued().state();
-        let state = MessageState::derive([queued]).ok_or(Fault::corrupt("recipients"))?;
+        let ids = request.recipient_ids.iter();
+        let states: Vec<_> = ids.map(|id| first_state(suppressed.contains(id))).collect();
+        let state = MessageState::derive(states.iter().copied());
+        let state = state.ok_or(Fault::corrupt("recipients"))?;
         let sender_domain = match &parts.sender {
             EnvelopeSender::Null => "",
             EnvelopeSender::Mailbox(address) => address.domain(),
@@ -328,7 +414,8 @@ impl Store {
             .iter()
             .zip(addresses)
             .zip(0_i64..)
-            .map(|((id, (address, (sealed, hash))), position)| {
+            .zip(states)
+            .map(|(((id, (address, (sealed, hash))), position), state)| {
                 args![
                     *id,
                     request.message_id,
@@ -336,13 +423,14 @@ impl Store {
                     sealed,
                     hash,
                     address.domain(),
-                    queued.as_str(),
+                    state.as_str(),
+                    (state == RecipientState::Suppressed).then_some("suppressed"),
                     now
                 ]
             })
             .collect();
         tx.insert(
-            "recipients (id, message_id, position, address_enc, address_mac, domain, state, updated_at)",
+            "recipients (id, message_id, position, address_enc, address_mac, domain, state, reason, updated_at)",
             &rows,
         )
         .await
@@ -361,14 +449,16 @@ impl Store {
             job = job.claim()?;
         }
         tx.execute(
-            "INSERT INTO jobs (id, message_id, workspace_id, project_id, class, state, run_at, expires_at,
-               attempt_count, fence, lease_owner, lease_expires_at, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
+            "INSERT INTO jobs (id, message_id, workspace_id, project_id, environment, lane, class, state, run_at,
+               expires_at, attempt_count, fence, lease_owner, lease_expires_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
             &args![
                 request.job_id,
                 request.message_id,
                 parts.tenant.workspace,
                 parts.tenant.project,
+                parts.tenant.environment.as_str(),
+                lane(parts.tenant),
                 parts.class.as_str(),
                 job.state().as_str(),
                 run_at,

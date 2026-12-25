@@ -39,6 +39,7 @@ This file fixes the conventions and the first slice so that the dashboard and `m
 | `GET /api/v1/accounts` | | list of Account |
 | `POST /api/v1/accounts` | `{ provider, name, workspace_id, settings, secrets, senders, max_concurrency, allow_internal_destination }` | 201 Account in state `draft`. `allow_internal_destination: true` lets this account's exact host and port resolve to a private or loopback address; it needs `settings.manage` and is audited |
 | `POST /api/v1/accounts/{id}/test` | | `{ ok, steps: [{ name, status, detail, duration_ms }] }`. Sends no mail |
+| `PUT /api/v1/accounts/{id}/cost` | `If-Match`, `{ cost: Money \| null }` | Account. The price that routing by cost compares |
 | `POST /api/v1/accounts/{id}/state` | `{ state, acknowledge_last_account }` | Account; 409 with code `last_account` until acknowledged |
 | `GET /api/v1/credentials` | | list of Credential without secrets |
 | `POST /api/v1/credentials` | `{ project_id, environment, kind, name, allowed_senders, allowed_classes, allowed_networks, delivery_mode, expires_at }` | 201 `{ credential, username, secret, smtp_endpoint: { host, starttls_port, tls_port } \| null }`. The secret appears only here. The endpoint comes from the public host and port settings, because Docker may map ports differently |
@@ -46,7 +47,7 @@ This file fixes the conventions and the first slice so that the dashboard and `m
 | `POST /api/v1/messages/test` | `{ project_id, environment, account_id, from, to }` | 202 `{ submission_id, message_id }` |
 | `GET /api/v1/messages` | filters: `state`, `class`, `account_id`, `from`, `to`, `q`, `recipient` | list of MessageSummary |
 | `GET /api/v1/messages/{id}` | | Message with recipients |
-| `GET /api/v1/messages/{id}/timeline` | | list of TimelineEvent, oldest first |
+| `GET /api/v1/messages/{id}/timeline` | | list of TimelineEvent, oldest first. `bookkeeping=true` adds internal steps, such as a worker taking the job |
 | `GET /api/v1/messages/{id}/attempts` | | list of Attempt with the routing decision |
 | `GET /api/v1/events` | `Last-Event-ID` | Server-sent events, filtered by the caller's scope: `message.changed`, `queue.changed`, `account.changed`, `resync` |
 
@@ -57,7 +58,8 @@ type Account = {
   health: 'healthy' | 'degraded' | 'unhealthy'; breaker: 'closed' | 'open' | 'half_open'
   settings: Record<string, unknown>; secrets_set: string[]
   senders: { pattern: string; verified_at: string | null }[]
-  max_concurrency: number; capture_only: boolean; version: number
+  max_concurrency: number; cost: { micros: number; currency: string } | null
+  capture_only: boolean; version: number
   blocked_reasons: string[]
 }
 type MessageSummary = {
@@ -88,6 +90,53 @@ type Attempt = {
 ```
 
 Addresses are masked (`j***@example.com`) and `sensitive: false` is set on the response unless the caller holds `message.read_sensitive` and asks with `?reveal=true`, which is audited. Without the permission the request succeeds and the addresses stay masked.
+
+`summary` tells an operator what happened, with the name of the account, and may change its wording. `kind` is stable. A summary says "accepted by" and never "delivered", unless an event of the provider proved the delivery.
+
+## Operations
+
+Limits, policies and accounts need `If-Match` where the table says so; without it the answer is 422. Every `reason` is required, is kept in the audit trail and must not contain an address.
+
+| Method and path | Permission | Request | Response |
+|---|---|---|---|
+| `GET /api/v1/queue` | `message.read` | scope | list of QueueDepth: jobs and age of the oldest by project environment, class and state |
+| `GET /api/v1/queue/jobs` | `message.read` | scope, `state`, `class` | list of QueuedJob, oldest first. Without `state`, every job that has not ended |
+| `GET /api/v1/queue/pauses` | `message.read` | scope | list of QueuePause, with those that cover the scope from outside |
+| `POST /api/v1/queue/pause` | `queue.control` | `{ project_id, environment, class, reason }` | `{ in_progress }`: jobs that a worker has now, whose attempts go on. Without a project it holds the class everywhere, which needs the permission on the instance |
+| `POST /api/v1/queue/resume` | `queue.control` | `{ project_id, environment, class }` | 204 |
+| `POST /api/v1/messages/{id}/pause`, `/resume`, `/cancel` | `queue.control` | | `{ state, in_effect, may_have_been_sent }`; 409 when the state does not allow it |
+| `GET /api/v1/unknown-outcomes` | `message.resolve_unknown` | scope | list of UnknownOutcome, oldest first |
+| `POST /api/v1/messages/{id}/resolve` | `message.resolve_unknown` | `{ resolution: "accepted" \| "resend", acknowledge_duplicate_risk, reason }` | `{ state }`; 422 for `resend` without `acknowledge_duplicate_risk: true` |
+| `GET /api/v1/dead-letters` | `message.replay` | scope, `reason`, `provider`, `class`, `from`, `to` | list of DeadLetter with its attempts, latest first |
+| `POST /api/v1/replays/preview` | `message.replay` | `{ message_ids \| filter, send_at, expires_at }` | list of ReplayResult. Changes nothing |
+| `POST /api/v1/replays` | `message.replay` | the same with `reason` | list of ReplayResult: for each message its replay, or why there is none. At most 200 at once; a filter that finds more returns `next_cursor`, which goes into `filter.cursor` |
+| `DELETE /api/v1/replays/{id}` | `message.replay` | | as for `/cancel` |
+| `GET /api/v1/policies` | `route.read` | scope | list of RoutingPolicy |
+| `POST /api/v1/policies` | `route.manage` | `{ workspace_id, name, document }` | 201 RoutingPolicy; 422 with every problem and its path in the document |
+| `GET /api/v1/policies/{id}` | `route.read` | | RoutingPolicy |
+| `PUT /api/v1/policies/{id}` | `route.manage` | `If-Match`, `{ name, document }` | RoutingPolicy with a new active version |
+| `GET /api/v1/policies/{id}/versions` | `route.read` | | list of PolicyVersion, newest first |
+| `GET /api/v1/policies/{id}/versions/{version}` | `route.read` | | `{ policy_id, version, document }` |
+| `GET /api/v1/policies/{id}/difference` | `route.read` | `from`, `to` | list of `{ path, before, after }` |
+| `POST /api/v1/policies/{id}/activate` | `route.manage` | `If-Match`, `{ version }` | RoutingPolicy |
+| `POST /api/v1/policies/{id}/bind` | `route.manage` | `{ project_id, environment }` | RoutingPolicy |
+| `POST /api/v1/routing/simulate` | `route.read` | `{ message_id }` or `{ project_id, environment, message }`, with `policy_id` and `policy_version`, or `draft`, or neither | Simulation. `message_id` also needs `message.read` |
+| `GET /api/v1/limits` | `quota.read` | scope | list of QuotaLimit with its use |
+| `POST /api/v1/limits` | `quota.manage` | `{ owner: { kind, id }, purpose, unit, cap, period }` | 201 QuotaLimit |
+| `GET /api/v1/limits/{id}` | `quota.read` | | QuotaLimit |
+| `PUT /api/v1/limits/{id}` | `quota.manage` | `If-Match`, `{ cap, period }` | QuotaLimit |
+| `DELETE /api/v1/limits/{id}` | `quota.manage` | `If-Match` | 204 |
+| `GET /api/v1/limits/{id}/history` | `quota.read` | | list of `{ at, consumed, reserved }`, newest first; 404 for a shared limit |
+| `GET /api/v1/limits/{id}/adjustments` | `quota.read` | | list of LimitAdjustment, newest first; 404 for a shared limit |
+| `POST /api/v1/limits/{id}/adjustments` | `quota.manage` | `{ delta, reason }` | QuotaLimit |
+| `GET /api/v1/suppressions` | `message.read` | `workspace_id`, `project_id`, `address`, `reveal` | list of Suppression |
+| `POST /api/v1/suppressions` | `queue.control` | `{ workspace_id, project_id, address, reason, expires_at }` | 201 Suppression; 409 when it is there |
+| `POST /api/v1/suppressions/import` | `queue.control` | `{ workspace_id, project_id, addresses, reason, expires_at }`, at most 1000 addresses | `{ added, already_present, invalid }`, where `invalid` holds positions |
+| `DELETE /api/v1/suppressions/{id}` | `queue.control` | `reason` in the query | 204 |
+
+The types, the policy document and the period of a limit are in `web/openapi.json` and `web/src/lib/types.ts`.
+
+`version` of a RoutingPolicy is what `If-Match` takes. It is not the number of the active document, which is `active_version`.
 
 ## Submission
 

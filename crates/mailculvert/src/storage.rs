@@ -16,7 +16,7 @@ use mailculvert_crypto::{
     Keyring, KeyringError, NoEncryptedData, PasswordHasher, RequiredVersions, Secret,
 };
 use mailculvert_domain::error::ErrorCode;
-use mailculvert_store::{Db, KeyUsage, Store};
+use mailculvert_store::{Db, KeyUsage, MigrateError, Store};
 
 use crate::{
     Fatal,
@@ -39,8 +39,14 @@ impl Storage {
         prepare_directory(&config.data_dir)?;
         let db = connect(config).await?;
         let migrated = db.migrate(clock.now()).await;
-        migrated
-            .map_err(|error| Fatal::caused("the database cannot be brought up to date", error))?;
+        migrated.map_err(|error| match error {
+            MigrateError::InUse => Fatal::new(format!(
+                "another instance is using the database in {}; stop it first, or use PostgreSQL or \
+                 MySQL to run several",
+                config.data_dir.display()
+            )),
+            error => Fatal::caused("the database cannot be brought up to date", error),
+        })?;
         let usage = key_usage(&db).await?;
         let keyring = match open_keyring(config, &usage) {
             // The proof fails when the database holds anything that only a lost key can read.
@@ -167,6 +173,12 @@ pub async fn setup_code(config: &Config) -> Result<Secret<String>, Fatal> {
         return Err(Fatal::new(NOT_STARTED));
     }
     let db = connect(config).await?;
+    let matches = db.check_schema().await;
+    matches.map_err(|error| {
+        let advice =
+            "this command does not fit the database; use the version of the gateway that runs";
+        Fatal::caused(advice, error)
+    })?;
     let keyring = open_keyring(config, &key_usage(&db).await?);
     let storage = match keyring {
         Err(KeyringError::NoKeys) => return Err(Fatal::new(NOT_STARTED)),

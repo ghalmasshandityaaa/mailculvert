@@ -9,6 +9,7 @@ mod credentials;
 mod messages;
 mod projects;
 mod providers;
+mod timeline;
 
 use std::{net::IpAddr, sync::Arc};
 
@@ -22,8 +23,8 @@ use mailculvert_domain::{
     },
     permission::{Principal, Resource, Scope},
     quota::Provider,
-    routing::{AccountKind, Policy},
-    rules::{Name, SenderPattern},
+    routing::{AccountKind, Cost, Policy},
+    rules::{Name, Problems, SenderPattern},
     state::{
         AccountState, AttemptOutcome, AttemptPhase, BreakerState, InvalidTransition, MessageState,
         RecipientState,
@@ -33,17 +34,19 @@ use mailculvert_domain::{
 };
 
 use crate::{
-    identity::{AuditEntry, Refusal},
+    identity::{AuditEntry, FieldError, Refusal},
     ports::{BoxFuture, Entropy, StoreError},
     runtime::Providers,
 };
 
+pub(crate) use accounts::parse_name;
 pub use accounts::{ALLOW_INTERNAL, AccountDraft, TestReport};
 pub use changes::{Change, Changes, Signal, Subject, Subscription};
 pub use credentials::{CredentialAccess, CredentialDraft, Issued};
 pub use messages::{TestDraft, may_reveal};
 pub use projects::SetupState;
 pub use providers::{Field, FieldKind, PROVIDERS, ProviderManifest};
+pub use timeline::TimelineEntry;
 
 // Port ------------------------------------------------------------------------------
 
@@ -60,6 +63,10 @@ pub enum ChangeError {
     Refused(#[from] InvalidTransition),
     #[error("no other account is enabled")]
     LastAccount,
+    #[error("the policy is not valid: {0}")]
+    Policy(Problems),
+    #[error("more would be given back than was used")]
+    BelowZero,
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -69,7 +76,14 @@ impl From<ChangeError> for Refusal {
         match error {
             ChangeError::NotFound => ErrorCode::NotFound.into(),
             ChangeError::Stale => Self::Stale,
-            ChangeError::Duplicate | ChangeError::Refused(_) => ErrorCode::Conflict.into(),
+            ChangeError::Duplicate => ErrorCode::Conflict.into(),
+            ChangeError::Refused(error) => error.into(),
+            ChangeError::Policy(problems) => crate::operate::invalid_policy(problems),
+            ChangeError::BelowZero => Self::Invalid(vec![FieldError::new(
+                "delta",
+                "below_zero",
+                "This gives back more than was used.",
+            )]),
             ChangeError::LastAccount => Self::LastAccount,
             ChangeError::Store(error) => error.into(),
         }
@@ -136,6 +150,8 @@ pub struct Account {
     pub secrets_set: Vec<String>,
     pub senders: Vec<(SenderPattern, Option<Timestamp>)>,
     pub max_concurrency: u32,
+    /// Per message or recipient, whichever the provider charges for.
+    pub cost: Option<Cost>,
     pub version: i64,
 }
 
@@ -285,6 +301,8 @@ pub struct TimelineEvent {
     pub kind: String,
     pub recipient_id: Option<RecipientId>,
     pub attempt_id: Option<AttemptId>,
+    /// Of the attempt.
+    pub account_name: Option<String>,
     pub detail: serde_json::Value,
 }
 
@@ -342,6 +360,15 @@ pub trait AdminStore: Send + Sync + 'static {
     fn change_account_state(
         &self,
         change: AccountStateChange,
+        audit: AuditEntry,
+    ) -> Changing<'_, Account>;
+    /// `Stale` when the account has another version by now.
+    fn set_account_cost(
+        &self,
+        scope: Scope,
+        id: AccountId,
+        version: i64,
+        cost: Option<Cost>,
         audit: AuditEntry,
     ) -> Changing<'_, Account>;
 

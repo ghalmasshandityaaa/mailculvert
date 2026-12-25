@@ -50,7 +50,9 @@ Rules:
 
 - `provider_accepted` is never shown as delivered. Only a verified provider event produces `delivered`.
 - Webhook events are appended to `recipient_events` always. They change recipient state only when the new state ranks higher: `provider_accepted` < `delivered` < `bounced` < `complained`. Late or repeated events stay visible in history.
-- A replay creates a new message with `parent_message_id`. A retry is another attempt under the same job.
+- A replay creates a new message with `parent_message_id` for the recipients that never got the original. A retry is another attempt under the same job.
+- A message has at most one replay, by a unique index, so a repeated request creates nothing and names the replay that exists. When that one fails too, it is itself replayed.
+- A replay uses the stored body of the original and checks again what acceptance checked: sender permission, suppression, class and the current policy. It is refused when the body is deleted. An expired message needs a new expiry; `otp`, `authentication` and `reset` never get one later than the original.
 - One `unknown` recipient holds the whole job, because a message has exactly one job. Its other pending recipients wait for the resolution.
 - `attempt_count` counts only attempts that left work to retry, so splitting a long recipient list does not use up retries.
 
@@ -60,14 +62,14 @@ A caller sees success (SMTP 250 after DATA, HTTP 202, broker acknowledgement) on
 
 1. Stream the body through size, line and header checks into chunked authenticated encryption with a fresh data key. Associated data binds workspace, project, payload ID and chunk position.
 2. Payloads up to 32 KiB, and all payloads when `payload_backend = database`, stay in memory for step 4. Larger payloads go to `spool/tmp/<id>`: write, `fsync`, rename to `spool/<2 characters>/<id>`, `fsync` the directory.
-3. Check disk reserve, scope, sender permission, suppression, class permission, size and recipient limits.
+3. Check disk reserve, scope, sender permission, suppression, class permission, size and recipient limits. Suppressed recipients are stored as `suppressed` and get nothing; when all of them are, the message is refused with `recipient_suppressed`.
 4. One transaction writes the payload row (with ciphertext hash and wrapped data key), submission, message, recipients, job, idempotency record, source identity and the first timeline event. SQLite runs with `synchronous = FULL`.
 
 Recovery:
 
 - A spool file with no payload row and older than one hour is an orphan and is deleted.
 - A payload row whose file is missing or fails authentication moves its job to `dead` with reason `payload_integrity` and raises an incident. It is never skipped silently.
-- Retention never deletes a payload whose job is not terminal.
+- Retention never deletes a payload whose job is not terminal. It deletes a body 30 days after the last message that uses it has ended, and a replay uses the body of its original. The message and its history stay.
 
 Idempotency scope is (project, credential kind, key). The fingerprint is SHA-256 over canonical envelope, options and body. Same key and fingerprint returns the original result. Same key and a different fingerprint returns `idempotency_conflict`. Default window: 24 hours.
 
@@ -77,6 +79,11 @@ Idempotency scope is (project, credential kind, key). The fingerprint is SHA-256
 - Every later write by the worker carries `WHERE id = ? AND fence = ?`. Zero rows changed means the lease was lost: the worker stops and records nothing further.
 - Workers renew at one third of the lease duration, for as long as an attempt runs. The SMTP client waits at least 10 minutes for the reply to the final dot (RFC 5321 section 4.5.3.2.6), so renewal must not depend on the attempt making progress.
 - A database-wide `store_epoch` is checked in the claim transaction, so an instance still attached to a retired database cannot claim work.
+
+Operators control the queue in two ways:
+
+- A paused part of the queue (a project environment, a class, or one class of one environment) is a row in `queue_pauses`. Jobs keep their state and claims pass over them. A worker that holds such a job gives it back before its next attempt. Claims are fair between project environments.
+- An order for one message changes a waiting job at once. While a worker has the job, the order goes to `requested_order` and counts before the next attempt; the running one is never interrupted. A cancellation that was asked for is not undone by a later pause or resume.
 
 Expired lease recovery depends on the attempt phase:
 
@@ -106,13 +113,15 @@ Member  = Account | Pool, with weight, priority, cost
 
 Pools nest, which gives separate strategies per provider and per account. Saving a policy rejects cycles, unreachable pools, missing accounts, zero total weight and a Mailpit account in any route that can carry `production` mail.
 
+Every saved version of a policy is kept and is never changed. Saving creates the next version and makes it active; an older one can be made active again. `edit` counts every change of the policy, its name, active version and bindings, and is what `If-Match` compares. Each change validates the document again for every environment that the policy serves, in the same transaction.
+
 Evaluation is one pure function used by dispatch and by the simulator:
 
 `evaluate(policy, request, snapshot, cursors, seed) -> Decision`
 
 - It filters first: account state, tenant access, sender identity, transport capability (raw MIME, size, recipients), policy, breaker, permits, quota. Each exclusion carries a stable reason code.
 - It then scores the remaining accounts by strategy. Ties break by priority, then lowest recent use, then ID.
-- `Decision` holds the selected account, ordered fallback path, exclusions, scores, policy version and the new cursor values. Dispatch stores the cursors; the simulator discards them.
+- `Decision` holds the selected account, ordered fallback path, exclusions, scores, policy version and the new cursor values. Dispatch stores the cursors; the simulator discards them, takes no permit and no probe of a breaker, and only reads the database.
 - Metric-based strategies need a minimum sample (default 20 attempts in 15 minutes) and fresh data (default 2 minutes). Below that, the account takes the pool median and the decision says so.
 - So that such accounts can be measured at all, 5 percent of decisions under those strategies pick an unmeasured, not unhealthy account. The classes `otp`, `authentication` and `reset` never explore, and use measured accounts first.
 - A decision covers one batch: the recipients that matched the same rule, up to the selected account's recipient limit. The dispatcher evaluates again for the rest.
@@ -133,6 +142,10 @@ Fallback applies only to `pre_submission_failure`, `transient_rejection`, `throt
 - Fixed and calendar windows use one bucket. Sliding windows are split into 60 buckets and sum the current one plus the 60 before it, so the partly expired bucket counts in full and they err toward sending less.
 - A limit owned by a workspace, project or credential counts what the tenant submitted. A limit owned by an account, provider or quota group counts what the vendor charges.
 - Settlement: `accepted` and `unknown` consume; `pre_submission_failure` releases; other outcomes follow the provider's charging rule in its capability manifest.
+- A limit with the purpose `free_allowance` is counted and never enforced; `free_tier_first` reads it. It belongs to an account, provider or quota group and counts messages.
+- A new limit starts to count when it is created. A lower cap takes effect at once and leaves nothing when more is used. With another period, use that the new window would not cover moves into its current bucket, so a change never gives capacity back. A deleted limit stops counting and stays in the database for its history.
+- An adjustment adds to or takes from what is used, with a reason, and never takes more than was used.
+- Whoever sees a limit only because it also counts their mail, such as that of a workspace for a member of one project, sees the cap, what is left and the next reset. Who used it, its history and its adjustments stay hidden.
 - Readings from the vendor may lower the remaining quota immediately. Raising it takes an audited adjustment.
 
 ## 9. Identity and permissions
@@ -154,7 +167,7 @@ Scopes nest: instance > workspace > project > environment > resource. A grant is
 | `audit.read`, `export.create` | yes | yes | no | no | no |
 | `settings.manage`, `storage.manage`, `backup.manage`, `key.manage` | yes | no | no | no | no |
 
-`grant` means the role does not include it, but someone who holds it can add it: nobody can assign a permission they lack. Custom roles are sets of these permissions. `class.high_priority` covers the classes `otp`, `authentication` and `reset`; a credential's allowed classes are checked against its creator's permission.
+`grant` means the role does not include it, but someone who holds it can add it: nobody can assign a permission they lack. Custom roles are sets of these permissions. Suppressions have no permission of their own: `message.read` lists them, with masked addresses, and `queue.control` changes them. A pause of a class in every project needs `queue.control` on the instance. `class.high_priority` covers the classes `otp`, `authentication` and `reset`; a credential's allowed classes are checked against its creator's permission.
 
 First run: `mailculvert setup-code`, run inside the container, creates a single-use code valid for 15 minutes and prints it to that terminal only. The code never appears in logs. Creating the first super administrator consumes it in the same transaction, so of two concurrent attempts one fails.
 

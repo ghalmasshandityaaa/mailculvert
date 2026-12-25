@@ -36,6 +36,7 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 
 use crate::{
+    dns::{DnsFailed, DnsKind, DnsRecord},
     egress::{Egress, Network},
     http::HeaderMap,
 };
@@ -47,6 +48,10 @@ pub struct Script {
     /// Where a listener of the test stands in for an address.
     routes: Mutex<HashMap<IpAddr, SocketAddr>>,
     dialed: Mutex<Vec<SocketAddr>>,
+    zone: Mutex<HashMap<String, Vec<(DnsKind, DnsRecord)>>>,
+    /// Names whose server fails, and names whose server never answers.
+    broken: Mutex<HashMap<String, bool>>,
+    asked: Mutex<Vec<(String, DnsKind)>>,
 }
 
 /// Never answers.
@@ -68,6 +73,23 @@ impl Script {
     pub fn name(&self, name: &str, answers: &[&[&str]]) {
         let answers = answers.iter().map(|list| ips(list)).collect();
         self.names.lock().unwrap().insert(name.to_owned(), answers);
+    }
+
+    pub fn record(&self, name: &str, kind: DnsKind, record: DnsRecord) {
+        let mut zone = self.zone.lock().unwrap();
+        zone.entry(name.to_owned())
+            .or_default()
+            .push((kind, record));
+    }
+
+    /// The server of this name fails, or never answers when `silent`.
+    pub fn broken(&self, name: &str, silent: bool) {
+        self.broken.lock().unwrap().insert(name.to_owned(), silent);
+    }
+
+    /// Every question for records, in order.
+    pub fn asked(&self) -> Vec<(String, DnsKind)> {
+        self.asked.lock().unwrap().clone()
     }
 
     pub fn route(&self, address: &str, to: SocketAddr) {
@@ -95,6 +117,39 @@ impl Network for Script {
             } else {
                 answers.front().cloned()
             }
+        })
+    }
+
+    fn records<'a>(
+        &'a self,
+        name: &'a str,
+        kind: DnsKind,
+    ) -> BoxFuture<'a, Result<Vec<DnsRecord>, DnsFailed>> {
+        Box::pin(async move {
+            self.asked.lock().unwrap().push((name.to_owned(), kind));
+            let mut name = name.to_owned();
+            // As a recursive resolver does, it follows aliases, up to a limit.
+            for _ in 0..8 {
+                let broken = self.broken.lock().unwrap().get(&name).copied();
+                match broken {
+                    Some(true) => std::future::pending::<()>().await,
+                    Some(false) => return Err(DnsFailed),
+                    None => {}
+                }
+                let zone = self.zone.lock().unwrap();
+                let records = zone.get(&name).map(Vec::as_slice).unwrap_or_default();
+                let alias = records.iter().find_map(|(_, record)| match record {
+                    DnsRecord::Cname(target) if kind != DnsKind::Cname => Some(target.clone()),
+                    _ => None,
+                });
+                let Some(alias) = alias else {
+                    let of_kind = records.iter().filter(|(k, _)| *k == kind);
+                    return Ok(of_kind.map(|(_, record)| record.clone()).collect());
+                };
+                drop(zone);
+                name = alias;
+            }
+            Err(DnsFailed)
         })
     }
 

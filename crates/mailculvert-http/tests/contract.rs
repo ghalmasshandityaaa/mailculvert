@@ -11,7 +11,12 @@ mod support;
 
 use std::{path::Path, process::Command, time::Duration};
 
-use mailculvert_domain::permission::{BuiltinRole, Scope};
+use mailculvert_domain::{
+    id::EventId,
+    permission::{BuiltinRole, Scope},
+    quota::Period,
+    routing::PolicyDocument,
+};
 use mailculvert_testkit::fixture;
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -83,6 +88,53 @@ fn typescript(schema: &Value) -> String {
     }
 }
 
+/// A policy with every condition, as the domain writes it.
+fn policy_documents() -> Value {
+    let (account, pool) = (fixture::account_id(1), fixture::pool_id(1));
+    let price = json!({ "micros": 100, "currency": "USD" });
+    let document = json!({
+        "rules": [{ "name": "all", "action": { "use_pool": pool }, "when": { "all": [
+            "always",
+            { "any": [{ "not": { "sender": "@example.com" } }, { "recipient_domain": "example.net" }] },
+            { "project": fixture::tenant(1).project },
+            { "environment": "production" },
+            { "credential": support::credential_id(1) },
+            { "class": "transactional" },
+            { "size_above": 10 },
+            { "recipients_above": 10 },
+            { "time_of_day": { "zone": "Europe/Berlin", "from": "22:00:00", "until": "06:00:00" } },
+            { "weekday": { "zone": "Europe/Berlin", "days": ["monday"] } },
+            { "remaining_quota_below": { "target": account, "percent": 10 } },
+            { "health": { "target": account, "is": "healthy" } },
+            { "latency_above": { "target": pool, "millis": 10 } },
+            { "cost_above": { "target": account, "cost": price } },
+        ] } }, { "name": "none", "when": "always", "action": "capture" }],
+        "default": "deny",
+        "pools": [{ "id": pool, "name": "one", "strategy": "weighted_random",
+            "members": [{ "target": account, "weight": 2, "priority": 1, "cost": price }],
+            "fallback": [{ "pool": fixture::pool_id(2), "on": ["throttled"] }] }],
+        "limits": { "max_attempts": 3, "max_elapsed_seconds": 60, "cooldown_seconds": 5 },
+        "sampling": { "min_attempts": 5, "window_seconds": 60, "max_age_seconds": 60 },
+    });
+    let full: PolicyDocument = serde_json::from_value(document).unwrap();
+    json!([full, support::policy_document(1)])
+}
+
+fn periods() -> Value {
+    let zone = "Europe/Berlin";
+    let periods = json!([
+        { "kind": "second" }, { "kind": "minute" }, { "kind": "hour" }, { "kind": "rolling_24_hours" },
+        { "kind": "day", "zone": zone, "at": "00:00:00" },
+        { "kind": "week", "zone": zone, "starts_on": "monday", "at": "00:00:00" },
+        { "kind": "month", "zone": zone, "day": 1, "at": "00:00:00" },
+        { "kind": "custom", "zone": zone, "first": "2026-01-31", "at": "00:00:00", "every": { "days": 3 } },
+        { "kind": "custom", "zone": zone, "first": "2026-01-31", "at": "00:00:00", "every": { "months": 1 } },
+        { "kind": "sliding", "length": 600 },
+    ]);
+    let periods: Vec<Period> = serde_json::from_value(periods).unwrap();
+    json!(periods)
+}
+
 /// `openapi-typescript`, which the dashboard will use, does not run with its TypeScript 7 yet. So the
 /// types are written here, and the dashboard's own compiler decides whether they fit.
 #[test]
@@ -118,6 +170,64 @@ fn responses_fit_the_types_of_the_dashboard() {
             "/api/v1/messages/{id}/attempts",
             "Web.Page<Web.Attempt>",
         ),
+        ("get", "/api/v1/queue", "Web.Page<Web.QueueDepth>"),
+        ("get", "/api/v1/queue/jobs", "Web.Page<Web.QueuedJob>"),
+        ("get", "/api/v1/queue/pauses", "Web.Page<Web.QueuePause>"),
+        ("post", "/api/v1/queue/pause", "{ in_progress: number }"),
+        ("post", "/api/v1/messages/{id}/cancel", "Web.OrderResult"),
+        (
+            "get",
+            "/api/v1/unknown-outcomes",
+            "Web.Page<Web.UnknownOutcome>",
+        ),
+        (
+            "post",
+            "/api/v1/messages/{id}/resolve",
+            "{ state: Web.JobState }",
+        ),
+        ("get", "/api/v1/dead-letters", "Web.Page<Web.DeadLetter>"),
+        (
+            "post",
+            "/api/v1/replays/preview",
+            "Web.Page<Web.ReplayResult>",
+        ),
+        ("post", "/api/v1/replays", "Web.Page<Web.ReplayResult>"),
+        ("get", "/api/v1/policies", "Web.Page<Web.RoutingPolicy>"),
+        ("put", "/api/v1/policies/{id}", "Web.RoutingPolicy"),
+        (
+            "get",
+            "/api/v1/policies/{id}/versions",
+            "Web.Page<Web.PolicyVersion>",
+        ),
+        (
+            "get",
+            "/api/v1/policies/{id}/versions/{version}",
+            "Web.StoredPolicy",
+        ),
+        (
+            "get",
+            "/api/v1/policies/{id}/difference",
+            "Web.Page<Web.PolicyDifference>",
+        ),
+        ("post", "/api/v1/routing/simulate", "Web.Simulation"),
+        ("get", "/api/v1/limits", "Web.Page<Web.QuotaLimit>"),
+        ("put", "/api/v1/limits/{id}", "Web.QuotaLimit"),
+        (
+            "get",
+            "/api/v1/limits/{id}/adjustments",
+            "Web.Page<Web.LimitAdjustment>",
+        ),
+        (
+            "get",
+            "/api/v1/limits/{id}/history",
+            "Web.Page<Web.LimitPeriod>",
+        ),
+        ("get", "/api/v1/suppressions", "Web.Page<Web.Suppression>"),
+        (
+            "post",
+            "/api/v1/suppressions/import",
+            "Web.SuppressionImport",
+        ),
     ] {
         let responses = api["paths"][route][method]["responses"]
             .as_object()
@@ -127,6 +237,18 @@ fn responses_fit_the_types_of_the_dashboard() {
         assert_ne!(body, "unknown", "{method} {route}");
         let name = format!("{method}{route}").replace(|c: char| !c.is_alphanumeric(), "_");
         code.push_str(&format!("export type {name} = Fits<{dashboard}, {body}>\n"));
+    }
+    // What the domain writes must be what the document describes, for the dashboard too.
+    for owner in ["", "Web."] {
+        for (name, values) in [
+            ("PolicyDocument", policy_documents()),
+            ("Period", periods()),
+        ] {
+            let constant = format!("{owner}{name}").replace('.', "_");
+            code.push_str(&format!(
+                "export const {constant}s: {owner}{name}[] = {values}\n"
+            ));
+        }
     }
     code.push_str("// @ts-expect-error: proves that a difference is an error\n");
     code.push_str("export type wrong = Fits<Web.Account, Project>\n");
@@ -270,6 +392,29 @@ async fn addresses_are_masked_until_somebody_entitled_asks_and_that_is_audited()
     let preview = &list["items"][0]["recipients_preview"];
     assert_eq!(*preview, json!(["canary-1@example.net"]));
     assert_eq!(reveals(), 2);
+}
+
+#[tokio::test]
+async fn a_timeline_lists_internal_steps_only_when_asked() {
+    let site = site().await;
+    site.furnish(1);
+    {
+        let mut rows = site.admin.rows();
+        let events = rows.timeline.get_mut(&message_id(1)).unwrap();
+        let mut leased = events[0].clone();
+        leased.id = EventId::new(fixture::START, [200; 10]);
+        leased.kind = "job_state".to_owned();
+        leased.detail = json!({ "from": "queued", "to": "leased" });
+        events.push(leased);
+    }
+    let viewer = site.user(1, BuiltinRole::Viewer, workspace(1), None).await;
+    let path = format!("/api/v1/messages/{}/timeline", message_id(1));
+    let short = viewer.get(&path).await.is(200).json();
+    assert_eq!(short["items"].as_array().unwrap().len(), 1);
+    assert_eq!(short["items"][0]["kind"], "accepted");
+    let full = viewer.get(&format!("{path}?bookkeeping=true")).await;
+    let full = full.is(200).json();
+    assert_eq!(full["items"][1]["summary"], "job state");
 }
 
 #[tokio::test]

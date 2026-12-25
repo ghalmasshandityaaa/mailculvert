@@ -311,6 +311,44 @@ pub struct PolicyDraft {
     pub sampling: Sampling,
 }
 
+/// What an operator edits. Identity and version come from the gateway.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyDocument {
+    pub rules: Vec<Rule>,
+    pub default: Action,
+    pub pools: Vec<Pool>,
+    pub limits: AttemptLimits,
+    #[serde(default)]
+    pub sampling: Sampling,
+}
+
+impl PolicyDocument {
+    pub fn into_draft(self, id: PolicyId, version: NonZeroU32) -> PolicyDraft {
+        PolicyDraft {
+            id,
+            version,
+            rules: self.rules,
+            default: self.default,
+            pools: self.pools,
+            limits: self.limits,
+            sampling: self.sampling,
+        }
+    }
+}
+
+impl From<Policy> for PolicyDocument {
+    fn from(policy: Policy) -> Self {
+        Self {
+            rules: policy.rules.rules().to_vec(),
+            default: policy.default,
+            pools: policy.pools,
+            limits: policy.limits,
+            sampling: policy.sampling,
+        }
+    }
+}
+
 /// What a policy may refer to, for the check when it is saved.
 #[derive(Clone, Copy, Debug)]
 pub struct Catalog<'a> {
@@ -1351,10 +1389,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn is_urgent(&self) -> bool {
-        matches!(
-            self.request.class,
-            MessageClass::Otp | MessageClass::Authentication | MessageClass::Reset
-        )
+        self.request.class.is_urgent()
     }
 
     fn is_measured(&self, id: AccountId) -> bool {

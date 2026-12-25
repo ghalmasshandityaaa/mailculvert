@@ -140,9 +140,12 @@ pub enum Accepted {
     },
     /// The same key with different content.
     Conflict,
+    /// Every recipient is suppressed. Nothing was stored.
+    Suppressed,
 }
 
 pub trait SubmissionStore: Send + Sync + 'static {
+    /// Recipients that are suppressed at this moment are recorded as such and get nothing.
     fn accept(
         &self,
         request: AcceptRequest,
@@ -207,6 +210,8 @@ pub enum JobOrder {
     Proceed,
     Pause,
     Cancel,
+    /// This part of the queue is paused: give the job back as it is.
+    Requeue,
 }
 
 /// What may have changed since the claim. Read immediately before every attempt.
@@ -257,7 +262,11 @@ pub struct AccountRecord {
     pub workspaces: Option<Vec<mailculvert_domain::id::WorkspaceId>>,
     pub senders: Vec<SenderPattern>,
     pub max_concurrency: u32,
+    /// Only limits that are enforced.
     pub limits: Vec<mailculvert_domain::routing::LimitUsage>,
+    pub cost: Option<mailculvert_domain::routing::Cost>,
+    /// What is left of the vendor's free allowance, zero without one.
+    pub free_allowance: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -329,8 +338,8 @@ pub struct ReleaseJob {
 }
 
 pub trait DispatchStore: Send + Sync + 'static {
-    /// Within a class, projects take turns, and the turn moves on between claims, so that a small project
-    /// is not starved. Inside a project, jobs go by `run_at`. Also takes `held` jobs whose
+    /// Within a class, project environments take turns, and the turn moves on between claims, so that a
+    /// small project is not starved. Inside of one, jobs go by `run_at`. Paused parts are passed over. Also takes `held` jobs whose
     /// `run_at` is due: an idempotent replay, whose recipients stay `unknown`. An ordinary hold is released
     /// with `run_at` at the maximum, so it is never due.
     fn claim(

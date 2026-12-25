@@ -56,6 +56,8 @@ pub fn account(n: u8, max_concurrency: u32) -> Fallible<AccountRecord> {
         senders: vec!["@example.com".parse()?],
         max_concurrency,
         limits: Vec::new(),
+        cost: None,
+        free_allowance: 0,
     })
 }
 

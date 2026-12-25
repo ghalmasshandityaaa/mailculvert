@@ -87,6 +87,30 @@ async fn a_stream_shows_only_the_callers_scopes() {
 }
 
 #[tokio::test]
+async fn an_order_for_the_queue_reaches_those_who_see_that_part() {
+    let site = site().await;
+    for n in [1, 2] {
+        site.furnish(n);
+        site.equip(n).await;
+    }
+    let one = site
+        .user(1, BuiltinRole::Operator, workspace(1), None)
+        .await;
+    let two = site
+        .user(2, BuiltinRole::Operator, workspace(2), None)
+        .await;
+    let (mut first, mut second) = (Stream::open(&one).await, Stream::open(&two).await);
+    let part = serde_json::json!({ "project_id": fixture::tenant(1).project,
+        "environment": "production", "reason": "test" });
+    one.post("/api/v1/queue/pause", &part).await.is(200);
+    let event = first.event().await.unwrap();
+    assert!(event.starts_with("queue.changed "), "{event}");
+    // Had the second stream shown the pause of workspace 1, it would come first.
+    let own = change(&site, 2);
+    assert_eq!(second.event().await, Some(own));
+}
+
+#[tokio::test]
 async fn an_expired_grant_ends_on_an_open_stream_at_once() {
     // The regular check is far away, so only the check of each event can notice.
     let hour = Duration::from_secs(3600);

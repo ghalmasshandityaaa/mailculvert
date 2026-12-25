@@ -94,6 +94,90 @@
         }
       }
     },
+    "/api/v1/accounts/{id}/cost": {
+      "put": {
+        "tags": [
+          "accounts"
+        ],
+        "summary": "The price that routing by cost compares.",
+        "operationId": "set_cost",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetAccountCost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Account"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/accounts/{id}/state": {
       "post": {
         "tags": [
@@ -361,6 +445,114 @@
         }
       }
     },
+    "/api/v1/dead-letters": {
+      "get": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Messages that ended without reaching everybody. Latest first.",
+        "operationId": "dead_letters",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "environment",
+            "in": "query",
+            "description": "Only together with `project_id`.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Environment"
+            }
+          },
+          {
+            "name": "reason",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "description": "With an attempt through this provider.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "class",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/MessageClass"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Ended at or after this time.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Ended before this time.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_DeadLetter"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/events": {
       "get": {
         "tags": [
@@ -410,6 +602,470 @@
             }
           },
           "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/limits": {
+      "get": {
+        "tags": [
+          "quotas"
+        ],
+        "summary": "Every limit that counts mail of the caller's scopes, with what is left of it.",
+        "operationId": "list",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "environment",
+            "in": "query",
+            "description": "Only together with `project_id`.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Environment"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_QuotaLimit"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "quotas"
+        ],
+        "summary": "Starts to count now: what was sent before does not count.",
+        "operationId": "create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateLimit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaLimit"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/limits/{id}": {
+      "get": {
+        "tags": [
+          "quotas"
+        ],
+        "operationId": "read",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaLimit"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "quotas"
+        ],
+        "summary": "A cap below the current use stops further sending. With another period, everything that counted until\nnow counts in full in the new one, until that ends.",
+        "operationId": "change",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeLimit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaLimit"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "quotas"
+        ],
+        "operationId": "delete",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/limits/{id}/adjustments": {
+      "get": {
+        "tags": [
+          "quotas"
+        ],
+        "summary": "Newest first. A limit that others use too is `not_found` here.",
+        "operationId": "adjustments",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_LimitAdjustment"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "quotas"
+        ],
+        "summary": "Corrects what counts as used in the current period.",
+        "operationId": "adjust",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AdjustLimit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaLimit"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/limits/{id}/history": {
+      "get": {
+        "tags": [
+          "quotas"
+        ],
+        "summary": "Use by period, newest first. A limit that others use too is `not_found` here.",
+        "operationId": "history",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_LimitPeriod"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
             "content": {
               "application/json": {
                 "schema": {
@@ -690,6 +1346,251 @@
         }
       }
     },
+    "/api/v1/messages/{id}/cancel": {
+      "post": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Stops everything that was not handed over yet. The answer says whether some of it may have been.",
+        "operationId": "cancel",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrderResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/messages/{id}/pause": {
+      "post": {
+        "tags": [
+          "queue"
+        ],
+        "operationId": "pause",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrderResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/messages/{id}/resolve": {
+      "post": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Decides about every recipient of the message whose outcome is unknown.",
+        "operationId": "resolve",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveUnknown"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resolved"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/messages/{id}/resume": {
+      "post": {
+        "tags": [
+          "queue"
+        ],
+        "operationId": "resume",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrderResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/messages/{id}/timeline": {
       "get": {
         "tags": [
@@ -704,6 +1605,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "bookkeeping",
+            "in": "query",
+            "description": "Also lists internal steps, which say nothing that another entry does not.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -749,6 +1659,579 @@
         }
       }
     },
+    "/api/v1/policies": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Policies of the caller's workspaces, and those that route mail of the caller's projects.",
+        "operationId": "list",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "environment",
+            "in": "query",
+            "description": "Only together with `project_id`.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Environment"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_RoutingPolicy"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Creates version 1. It routes nothing until it is bound to a project environment. A 422 lists every\nproblem with its place in the document.",
+        "operationId": "create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreatePolicy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutingPolicy"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/policies/{id}": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "read",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutingPolicy"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Saves the next version and makes it active. A 422 lists every problem with its place in the document.",
+        "operationId": "save",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SavePolicy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutingPolicy"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/policies/{id}/activate": {
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Makes any saved version active, after a new check for every environment that the policy serves.",
+        "operationId": "activate",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ActivatePolicy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutingPolicy"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/policies/{id}/bind": {
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Routes the mail of this environment by this policy from now on, instead of any other.",
+        "operationId": "bind",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BindPolicy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutingPolicy"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/policies/{id}/difference": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "What changes from one version to another.",
+        "operationId": "difference",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_PolicyDifference"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/policies/{id}/versions": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Newest first.",
+        "operationId": "versions",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_PolicyVersion"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/policies/{id}/versions/{version}": {
+      "get": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "version",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "version",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoredPolicy"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/projects": {
       "get": {
         "tags": [
@@ -783,6 +2266,542 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Page_ProviderManifest"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/queue": {
+      "get": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Depth and age of the queue by project environment, class and state.",
+        "operationId": "depths",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "environment",
+            "in": "query",
+            "description": "Only together with `project_id`.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Environment"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_QueueDepth"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/queue/jobs": {
+      "get": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Oldest first.",
+        "operationId": "jobs",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "environment",
+            "in": "query",
+            "description": "Only together with `project_id`.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Environment"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "description": "Without it, every job that has not ended.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/JobState"
+            }
+          },
+          {
+            "name": "class",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/MessageClass"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_QueuedJob"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/queue/pause": {
+      "post": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Nothing of this part is started from now on. Attempts that are running end by themselves.",
+        "operationId": "pause_queue",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PauseQueue"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PausedQueue"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/queue/pauses": {
+      "get": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Parts of the queue that are paused, with those that cover the caller's from outside.",
+        "operationId": "pauses",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "environment",
+            "in": "query",
+            "description": "Only together with `project_id`.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Environment"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_QueuePause"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/queue/resume": {
+      "post": {
+        "tags": [
+          "queue"
+        ],
+        "operationId": "resume_queue",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResumeQueue"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/replays": {
+      "post": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Creates a new message for each, for the recipients that never got the original. Repeating the request\ncreates nothing more and names the messages that exist.",
+        "operationId": "replay",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateReplay"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_ReplayResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/replays/preview": {
+      "post": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Says for each message whether it can be replayed, and why not. Changes nothing.",
+        "operationId": "preview_replay",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewReplay"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_ReplayResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/replays/{id}": {
+      "delete": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Cancels a replay that was not sent yet, like any message.",
+        "operationId": "cancel_replay",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrderResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/routing/simulate": {
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "summary": "Shows how a message would be routed now, with the code and the live state that route real mail. Sends\nand changes nothing.",
+        "operationId": "simulate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Simulate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Simulation"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -980,6 +2999,312 @@
             }
           },
           "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/suppressions": {
+      "get": {
+        "tags": [
+          "suppressions"
+        ],
+        "operationId": "list",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "address",
+            "in": "query",
+            "description": "A complete address.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_Suppression"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "suppressions"
+        ],
+        "summary": "409 when the address is on the list already.",
+        "operationId": "add",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddSuppression"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Suppression"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/suppressions/import": {
+      "post": {
+        "tags": [
+          "suppressions"
+        ],
+        "summary": "Adds what is new, keeps what is there, and names what is no address. Repeating it changes nothing.",
+        "operationId": "import",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportSuppressions"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuppressionImport"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/suppressions/{id}": {
+      "delete": {
+        "tags": [
+          "suppressions"
+        ],
+        "operationId": "remove",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "reason",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/unknown-outcomes": {
+      "get": {
+        "tags": [
+          "queue"
+        ],
+        "summary": "Messages that a provider may or may not have. Oldest first.",
+        "operationId": "unknown_outcomes",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "environment",
+            "in": "query",
+            "description": "Only together with `project_id`.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Environment"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_UnknownOutcome"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
             "content": {
               "application/json": {
                 "schema": {
@@ -1346,6 +3671,7 @@
           "secrets_set",
           "senders",
           "max_concurrency",
+          "cost",
           "capture_only",
           "version",
           "blocked_reasons"
@@ -1362,6 +3688,17 @@
           },
           "capture_only": {
             "type": "boolean"
+          },
+          "cost": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Money",
+                "description": "Per message or recipient, whichever the provider charges for."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "health": {
             "$ref": "#/components/schemas/AccountHealth"
@@ -1413,6 +3750,24 @@
               "null"
             ],
             "description": "Null for an account shared by the instance."
+          }
+        }
+      },
+      "AccountExclusion": {
+        "type": "object",
+        "required": [
+          "account_id",
+          "reasons"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
@@ -1510,6 +3865,71 @@
           }
         }
       },
+      "ActivatePolicy": {
+        "type": "object",
+        "required": [
+          "version"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "AddSuppression": {
+        "type": "object",
+        "description": "For one project, or without it for the whole workspace.",
+        "required": [
+          "workspace_id",
+          "address",
+          "reason"
+        ],
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "AdjustLimit": {
+        "type": "object",
+        "required": [
+          "delta",
+          "reason"
+        ],
+        "properties": {
+          "delta": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Added to what is used. A negative number gives back, at most what was used."
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "Attempt": {
         "type": "object",
         "required": [
@@ -1601,6 +4021,21 @@
           }
         }
       },
+      "AttemptOutcome": {
+        "type": "string",
+        "enum": [
+          "accepted",
+          "partial",
+          "pre_submission_failure",
+          "transient_rejection",
+          "throttled",
+          "quota_exhausted",
+          "auth_failure",
+          "permanent_rejection",
+          "policy_denied",
+          "unknown"
+        ]
+      },
       "Batch": {
         "type": "object",
         "required": [
@@ -1669,6 +4104,22 @@
           }
         }
       },
+      "BindPolicy": {
+        "type": "object",
+        "required": [
+          "project_id",
+          "environment"
+        ],
+        "properties": {
+          "environment": {
+            "$ref": "#/components/schemas/Environment"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "BreakerState": {
         "type": "string",
         "enum": [
@@ -1691,6 +4142,24 @@
           "state": {
             "$ref": "#/components/schemas/AccountState",
             "description": "`enabled`, `draining` or `disabled`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ChangeLimit": {
+        "type": "object",
+        "required": [
+          "cap",
+          "period"
+        ],
+        "properties": {
+          "cap": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "period": {
+            "$ref": "#/components/schemas/Period"
           }
         },
         "additionalProperties": false
@@ -1867,6 +4336,100 @@
         },
         "additionalProperties": false
       },
+      "CreateLimit": {
+        "type": "object",
+        "required": [
+          "owner",
+          "purpose",
+          "unit",
+          "cap",
+          "period"
+        ],
+        "properties": {
+          "cap": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "owner": {
+            "$ref": "#/components/schemas/LimitOwnerRef"
+          },
+          "period": {
+            "$ref": "#/components/schemas/Period"
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/LimitPurpose"
+          },
+          "unit": {
+            "$ref": "#/components/schemas/LimitUnit"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CreatePolicy": {
+        "type": "object",
+        "required": [
+          "workspace_id",
+          "name",
+          "document"
+        ],
+        "properties": {
+          "document": {
+            "$ref": "#/components/schemas/PolicyDocument"
+          },
+          "name": {
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CreateReplay": {
+        "type": "object",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Needed for messages that have expired. One-time codes and links cannot get a later one."
+          },
+          "filter": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DeadLetterQuery"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message_ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "reason": {
+            "type": "string"
+          },
+          "send_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
       "Credential": {
         "type": "object",
         "required": [
@@ -1944,6 +4507,166 @@
           "api",
           "smtp"
         ]
+      },
+      "DeadLetter": {
+        "type": "object",
+        "required": [
+          "message_id",
+          "project_id",
+          "environment",
+          "class",
+          "reason",
+          "created_at",
+          "ended_at",
+          "expires_at",
+          "failed_recipients",
+          "recipient_count",
+          "policy_id",
+          "policy_version",
+          "payload_kept_until",
+          "payload_deleted",
+          "replayed_by",
+          "attempts"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Attempt"
+            }
+          },
+          "class": {
+            "$ref": "#/components/schemas/MessageClass"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "ended_at": {
+            "type": "string"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/Environment"
+          },
+          "expires_at": {
+            "type": "string"
+          },
+          "failed_recipients": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "payload_deleted": {
+            "type": "boolean"
+          },
+          "payload_kept_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the body is deleted. Null when it is gone already, or a message on its way needs it."
+          },
+          "policy_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Of the last attempt."
+          },
+          "policy_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "recipient_count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "replayed_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "DeadLetterQuery": {
+        "type": "object",
+        "properties": {
+          "class": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MessageClass"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "environment": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Environment",
+                "description": "Only together with `project_id`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Ended at or after this time."
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "With an attempt through this provider."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Ended before this time."
+          },
+          "workspace_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
       },
       "DeliveredRecipient": {
         "type": "object",
@@ -2050,6 +4773,86 @@
         },
         "additionalProperties": false
       },
+      "HypotheticalMessage": {
+        "type": "object",
+        "description": "A message that does not exist.",
+        "required": [
+          "sender",
+          "recipients",
+          "class",
+          "size_bytes"
+        ],
+        "properties": {
+          "class": {
+            "$ref": "#/components/schemas/MessageClass"
+          },
+          "credential_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "eight_bit": {
+            "type": "boolean"
+          },
+          "raw_mime": {
+            "type": "boolean",
+            "description": "Submitted as MIME, which not every provider takes."
+          },
+          "recipients": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sender": {
+            "type": "string",
+            "description": "Empty for the null sender."
+          },
+          "size_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "ImportSuppressions": {
+        "type": "object",
+        "required": [
+          "workspace_id",
+          "addresses",
+          "reason"
+        ],
+        "properties": {
+          "addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "1 to 1000."
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "IssuedCredential": {
         "type": "object",
         "required": [
@@ -2082,6 +4885,117 @@
           }
         }
       },
+      "JobState": {
+        "type": "string",
+        "enum": [
+          "scheduled",
+          "queued",
+          "leased",
+          "deferred",
+          "held",
+          "paused",
+          "done",
+          "dead",
+          "cancelled",
+          "expired"
+        ]
+      },
+      "LimitAdjustment": {
+        "type": "object",
+        "required": [
+          "id",
+          "at",
+          "delta",
+          "source",
+          "reason",
+          "actor"
+        ],
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string"
+          },
+          "delta": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          }
+        }
+      },
+      "LimitOwnerRef": {
+        "type": "object",
+        "description": "`id` is the code of a provider, and an identifier for everything else.",
+        "required": [
+          "kind",
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "account",
+              "provider",
+              "quota_group",
+              "workspace",
+              "project",
+              "credential"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "LimitPeriod": {
+        "type": "object",
+        "description": "Use from `at` until the next period starts. Sliding windows consist of 60 of these.",
+        "required": [
+          "at",
+          "consumed",
+          "reserved"
+        ],
+        "properties": {
+          "at": {
+            "type": "string"
+          },
+          "consumed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "reserved": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "LimitPurpose": {
+        "type": "string",
+        "enum": [
+          "cap",
+          "free_allowance"
+        ]
+      },
+      "LimitUnit": {
+        "type": "string",
+        "enum": [
+          "messages",
+          "recipients",
+          "bytes"
+        ]
+      },
       "Mailbox": {
         "type": "object",
         "required": [
@@ -2099,6 +5013,22 @@
           }
         },
         "additionalProperties": false
+      },
+      "MatchedRule": {
+        "type": "object",
+        "required": [
+          "index",
+          "name"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          }
+        }
       },
       "Message": {
         "allOf": [
@@ -2249,6 +5179,54 @@
           }
         }
       },
+      "Money": {
+        "type": "object",
+        "description": "Millionths of the currency unit.",
+        "required": [
+          "micros",
+          "currency"
+        ],
+        "properties": {
+          "currency": {
+            "type": "string",
+            "description": "ISO 4217, such as `USD`."
+          },
+          "micros": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "OperatorOrder": {
+        "type": "string",
+        "enum": [
+          "pause",
+          "resume",
+          "cancel"
+        ]
+      },
+      "OrderResult": {
+        "type": "object",
+        "required": [
+          "state",
+          "in_effect",
+          "may_have_been_sent"
+        ],
+        "properties": {
+          "in_effect": {
+            "type": "boolean",
+            "description": "False when the order counts only before the next attempt."
+          },
+          "may_have_been_sent": {
+            "type": "boolean",
+            "description": "Some recipient may have the message, whatever was ordered."
+          },
+          "state": {
+            "$ref": "#/components/schemas/JobState"
+          }
+        }
+      },
       "Page_Account": {
         "type": "object",
         "required": [
@@ -2272,6 +5250,7 @@
                 "secrets_set",
                 "senders",
                 "max_concurrency",
+                "cost",
                 "capture_only",
                 "version",
                 "blocked_reasons"
@@ -2288,6 +5267,17 @@
                 },
                 "capture_only": {
                   "type": "boolean"
+                },
+                "cost": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Money",
+                      "description": "Per message or recipient, whichever the provider charges for."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "health": {
                   "$ref": "#/components/schemas/AccountHealth"
@@ -2552,6 +5542,213 @@
           }
         }
       },
+      "Page_DeadLetter": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "message_id",
+                "project_id",
+                "environment",
+                "class",
+                "reason",
+                "created_at",
+                "ended_at",
+                "expires_at",
+                "failed_recipients",
+                "recipient_count",
+                "policy_id",
+                "policy_version",
+                "payload_kept_until",
+                "payload_deleted",
+                "replayed_by",
+                "attempts"
+              ],
+              "properties": {
+                "attempts": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Attempt"
+                  }
+                },
+                "class": {
+                  "$ref": "#/components/schemas/MessageClass"
+                },
+                "created_at": {
+                  "type": "string"
+                },
+                "ended_at": {
+                  "type": "string"
+                },
+                "environment": {
+                  "$ref": "#/components/schemas/Environment"
+                },
+                "expires_at": {
+                  "type": "string"
+                },
+                "failed_recipients": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "message_id": {
+                  "type": "string"
+                },
+                "payload_deleted": {
+                  "type": "boolean"
+                },
+                "payload_kept_until": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "When the body is deleted. Null when it is gone already, or a message on its way needs it."
+                },
+                "policy_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Of the last attempt."
+                },
+                "policy_version": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "project_id": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "recipient_count": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "replayed_by": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
+      "Page_LimitAdjustment": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "at",
+                "delta",
+                "source",
+                "reason",
+                "actor"
+              ],
+              "properties": {
+                "actor": {
+                  "type": "string"
+                },
+                "at": {
+                  "type": "string"
+                },
+                "delta": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
+      "Page_LimitPeriod": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "Use from `at` until the next period starts. Sliding windows consist of 60 of these.",
+              "required": [
+                "at",
+                "consumed",
+                "reserved"
+              ],
+              "properties": {
+                "at": {
+                  "type": "string"
+                },
+                "consumed": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "reserved": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
       "Page_MessageSummary": {
         "type": "object",
         "required": [
@@ -2644,6 +5841,83 @@
                 },
                 "submission_id": {
                   "type": "string"
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
+      "Page_PolicyDifference": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "path",
+                "before",
+                "after"
+              ],
+              "properties": {
+                "after": {},
+                "before": {
+                  "description": "Null when the older version has nothing there."
+                },
+                "path": {
+                  "type": "string",
+                  "description": "Such as `pools[pol_1].members[acc_2].weight`."
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
+      "Page_PolicyVersion": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "version",
+                "created_by",
+                "created_at"
+              ],
+              "properties": {
+                "created_at": {
+                  "type": "string"
+                },
+                "created_by": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
                 }
               }
             }
@@ -2758,6 +6032,526 @@
           }
         }
       },
+      "Page_QueueDepth": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "Jobs of one project environment, class and state.",
+              "required": [
+                "project_id",
+                "environment",
+                "class",
+                "state",
+                "paused",
+                "jobs",
+                "oldest_at",
+                "oldest_age_seconds"
+              ],
+              "properties": {
+                "class": {
+                  "$ref": "#/components/schemas/MessageClass"
+                },
+                "environment": {
+                  "$ref": "#/components/schemas/Environment"
+                },
+                "jobs": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "oldest_age_seconds": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "oldest_at": {
+                  "type": "string"
+                },
+                "paused": {
+                  "type": "boolean",
+                  "description": "This part of the queue is paused, whatever the state of its jobs."
+                },
+                "project_id": {
+                  "type": "string"
+                },
+                "state": {
+                  "$ref": "#/components/schemas/JobState"
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
+      "Page_QueuePause": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "Null means every project, or every class.",
+              "required": [
+                "project_id",
+                "environment",
+                "class",
+                "reason",
+                "paused_at"
+              ],
+              "properties": {
+                "class": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/MessageClass"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "environment": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Environment"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "paused_at": {
+                  "type": "string"
+                },
+                "project_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "reason": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
+      "Page_QueuedJob": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "message_id",
+                "project_id",
+                "environment",
+                "class",
+                "state",
+                "reason",
+                "next_attempt_at",
+                "expires_at",
+                "first_attempt_at",
+                "attempt_count",
+                "requested_order",
+                "paused",
+                "created_at"
+              ],
+              "properties": {
+                "attempt_count": {
+                  "type": "integer",
+                  "format": "int32",
+                  "description": "Attempts that left something to retry.",
+                  "minimum": 0
+                },
+                "class": {
+                  "$ref": "#/components/schemas/MessageClass"
+                },
+                "created_at": {
+                  "type": "string"
+                },
+                "environment": {
+                  "$ref": "#/components/schemas/Environment"
+                },
+                "expires_at": {
+                  "type": "string"
+                },
+                "first_attempt_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "message_id": {
+                  "type": "string"
+                },
+                "next_attempt_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Null while nothing is planned."
+                },
+                "paused": {
+                  "type": "boolean"
+                },
+                "project_id": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "requested_order": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/OperatorOrder",
+                      "description": "An order that counts before the next attempt."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "state": {
+                  "$ref": "#/components/schemas/JobState"
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
+      "Page_QuotaLimit": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "owner",
+                "purpose",
+                "unit",
+                "cap",
+                "period",
+                "version",
+                "is_shared",
+                "consumed",
+                "reserved",
+                "remaining",
+                "next_reset_at",
+                "exhausted_at"
+              ],
+              "properties": {
+                "cap": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "consumed": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "exhausted_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "When it runs out if use goes on like in the last hour. Null when it does not, or when there is\ntoo little to go by."
+                },
+                "id": {
+                  "type": "string"
+                },
+                "is_shared": {
+                  "type": "boolean",
+                  "description": "Others use it too. Then only what is left is shown, and the next fields are null."
+                },
+                "next_reset_at": {
+                  "type": "string"
+                },
+                "owner": {
+                  "$ref": "#/components/schemas/LimitOwnerRef"
+                },
+                "period": {
+                  "$ref": "#/components/schemas/Period"
+                },
+                "purpose": {
+                  "$ref": "#/components/schemas/LimitPurpose"
+                },
+                "remaining": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "reserved": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "unit": {
+                  "$ref": "#/components/schemas/LimitUnit"
+                },
+                "version": {
+                  "type": "integer",
+                  "format": "int64"
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
+      "Page_ReplayResult": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "message_id",
+                "can_replay",
+                "refusal",
+                "recipients",
+                "replay_id"
+              ],
+              "properties": {
+                "can_replay": {
+                  "type": "boolean"
+                },
+                "message_id": {
+                  "type": "string"
+                },
+                "recipients": {
+                  "type": "integer",
+                  "format": "int32",
+                  "description": "Of the new message, with those that are suppressed and get nothing.",
+                  "minimum": 0
+                },
+                "refusal": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/ReplayRefusal",
+                      "description": "Why not."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "replay_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "The new message, or the one that replaces this one already."
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
+      "Page_RoutingPolicy": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "workspace_id",
+                "name",
+                "version",
+                "active_version",
+                "latest_version",
+                "bindings"
+              ],
+              "properties": {
+                "active_version": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "bindings": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PolicyBinding"
+                  },
+                  "description": "Those that the caller may see."
+                },
+                "id": {
+                  "type": "string"
+                },
+                "latest_version": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "name": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": "integer",
+                  "format": "int64",
+                  "description": "For `If-Match`. Raised by every change, also when an older version becomes active."
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
+      "Page_Suppression": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "workspace_id",
+                "project_id",
+                "address",
+                "reason",
+                "created_at",
+                "expires_at",
+                "sensitive"
+              ],
+              "properties": {
+                "address": {
+                  "type": "string"
+                },
+                "created_at": {
+                  "type": "string"
+                },
+                "expires_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "project_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Null for the whole workspace."
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "sensitive": {
+                  "type": "boolean",
+                  "description": "Whether the address is complete."
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
       "Page_TimelineEvent": {
         "type": "object",
         "required": [
@@ -2821,6 +6615,718 @@
             "description": "Opaque. Valid only with the same filter."
           }
         }
+      },
+      "Page_UnknownOutcome": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "message_id",
+                "project_id",
+                "environment",
+                "class",
+                "held_since",
+                "expires_at",
+                "repeats_at",
+                "attempt_id",
+                "account_id",
+                "account_name",
+                "upstream_id",
+                "unknown_recipients",
+                "waiting_recipients"
+              ],
+              "properties": {
+                "account_id": {
+                  "type": "string"
+                },
+                "account_name": {
+                  "type": "string"
+                },
+                "attempt_id": {
+                  "type": "string"
+                },
+                "class": {
+                  "$ref": "#/components/schemas/MessageClass"
+                },
+                "environment": {
+                  "$ref": "#/components/schemas/Environment"
+                },
+                "expires_at": {
+                  "type": "string"
+                },
+                "held_since": {
+                  "type": "string"
+                },
+                "message_id": {
+                  "type": "string"
+                },
+                "project_id": {
+                  "type": "string"
+                },
+                "repeats_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "When the gateway repeats the request by itself, which the provider recognizes."
+                },
+                "unknown_recipients": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "upstream_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "waiting_recipients": {
+                  "type": "integer",
+                  "format": "int32",
+                  "description": "Not sent yet, and waiting for the resolution.",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
+      "PauseQueue": {
+        "type": "object",
+        "description": "A project environment, a class of the whole instance, or one class of one environment.",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "class": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MessageClass"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "environment": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Environment"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "PausedQueue": {
+        "type": "object",
+        "required": [
+          "in_progress"
+        ],
+        "properties": {
+          "in_progress": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Jobs that a worker has at this moment. Their current attempts go on.",
+            "minimum": 0
+          }
+        }
+      },
+      "Period": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "second"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "minute"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "hour"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "zone",
+              "at",
+              "kind"
+            ],
+            "properties": {
+              "at": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "day"
+                ]
+              },
+              "zone": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "zone",
+              "starts_on",
+              "at",
+              "kind"
+            ],
+            "properties": {
+              "at": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "week"
+                ]
+              },
+              "starts_on": {
+                "$ref": "#/components/schemas/Weekday"
+              },
+              "zone": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "zone",
+              "day",
+              "at",
+              "kind"
+            ],
+            "properties": {
+              "at": {
+                "type": "string"
+              },
+              "day": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "month"
+                ]
+              },
+              "zone": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "zone",
+              "first",
+              "at",
+              "every",
+              "kind"
+            ],
+            "properties": {
+              "at": {
+                "type": "string"
+              },
+              "every": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "required": [
+                      "days"
+                    ],
+                    "properties": {
+                      "days": {
+                        "type": "integer",
+                        "format": "int32",
+                        "minimum": 0
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "months"
+                    ],
+                    "properties": {
+                      "months": {
+                        "type": "integer",
+                        "format": "int32",
+                        "minimum": 0
+                      }
+                    }
+                  }
+                ]
+              },
+              "first": {
+                "type": "string",
+                "description": "A date such as `2026-01-31`."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "custom"
+                ]
+              },
+              "zone": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "length",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "sliding"
+                ]
+              },
+              "length": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Seconds.",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "rolling_24_hours"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Calendar periods reset at the local time `at`."
+      },
+      "PolicyBinding": {
+        "type": "object",
+        "required": [
+          "project_id",
+          "environment"
+        ],
+        "properties": {
+          "environment": {
+            "$ref": "#/components/schemas/Environment"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        }
+      },
+      "PolicyDifference": {
+        "type": "object",
+        "required": [
+          "path",
+          "before",
+          "after"
+        ],
+        "properties": {
+          "after": {},
+          "before": {
+            "description": "Null when the older version has nothing there."
+          },
+          "path": {
+            "type": "string",
+            "description": "Such as `pools[pol_1].members[acc_2].weight`."
+          }
+        }
+      },
+      "PolicyDocument": {
+        "type": "object",
+        "description": "`default` applies when no rule matches.",
+        "required": [
+          "rules",
+          "default",
+          "pools",
+          "limits"
+        ],
+        "properties": {
+          "default": {
+            "oneOf": [
+              {
+                "type": "object",
+                "description": "The identifier of a pool in this document.",
+                "required": [
+                  "use_pool"
+                ],
+                "properties": {
+                  "use_pool": {
+                    "type": "string",
+                    "description": "The identifier of a pool in this document."
+                  }
+                }
+              },
+              {
+                "type": "string",
+                "enum": [
+                  "deny"
+                ]
+              },
+              {
+                "type": "string",
+                "enum": [
+                  "capture"
+                ]
+              }
+            ]
+          },
+          "limits": {
+            "$ref": "#/components/schemas/PolicyLimits"
+          },
+          "pools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PolicyPool"
+            }
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PolicyRule"
+            }
+          },
+          "sampling": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PolicySampling"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "PolicyLimits": {
+        "type": "object",
+        "required": [
+          "max_attempts",
+          "max_elapsed_seconds",
+          "cooldown_seconds"
+        ],
+        "properties": {
+          "cooldown_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_attempts": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_elapsed_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "PolicyPool": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "strategy",
+          "members"
+        ],
+        "properties": {
+          "fallback": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/PoolFallback"
+            }
+          },
+          "id": {
+            "type": "string",
+            "description": "`pol_` and 26 characters, made by the client."
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PoolMember"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "strategy": {
+            "$ref": "#/components/schemas/Strategy"
+          }
+        }
+      },
+      "PolicyRule": {
+        "type": "object",
+        "required": [
+          "name",
+          "when",
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "oneOf": [
+              {
+                "type": "object",
+                "description": "The identifier of a pool in this document.",
+                "required": [
+                  "use_pool"
+                ],
+                "properties": {
+                  "use_pool": {
+                    "type": "string",
+                    "description": "The identifier of a pool in this document."
+                  }
+                }
+              },
+              {
+                "type": "string",
+                "enum": [
+                  "deny"
+                ]
+              },
+              {
+                "type": "string",
+                "enum": [
+                  "capture"
+                ]
+              }
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "when": {
+            "$ref": "#/components/schemas/RuleCondition"
+          }
+        }
+      },
+      "PolicySampling": {
+        "type": "object",
+        "properties": {
+          "max_age_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "min_attempts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "window_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "PolicyVersion": {
+        "type": "object",
+        "required": [
+          "version",
+          "created_by",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "created_by": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "PoolFallback": {
+        "type": "object",
+        "required": [
+          "pool",
+          "on"
+        ],
+        "properties": {
+          "on": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AttemptOutcome"
+            }
+          },
+          "pool": {
+            "type": "string"
+          }
+        }
+      },
+      "PoolMember": {
+        "type": "object",
+        "required": [
+          "target"
+        ],
+        "properties": {
+          "cost": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Money",
+                "description": "Replaces the price of the account."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "priority": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Lower comes first. 0 when left out.",
+            "minimum": 0
+          },
+          "target": {
+            "type": "string",
+            "description": "An account, or another pool of this document."
+          },
+          "weight": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "1 when left out.",
+            "minimum": 0
+          }
+        }
+      },
+      "PreviewReplay": {
+        "type": "object",
+        "description": "Either `message_ids` with 1 to 200 messages, or `filter`, which takes the first 200 it finds.",
+        "properties": {
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Needed for messages that have expired. One-time codes and links cannot get a later one."
+          },
+          "filter": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DeadLetterQuery"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message_ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "send_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
       },
       "Problem": {
         "type": "object",
@@ -3018,6 +7524,259 @@
           }
         }
       },
+      "QueueDepth": {
+        "type": "object",
+        "description": "Jobs of one project environment, class and state.",
+        "required": [
+          "project_id",
+          "environment",
+          "class",
+          "state",
+          "paused",
+          "jobs",
+          "oldest_at",
+          "oldest_age_seconds"
+        ],
+        "properties": {
+          "class": {
+            "$ref": "#/components/schemas/MessageClass"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/Environment"
+          },
+          "jobs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "oldest_age_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "oldest_at": {
+            "type": "string"
+          },
+          "paused": {
+            "type": "boolean",
+            "description": "This part of the queue is paused, whatever the state of its jobs."
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/JobState"
+          }
+        }
+      },
+      "QueuePause": {
+        "type": "object",
+        "description": "Null means every project, or every class.",
+        "required": [
+          "project_id",
+          "environment",
+          "class",
+          "reason",
+          "paused_at"
+        ],
+        "properties": {
+          "class": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MessageClass"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "environment": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Environment"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "paused_at": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
+      "QueuedJob": {
+        "type": "object",
+        "required": [
+          "id",
+          "message_id",
+          "project_id",
+          "environment",
+          "class",
+          "state",
+          "reason",
+          "next_attempt_at",
+          "expires_at",
+          "first_attempt_at",
+          "attempt_count",
+          "requested_order",
+          "paused",
+          "created_at"
+        ],
+        "properties": {
+          "attempt_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Attempts that left something to retry.",
+            "minimum": 0
+          },
+          "class": {
+            "$ref": "#/components/schemas/MessageClass"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/Environment"
+          },
+          "expires_at": {
+            "type": "string"
+          },
+          "first_attempt_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "next_attempt_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Null while nothing is planned."
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requested_order": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OperatorOrder",
+                "description": "An order that counts before the next attempt."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/JobState"
+          }
+        }
+      },
+      "QuotaLimit": {
+        "type": "object",
+        "required": [
+          "id",
+          "owner",
+          "purpose",
+          "unit",
+          "cap",
+          "period",
+          "version",
+          "is_shared",
+          "consumed",
+          "reserved",
+          "remaining",
+          "next_reset_at",
+          "exhausted_at"
+        ],
+        "properties": {
+          "cap": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "consumed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "exhausted_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it runs out if use goes on like in the last hour. Null when it does not, or when there is\ntoo little to go by."
+          },
+          "id": {
+            "type": "string"
+          },
+          "is_shared": {
+            "type": "boolean",
+            "description": "Others use it too. Then only what is left is shown, and the next fields are null."
+          },
+          "next_reset_at": {
+            "type": "string"
+          },
+          "owner": {
+            "$ref": "#/components/schemas/LimitOwnerRef"
+          },
+          "period": {
+            "$ref": "#/components/schemas/Period"
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/LimitPurpose"
+          },
+          "remaining": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "reserved": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "unit": {
+            "$ref": "#/components/schemas/LimitUnit"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "Readiness": {
         "type": "object",
         "required": [
@@ -3106,6 +7865,170 @@
           "dead"
         ]
       },
+      "ReplayRefusal": {
+        "type": "string",
+        "enum": [
+          "not_found",
+          "not_finished",
+          "already_replayed",
+          "nothing_to_replay",
+          "payload_deleted",
+          "payload_damaged",
+          "expired_for_good",
+          "expired",
+          "sender_not_authorized",
+          "recipient_suppressed",
+          "policy_denied"
+        ]
+      },
+      "ReplayResult": {
+        "type": "object",
+        "required": [
+          "message_id",
+          "can_replay",
+          "refusal",
+          "recipients",
+          "replay_id"
+        ],
+        "properties": {
+          "can_replay": {
+            "type": "boolean"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "recipients": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Of the new message, with those that are suppressed and get nothing.",
+            "minimum": 0
+          },
+          "refusal": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReplayRefusal",
+                "description": "Why not."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "replay_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The new message, or the one that replaces this one already."
+          }
+        }
+      },
+      "ResolveUnknown": {
+        "type": "object",
+        "required": [
+          "resolution",
+          "reason"
+        ],
+        "properties": {
+          "acknowledge_duplicate_risk": {
+            "type": "boolean",
+            "description": "Must be true to send again."
+          },
+          "reason": {
+            "type": "string"
+          },
+          "resolution": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "resend"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "Resolved": {
+        "type": "object",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "$ref": "#/components/schemas/JobState"
+          }
+        }
+      },
+      "ResumeQueue": {
+        "type": "object",
+        "properties": {
+          "class": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MessageClass"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "environment": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Environment"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "RouteKind": {
+        "type": "string",
+        "enum": [
+          "send",
+          "deny",
+          "capture",
+          "unavailable"
+        ]
+      },
+      "RouteStep": {
+        "type": "object",
+        "required": [
+          "account_id",
+          "pools",
+          "on"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "on": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Outcomes that open this step, when it lies behind a fallback."
+          },
+          "pools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "From the pool the rule chose to the pool that holds the account."
+          }
+        }
+      },
       "RoutingDecision": {
         "type": "object",
         "required": [
@@ -3141,6 +8064,413 @@
             "items": {
               "$ref": "#/components/schemas/AccountScore"
             }
+          },
+          "strategy": {
+            "type": "string"
+          }
+        }
+      },
+      "RoutingPolicy": {
+        "type": "object",
+        "required": [
+          "id",
+          "workspace_id",
+          "name",
+          "version",
+          "active_version",
+          "latest_version",
+          "bindings"
+        ],
+        "properties": {
+          "active_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "bindings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PolicyBinding"
+            },
+            "description": "Those that the caller may see."
+          },
+          "id": {
+            "type": "string"
+          },
+          "latest_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "For `If-Match`. Raised by every change, also when an older version becomes active."
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        }
+      },
+      "RuleCondition": {
+        "oneOf": [
+          {
+            "type": "string",
+            "enum": [
+              "always"
+            ]
+          },
+          {
+            "type": "object",
+            "required": [
+              "all"
+            ],
+            "properties": {
+              "all": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/RuleCondition"
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "any"
+            ],
+            "properties": {
+              "any": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/RuleCondition"
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "not"
+            ],
+            "properties": {
+              "not": {
+                "$ref": "#/components/schemas/RuleCondition"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "An address, or a domain written as `@example.com`.",
+            "required": [
+              "sender"
+            ],
+            "properties": {
+              "sender": {
+                "type": "string",
+                "description": "An address, or a domain written as `@example.com`."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "recipient_domain"
+            ],
+            "properties": {
+              "recipient_domain": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "project"
+            ],
+            "properties": {
+              "project": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "environment"
+            ],
+            "properties": {
+              "environment": {
+                "$ref": "#/components/schemas/Environment"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "credential"
+            ],
+            "properties": {
+              "credential": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "class"
+            ],
+            "properties": {
+              "class": {
+                "$ref": "#/components/schemas/MessageClass"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "size_above"
+            ],
+            "properties": {
+              "size_above": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "recipients_above"
+            ],
+            "properties": {
+              "recipients_above": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Local times such as `22:00:00`.",
+            "required": [
+              "time_of_day"
+            ],
+            "properties": {
+              "time_of_day": {
+                "type": "object",
+                "description": "Local times such as `22:00:00`.",
+                "required": [
+                  "zone",
+                  "from",
+                  "until"
+                ],
+                "properties": {
+                  "from": {
+                    "type": "string"
+                  },
+                  "until": {
+                    "type": "string"
+                  },
+                  "zone": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "weekday"
+            ],
+            "properties": {
+              "weekday": {
+                "type": "object",
+                "required": [
+                  "zone",
+                  "days"
+                ],
+                "properties": {
+                  "days": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/Weekday"
+                    }
+                  },
+                  "zone": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "remaining_quota_below"
+            ],
+            "properties": {
+              "remaining_quota_below": {
+                "type": "object",
+                "required": [
+                  "target",
+                  "percent"
+                ],
+                "properties": {
+                  "percent": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  },
+                  "target": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "health"
+            ],
+            "properties": {
+              "health": {
+                "type": "object",
+                "required": [
+                  "target",
+                  "is"
+                ],
+                "properties": {
+                  "is": {
+                    "$ref": "#/components/schemas/AccountHealth"
+                  },
+                  "target": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "latency_above"
+            ],
+            "properties": {
+              "latency_above": {
+                "type": "object",
+                "required": [
+                  "target",
+                  "millis"
+                ],
+                "properties": {
+                  "millis": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  },
+                  "target": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "cost_above"
+            ],
+            "properties": {
+              "cost_above": {
+                "type": "object",
+                "required": [
+                  "target",
+                  "cost"
+                ],
+                "properties": {
+                  "cost": {
+                    "$ref": "#/components/schemas/Money"
+                  },
+                  "target": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "description": "`target` is the identifier of an account or a pool."
+      },
+      "SavePolicy": {
+        "type": "object",
+        "required": [
+          "document"
+        ],
+        "properties": {
+          "document": {
+            "$ref": "#/components/schemas/PolicyDocument"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Keeps the name when it is left out."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ScoredMember": {
+        "type": "object",
+        "required": [
+          "target",
+          "value",
+          "basis"
+        ],
+        "properties": {
+          "basis": {
+            "type": "string",
+            "description": "Where the value comes from."
+          },
+          "target": {
+            "type": "string",
+            "description": "An account or a pool."
+          },
+          "value": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
+      "ScoredPool": {
+        "type": "object",
+        "required": [
+          "pool_id",
+          "strategy",
+          "members"
+        ],
+        "properties": {
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ScoredMember"
+            },
+            "description": "Best first."
+          },
+          "pool_id": {
+            "type": "string"
           },
           "strategy": {
             "type": "string"
@@ -3239,6 +8569,23 @@
           }
         }
       },
+      "SetAccountCost": {
+        "type": "object",
+        "properties": {
+          "cost": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Money",
+                "description": "Per message or recipient, whichever the provider charges for. Null when it is not known."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
       "Setup": {
         "type": "object",
         "required": [
@@ -3276,6 +8623,210 @@
         },
         "additionalProperties": false
       },
+      "Simulate": {
+        "type": "object",
+        "description": "Either `message_id`, or `message` with `project_id` and `environment`. Routes by `draft`, or by\n`policy_id` with `policy_version`, or by the policy that is bound to the environment.",
+        "properties": {
+          "draft": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PolicyDocument"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "environment": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Environment"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HypotheticalMessage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policy_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policy_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The active one when it is left out.",
+            "minimum": 0
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "SimulatedRoute": {
+        "type": "object",
+        "description": "The route of the recipients that share a rule.",
+        "required": [
+          "recipients",
+          "policy_id",
+          "policy_version",
+          "rule",
+          "skipped_rules",
+          "route",
+          "selected",
+          "fallbacks",
+          "retry_at",
+          "exclusions",
+          "scores",
+          "is_exploration"
+        ],
+        "properties": {
+          "exclusions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountExclusion"
+            }
+          },
+          "fallbacks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RouteStep"
+            },
+            "description": "What would be tried next, in order."
+          },
+          "is_exploration": {
+            "type": "boolean",
+            "description": "An account without measurements was put first, to measure it."
+          },
+          "policy_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Null for a policy that is not saved."
+          },
+          "policy_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "recipients": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "description": "Positions among the recipients that are asked about."
+          },
+          "retry_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When an account becomes available again, if that is known."
+          },
+          "route": {
+            "$ref": "#/components/schemas/RouteKind"
+          },
+          "rule": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MatchedRule",
+                "description": "Null when no rule matched and the default of the policy applies."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "scores": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ScoredPool"
+            }
+          },
+          "selected": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RouteStep"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "skipped_rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SkippedRule"
+            }
+          }
+        }
+      },
+      "Simulation": {
+        "type": "object",
+        "required": [
+          "routes"
+        ],
+        "properties": {
+          "routes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SimulatedRoute"
+            }
+          }
+        }
+      },
+      "SkippedRule": {
+        "type": "object",
+        "required": [
+          "index",
+          "name",
+          "because"
+        ],
+        "properties": {
+          "because": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UnmetCondition"
+            }
+          },
+          "index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
       "SmtpEndpoint": {
         "type": "object",
         "description": "The addresses that clients should use. Docker may map the ports to others.",
@@ -3306,6 +8857,45 @@
           "passed",
           "failed",
           "skipped"
+        ]
+      },
+      "StoredPolicy": {
+        "type": "object",
+        "required": [
+          "policy_id",
+          "version",
+          "document"
+        ],
+        "properties": {
+          "document": {
+            "$ref": "#/components/schemas/PolicyDocument"
+          },
+          "policy_id": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "Strategy": {
+        "type": "string",
+        "enum": [
+          "priority",
+          "round_robin",
+          "weighted_round_robin",
+          "random",
+          "weighted_random",
+          "least_used",
+          "least_active",
+          "most_remaining_quota",
+          "lowest_latency",
+          "highest_success_rate",
+          "cost_based",
+          "free_tier_first",
+          "adaptive"
         ]
       },
       "StructuredMessage": {
@@ -3418,6 +9008,82 @@
           }
         }
       },
+      "Suppression": {
+        "type": "object",
+        "required": [
+          "id",
+          "workspace_id",
+          "project_id",
+          "address",
+          "reason",
+          "created_at",
+          "expires_at",
+          "sensitive"
+        ],
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Null for the whole workspace."
+          },
+          "reason": {
+            "type": "string"
+          },
+          "sensitive": {
+            "type": "boolean",
+            "description": "Whether the address is complete."
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        }
+      },
+      "SuppressionImport": {
+        "type": "object",
+        "required": [
+          "added",
+          "already_present",
+          "invalid"
+        ],
+        "properties": {
+          "added": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "already_present": {
+            "type": "integer",
+            "format": "int32",
+            "description": "On the list already, or twice in the request.",
+            "minimum": 0
+          },
+          "invalid": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Positions of the texts that are no address."
+          }
+        }
+      },
       "TimelineEvent": {
         "type": "object",
         "required": [
@@ -3463,6 +9129,98 @@
           }
         }
       },
+      "UnknownOutcome": {
+        "type": "object",
+        "required": [
+          "message_id",
+          "project_id",
+          "environment",
+          "class",
+          "held_since",
+          "expires_at",
+          "repeats_at",
+          "attempt_id",
+          "account_id",
+          "account_name",
+          "upstream_id",
+          "unknown_recipients",
+          "waiting_recipients"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "account_name": {
+            "type": "string"
+          },
+          "attempt_id": {
+            "type": "string"
+          },
+          "class": {
+            "$ref": "#/components/schemas/MessageClass"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/Environment"
+          },
+          "expires_at": {
+            "type": "string"
+          },
+          "held_since": {
+            "type": "string"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "repeats_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the gateway repeats the request by itself, which the provider recognizes."
+          },
+          "unknown_recipients": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "upstream_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "waiting_recipients": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Not sent yet, and waiting for the resolution.",
+            "minimum": 0
+          }
+        }
+      },
+      "UnmetCondition": {
+        "type": "object",
+        "required": [
+          "path",
+          "condition",
+          "reason"
+        ],
+        "properties": {
+          "condition": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string",
+            "description": "Such as `when.all[1]`."
+          },
+          "reason": {
+            "type": "string",
+            "description": "`not_met` or `no_data`."
+          }
+        }
+      },
       "User": {
         "type": "object",
         "required": [
@@ -3493,6 +9251,18 @@
           }
         },
         "additionalProperties": false
+      },
+      "Weekday": {
+        "type": "string",
+        "enum": [
+          "monday",
+          "tuesday",
+          "wednesday",
+          "thursday",
+          "friday",
+          "saturday",
+          "sunday"
+        ]
       }
     },
     "securitySchemes": {

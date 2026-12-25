@@ -201,11 +201,13 @@ CREATE TABLE account_health (
   FOREIGN KEY (account_id) REFERENCES accounts (id)
 ) {TABLE};
 
+-- edit is raised by every change, an activation included, so that two operators notice each other.
 CREATE TABLE routing_policies (
   id {KEY} NOT NULL PRIMARY KEY,
   workspace_id {KEY} NOT NULL,
   name {KEY} NOT NULL,
   active_version BIGINT NOT NULL,
+  edit BIGINT NOT NULL,
   FOREIGN KEY (workspace_id) REFERENCES workspaces (id)
 ) {TABLE};
 
@@ -239,6 +241,8 @@ CREATE TABLE selection_cursors (
 
 -- Updating lock_seq is what serializes concurrent reservations of one limit.
 -- workspace_id, project_id and environment repeat the owner's scope; all NULL for instance-wide owners.
+-- purpose is 'cap', or 'free_allowance' for one that is counted and never enforced. A deleted limit keeps
+-- its row, because reservations and adjustments refer to it.
 CREATE TABLE quota_limits (
   id {KEY} NOT NULL PRIMARY KEY,
   owner_kind {KEY} NOT NULL,
@@ -246,11 +250,13 @@ CREATE TABLE quota_limits (
   workspace_id {KEY},
   project_id {KEY},
   environment {KEY},
+  purpose {KEY} NOT NULL,
   unit {KEY} NOT NULL,
   cap BIGINT NOT NULL,
   period {TEXT} NOT NULL,
   lock_seq BIGINT NOT NULL,
-  version BIGINT NOT NULL
+  version BIGINT NOT NULL,
+  deleted_at BIGINT
 ) {TABLE};
 CREATE INDEX quota_limits_owner ON quota_limits (owner_kind, owner_id);
 
@@ -274,10 +280,12 @@ CREATE TABLE quota_adjustments (
   at BIGINT NOT NULL,
   FOREIGN KEY (limit_id) REFERENCES quota_limits (id)
 ) {TABLE};
+CREATE INDEX quota_adjustments_limit ON quota_adjustments (limit_id, id);
 
 -- Submissions, messages and queue ---------------------------------------------
 
 -- location is 'inline' (body_enc holds the ciphertext) or 'spool' (a file named after id).
+-- A message and its replays share one row. deleted_at is set when retention removed the body and its key.
 CREATE TABLE payloads (
   id {KEY} NOT NULL PRIMARY KEY,
   workspace_id {KEY} NOT NULL,
@@ -292,6 +300,7 @@ CREATE TABLE payloads (
   deleted_at BIGINT
 ) {TABLE};
 CREATE INDEX payloads_key_version ON payloads (key_version);
+CREATE INDEX payloads_age ON payloads (deleted_at, created_at);
 
 -- ingress is 'smtp', 'rest', 'connector' or 'test'. credential_id, source_id, or user_id with account_id
 -- says who sent it.
@@ -339,6 +348,7 @@ CREATE TABLE source_receipts (
 ) {TABLE};
 CREATE INDEX source_receipts_age ON source_receipts (received_at);
 
+-- dead_at and dead_reason are set when the job ends with recipients that were refused, expired or given up.
 CREATE TABLE messages (
   id {KEY} NOT NULL PRIMARY KEY,
   submission_id {KEY} NOT NULL,
@@ -358,6 +368,8 @@ CREATE TABLE messages (
   created_at BIGINT NOT NULL,
   expires_at BIGINT NOT NULL,
   finished_at BIGINT,
+  dead_at BIGINT,
+  dead_reason {KEY},
   FOREIGN KEY (submission_id) REFERENCES submissions (id),
   FOREIGN KEY (payload_id) REFERENCES payloads (id)
 ) {TABLE};
@@ -365,7 +377,10 @@ CREATE INDEX messages_scope ON messages (project_id, environment, created_at, id
 CREATE INDEX messages_workspace ON messages (workspace_id, created_at, id);
 CREATE INDEX messages_age ON messages (created_at, id);
 CREATE INDEX messages_submission ON messages (submission_id);
-CREATE INDEX messages_parent ON messages (parent_message_id);
+-- At most one replay per message.
+CREATE UNIQUE INDEX messages_parent ON messages (parent_message_id);
+CREATE INDEX messages_payload ON messages (payload_id);
+CREATE INDEX messages_dead ON messages (dead_at, id);
 
 -- address_enc holds the address. address_mac is a keyed hash in hex, for exact search and suppression.
 -- position is the place in the envelope, counted from 0.
@@ -389,13 +404,15 @@ CREATE INDEX recipients_message ON recipients (message_id, state);
 CREATE INDEX recipients_address ON recipients (address_mac);
 
 -- requested_order is what an operator asked for while the job was leased: 'pause' or 'cancel'.
--- due_project_id and due_at are set only while a worker may claim the job, so finished jobs do not slow
--- the claim down. A held job is due only for an idempotent replay; otherwise its run_at is the maximum.
+-- lane is '<project>/<environment>'. due_lane and due_at are set only while a worker may claim the job, so
+-- finished jobs do not slow the claim down. A held job is due only for an idempotent replay; otherwise its run_at is the maximum.
 CREATE TABLE jobs (
   id {KEY} NOT NULL PRIMARY KEY,
   message_id {KEY} NOT NULL UNIQUE,
   workspace_id {KEY} NOT NULL,
   project_id {KEY} NOT NULL,
+  environment {KEY} NOT NULL,
+  lane {KEY} NOT NULL,
   class {KEY} NOT NULL,
   state {KEY} NOT NULL,
   reason {KEY},
@@ -409,15 +426,25 @@ CREATE TABLE jobs (
   requested_order {KEY},
   created_at BIGINT NOT NULL,
   updated_at BIGINT NOT NULL,
-  due_project_id {KEY} GENERATED ALWAYS AS
-    (CASE WHEN state IN ('scheduled', 'queued', 'deferred', 'held') THEN project_id END) STORED,
+  due_lane {KEY} GENERATED ALWAYS AS
+    (CASE WHEN state IN ('scheduled', 'queued', 'deferred', 'held') THEN lane END) STORED,
   due_at BIGINT GENERATED ALWAYS AS
     (CASE WHEN state IN ('scheduled', 'queued', 'deferred', 'held') THEN run_at END) STORED,
   FOREIGN KEY (message_id) REFERENCES messages (id)
 ) {TABLE};
-CREATE INDEX jobs_due ON jobs (class, due_project_id, due_at, id);
+CREATE INDEX jobs_due ON jobs (class, due_lane, due_at, id);
 CREATE INDEX jobs_lease ON jobs (state, lease_expires_at);
-CREATE INDEX jobs_project ON jobs (project_id, state, created_at);
+CREATE INDEX jobs_state ON jobs (state, project_id, environment, class, created_at);
+
+-- A paused part of the queue. An empty lane or class stands for all of them. Jobs keep their state: the
+-- claim passes them over, and a worker that already has one gives it back before its next attempt.
+CREATE TABLE queue_pauses (
+  lane {KEY} NOT NULL,
+  class {KEY} NOT NULL,
+  reason {KEY} NOT NULL,
+  paused_at BIGINT NOT NULL,
+  PRIMARY KEY (lane, class)
+) {TABLE};
 
 CREATE TABLE attempts (
   id {KEY} NOT NULL PRIMARY KEY,
@@ -472,6 +499,7 @@ CREATE TABLE quota_reservations (
   FOREIGN KEY (attempt_id) REFERENCES attempts (id),
   FOREIGN KEY (limit_id) REFERENCES quota_limits (id)
 ) {TABLE};
+CREATE INDEX quota_reservations_limit ON quota_reservations (limit_id, id);
 
 -- The timeline. detail is sanitized JSON and never holds an address, subject or body.
 CREATE TABLE message_events (

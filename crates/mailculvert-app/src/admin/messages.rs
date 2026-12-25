@@ -15,7 +15,7 @@ use serde_json::json;
 
 use super::{
     Administration, AttemptRecord, MessageCursor, MessageDetail, MessageFilter, MessageSummary,
-    TimelineEvent,
+    TimelineEntry, timeline,
 };
 use crate::{
     identity::{AuditEntry, Caller, FieldError, Proof, Reach, Refusal, right},
@@ -57,14 +57,17 @@ impl Administration {
         message.ok_or(ErrorCode::NotFound.into())
     }
 
+    /// Oldest first. Without `bookkeeping`, only events that are news to an operator.
     pub async fn timeline(
         &self,
         reach: &Reach<'_, right::MessageRead>,
         id: MessageId,
         after: Option<(Timestamp, EventId)>,
         limit: u32,
-    ) -> Result<Vec<TimelineEvent>, Refusal> {
-        let timeline = self.store.timeline(reach.scopes(), id, after, limit);
+        bookkeeping: bool,
+    ) -> Result<Vec<TimelineEntry>, Refusal> {
+        let (store, scopes) = (&*self.store, reach.scopes());
+        let timeline = timeline::read(store, scopes, id, after, limit, bookkeeping);
         timeline.await?.ok_or(ErrorCode::NotFound.into())
     }
 
@@ -77,18 +80,19 @@ impl Administration {
         attempts.ok_or(ErrorCode::NotFound.into())
     }
 
-    /// Call it before showing the addresses of these messages.
+    /// Call it before showing the addresses of these resources.
     pub async fn record_reveal(
         &self,
         caller: &Caller,
-        revealed: impl IntoIterator<Item = (MessageId, Scope)>,
+        action: &'static str,
+        revealed: impl IntoIterator<Item = (impl ToString, Scope)>,
     ) -> Result<(), Refusal> {
         let entries = revealed.into_iter().map(|(id, scope)| {
             AuditEntry::by(
                 caller,
                 &*self.entropy,
                 scope,
-                "message.reveal",
+                action,
                 id.to_string(),
                 (None, None),
             )

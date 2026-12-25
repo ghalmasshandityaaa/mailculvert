@@ -1,6 +1,6 @@
 //! Removal of rows whose time is over.
 
-use mailculvert_app::ports::StoreError;
+use mailculvert_app::{operate::PAYLOAD_RETENTION, ports::StoreError};
 use mailculvert_domain::time::Timestamp;
 
 use crate::{
@@ -11,11 +11,11 @@ use crate::{
 };
 
 impl Store {
-    /// Deletes up to `limit` idempotency records, sessions and setup codes each that have expired, and
-    /// returns how many. Call it again while that is more than zero.
+    /// Deletes up to `limit` idempotency records, sessions and setup codes each that have expired, and as
+    /// many bodies whose retention is over. Returns how many; call it again while that is more than zero.
     pub async fn purge_expired(&self, now: Timestamp, limit: u32) -> Result<u64, StoreError> {
         let limit = i64::from(limit);
-        let purged = transact!(self.db, |tx| {
+        let purged: Result<u64, Fault> = transact!(self.db, |tx| {
             let mut purged = 0;
             // MySQL has no LIMIT for a DELETE that the others know too, so the keys are read first.
             let keys = tx
@@ -55,6 +55,44 @@ impl Store {
             }
             Ok(End::Commit(purged))
         });
-        Ok(purged?)
+        Ok(purged? + self.purge_payloads(now, limit).await?)
+    }
+
+    /// Removes bodies [`PAYLOAD_RETENTION`] after the last message that uses them has ended, with their
+    /// keys. A spooled file goes later, with the orphans. The row stays, for the messages that name it.
+    async fn purge_payloads(&self, now: Timestamp, limit: i64) -> Result<u64, Fault> {
+        let retention = i64::try_from(PAYLOAD_RETENTION.as_micros()).unwrap_or(i64::MAX);
+        let ended = Timestamp::from_micros(now.as_micros().saturating_sub(retention));
+        let in_use = "EXISTS (SELECT 1 FROM messages m WHERE m.payload_id = p.id
+                        AND (m.finished_at IS NULL OR m.finished_at > ?))";
+        let sql = format!(
+            "SELECT p.id FROM payloads p WHERE p.deleted_at IS NULL AND p.created_at <= ? AND NOT {in_use}
+             ORDER BY p.created_at LIMIT ?"
+        );
+        let mut tx = self.db.read().await?;
+        let rows = tx.rows(sql, &args![ended, ended, limit]).await?;
+        drop(tx);
+        let mut purged = 0;
+        for row in &rows {
+            let id = row.text("id")?;
+            // A replay locks the row too. Whoever comes second sees what the first one did.
+            purged += transact!(self.db, |tx| {
+                let lock = "UPDATE payloads SET created_at = created_at WHERE id = ? AND deleted_at IS NULL";
+                if tx.execute(lock, &args![id]).await? == 0 {
+                    return Ok(End::Rollback(0));
+                }
+                let used = format!("SELECT p.id FROM payloads p WHERE p.id = ? AND {in_use}");
+                if tx.row(used, &args![id, ended]).await?.is_some() {
+                    return Ok(End::Rollback(0));
+                }
+                tx.execute(
+                    "UPDATE payloads SET deleted_at = ?, body_enc = NULL, data_key_enc = ? WHERE id = ?",
+                    &args![now, &[][..], id],
+                )
+                .await?;
+                Ok(End::Commit(1))
+            })?;
+        }
+        Ok(purged)
     }
 }

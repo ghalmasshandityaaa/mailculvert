@@ -12,11 +12,17 @@ use std::{
     time::Duration,
 };
 
-use hickory_resolver::{TokioResolver, config::LookupIpStrategy};
+use hickory_resolver::{
+    TokioResolver,
+    config::LookupIpStrategy,
+    proto::rr::{RData, RecordType},
+};
 use mailculvert_app::ports::BoxFuture;
 use mailculvert_smtp::{BoxStream, client::Connector};
 use tokio::{net::TcpStream, time::timeout};
 use url::Host;
+
+use crate::dns::{DnsFailed, DnsKind, DnsRecord};
 
 pub use address::AddressClass;
 use address::classify;
@@ -53,6 +59,13 @@ pub enum EgressError {
 /// Name resolution and connections, so that tests can script both.
 pub(crate) trait Network: Send + Sync + 'static {
     fn lookup<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Vec<IpAddr>>>;
+    /// The records of exactly this name and kind, after any alias. None when the name does not
+    /// exist or has no such record; an error when that cannot be said.
+    fn records<'a>(
+        &'a self,
+        name: &'a str,
+        kind: DnsKind,
+    ) -> BoxFuture<'a, Result<Vec<DnsRecord>, DnsFailed>>;
     fn dial(&self, address: SocketAddr) -> BoxFuture<'_, io::Result<TcpStream>>;
 }
 
@@ -63,6 +76,47 @@ impl Network for SystemNetwork {
         Box::pin(async move {
             let found = self.0.lookup_ip(name).await.ok()?;
             Some(found.iter().collect())
+        })
+    }
+
+    fn records<'a>(
+        &'a self,
+        name: &'a str,
+        kind: DnsKind,
+    ) -> BoxFuture<'a, Result<Vec<DnsRecord>, DnsFailed>> {
+        Box::pin(async move {
+            let record_type = match kind {
+                DnsKind::Txt => RecordType::TXT,
+                DnsKind::Mx => RecordType::MX,
+                DnsKind::Cname => RecordType::CNAME,
+                DnsKind::A => RecordType::A,
+                DnsKind::Aaaa => RecordType::AAAA,
+            };
+            // With the final dot, or the search domains of the system would be tried as well.
+            let found = self.0.lookup(format!("{name}."), record_type).await;
+            let found = match found {
+                Ok(found) => found,
+                Err(error) if error.is_no_records_found() => return Ok(Vec::new()),
+                Err(_) => return Err(DnsFailed),
+            };
+            let target = |name: &dyn std::fmt::Display| {
+                let name = name.to_string().to_ascii_lowercase();
+                name.strip_suffix('.').unwrap_or(&name).to_owned()
+            };
+            let records = found.answers().iter().filter_map(|record| {
+                if record.record_type() != record_type {
+                    return None;
+                }
+                Some(match &record.data {
+                    RData::TXT(txt) => {
+                        DnsRecord::Txt(txt.txt_data.iter().map(|part| part.to_vec()).collect())
+                    }
+                    RData::MX(mx) => DnsRecord::Mx(mx.preference, target(&mx.exchange)),
+                    RData::CNAME(alias) => DnsRecord::Cname(target(&alias.0)),
+                    _ => DnsRecord::Address,
+                })
+            });
+            Ok(records.collect())
         })
     }
 
@@ -107,6 +161,15 @@ impl Egress {
             network: Arc::clone(&self.network),
             allowed: allowed.into(),
         })
+    }
+
+    /// Asks the resolver, for diagnostics. Nothing is connected to what it answers.
+    pub(crate) async fn records(
+        &self,
+        name: &str,
+        kind: DnsKind,
+    ) -> Result<Vec<DnsRecord>, DnsFailed> {
+        self.network.records(name, kind).await
     }
 
     /// Connects to an address that was checked.

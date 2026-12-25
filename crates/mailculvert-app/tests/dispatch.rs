@@ -11,15 +11,15 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use common::{LEASE, World};
 use mail_parser::MessageParser;
-use mailculvert_app::{
-    ports::{Clock, JobOrder},
-    render::message_id,
-};
+use mailculvert_app::{ports::Clock, render::message_id};
 use mailculvert_domain::{
     id::{MessageId, UserId},
     quota::{LimitOwner, Unit, Usage},
     routing::{Feature, Strategy},
-    state::{AttemptOutcome, AttemptPhase, JobState, RecipientOutcome as O, RecipientState as R},
+    state::{
+        AttemptOutcome, AttemptPhase, JobState, OperatorOrder, RecipientOutcome as O,
+        RecipientState as R,
+    },
     submission::{Content, MessageClass, Origin},
     time::Timestamp,
 };
@@ -791,12 +791,12 @@ async fn orders_and_suppressions_count_between_two_batches() {
     type Act = fn(&World, MessageId);
     let cases: [(Act, JobState, R); 4] = [
         (
-            |world, message| world.store.order(message, JobOrder::Cancel),
+            |world, message| world.store.ask(message, OperatorOrder::Cancel),
             JobState::Cancelled,
             R::Cancelled,
         ),
         (
-            |world, message| world.store.order(message, JobOrder::Pause),
+            |world, message| world.store.ask(message, OperatorOrder::Pause),
             JobState::Paused,
             R::Queued,
         ),

@@ -7,6 +7,7 @@ mod canary;
 pub(crate) mod crash;
 mod dispatch;
 mod keys;
+mod operations;
 mod port;
 mod port_admin;
 mod port_identity;
@@ -113,4 +114,21 @@ cases! {
     quota::exhausted_limit_reserves_nothing_anywhere,
     quota::sliding_window_counts_every_bucket_inside_it,
     quota::sums_match_reservations_after_any_sequence,
+    operations::an_order_changes_a_waiting_job_and_waits_for_a_busy_one,
+    operations::a_paused_part_of_the_queue_is_passed_over,
+    operations::an_unknown_outcome_is_marked_or_sent_again,
+    operations::racing_operators_never_cause_a_second_copy,
+    operations::twenty_requests_at_once_create_one_replay,
+    operations::a_replay_holds_only_recipients_that_never_got_it,
+    operations::a_replay_is_refused_with_its_reason,
+    operations::retention_keeps_a_body_that_a_replay_needs,
+    operations::dead_letters_are_filtered_and_paged,
+    operations::one_of_two_operators_saves_a_policy,
+    operations::a_policy_is_checked_for_every_environment_it_serves,
+    operations::a_simulation_changes_no_byte_of_the_database,
+    operations::a_lower_cap_blocks_and_never_goes_negative,
+    operations::another_period_keeps_what_was_used,
+    operations::a_free_allowance_is_counted_and_never_enforced,
+    operations::a_shared_limit_shows_only_to_whom_it_applies,
+    operations::suppressed_recipients_get_nothing_from_the_start,
 }

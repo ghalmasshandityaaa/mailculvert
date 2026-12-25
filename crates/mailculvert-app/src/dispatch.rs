@@ -11,10 +11,11 @@ use std::{
 
 use mailculvert_domain::{
     error::DomainError,
-    id::{InstanceId, RecipientId},
+    id::{InstanceId, JobId, RecipientId},
     retry::InvalidBreakerPolicy,
+    routing::{Decision, Policy, Request},
     state::{InvalidTransition, RecipientState},
-    submission::{DomainName, MessageClass},
+    submission::{DomainName, MessageClass, Recipients},
     time::Timestamp,
 };
 use tokio::{sync::Notify, time::Instant};
@@ -25,11 +26,12 @@ use tokio_util::{
 
 use crate::{
     job::Run,
+    operate::{Engine, SimulatedMessage, Simulation, SimulationError},
     ports::{
-        ClaimRequest, ClaimedJob, Clock, DispatchStore, Entropy, Lease, LeaseError, LeaseRequest,
-        PayloadStore, Reply, StoreError,
+        BoxFuture, ClaimRequest, ClaimedJob, Clock, DispatchStore, Entropy, Lease, LeaseError,
+        LeaseRequest, PayloadStore, Reply, RoutingInputs, StoreError,
     },
-    runtime::{LONGEST_QUEUE, Providers, Runtime, lock},
+    runtime::{LONGEST_QUEUE, Overrides, Providers, Question, Runtime, lock},
     schedule::{Shares, Slot, Slots},
 };
 
@@ -194,6 +196,49 @@ impl<S: DispatchStore, P: PayloadStore, A: Providers> Dispatcher<S, P, A> {
             owner: self.config.instance,
             until: now.plus(self.config.lease),
         }
+    }
+
+    /// Every group of recipients that share a rule gets one decision. Changes nothing.
+    pub(crate) fn decide_all(
+        &self,
+        policy: &Policy,
+        inputs: &RoutingInputs,
+        mut request: Request,
+        now: Timestamp,
+        seed: u64,
+    ) -> Vec<Decision> {
+        let overrides = Overrides::default();
+        let mut decisions: Vec<Decision> = Vec::new();
+        loop {
+            let decision = self.runtime.preview(&Question {
+                policy,
+                inputs,
+                request: &request,
+                overrides: &overrides,
+                fallback: false,
+                now,
+                seed,
+            });
+            // Refused only for a fallback, which this is not.
+            let Ok(decision) = decision else { break };
+            let mut left = request.recipients.as_slice().to_vec();
+            let mut position = 0;
+            left.retain(|_| {
+                position += 1;
+                !decision.recipients.contains(&(position - 1))
+            });
+            // A group larger than one attempt goes on with the same rule.
+            let rule = |decision: &Decision| decision.rule.matched.as_ref().map(|m| m.index);
+            match decisions.iter_mut().find(|d| rule(d) == rule(&decision)) {
+                Some(first) => first.recipients.extend(&decision.recipients),
+                None => decisions.push(decision),
+            }
+            let Ok(recipients) = Recipients::try_from(left) else {
+                break;
+            };
+            request.recipients = recipients;
+        }
+        decisions
     }
 
     /// Announces a job that is due now, so that it does not wait for the next poll.
@@ -494,5 +539,53 @@ impl<S: DispatchStore, P: PayloadStore, A: Providers> Dispatcher<S, P, A> {
         let stopped = self.stopping.cancelled();
         // Either way the caller looks at `stopping` next.
         let _ = tokio::time::timeout(duration, stopped).await;
+    }
+}
+
+impl<S: DispatchStore, P: PayloadStore, A: Providers> Engine for Dispatcher<S, P, A> {
+    fn announce(&self, due: Option<Timestamp>) {
+        match due {
+            Some(at) => self.expect_due(at),
+            None => self.wake(),
+        }
+    }
+
+    fn simulate(
+        &self,
+        simulation: Simulation,
+    ) -> BoxFuture<'_, Result<Vec<Decision>, SimulationError>> {
+        Box::pin(async move {
+            let Simulation {
+                policy,
+                message,
+                seed,
+            } = simulation;
+            let message = match message {
+                SimulatedMessage::Stored(message) => *message,
+                SimulatedMessage::New(request) => {
+                    let now = self.clock.now();
+                    let inputs = self.store.routing_inputs(request.tenant, now).await?;
+                    let policy = policy.as_ref().or(inputs.policy.as_ref());
+                    let policy = policy.ok_or(SimulationError::NoPolicy)?;
+                    return Ok(self.decide_all(policy, &inputs, *request, now, seed));
+                }
+            };
+            // Nobody holds this lease, so the store would refuse any write with it.
+            let nobody = Lease {
+                job: JobId::new(Timestamp::from_micros(0), [0; 10]),
+                fence: -1,
+            };
+            let job = ClaimedJob {
+                lease: nobody,
+                message_id: message.id,
+                submission: message.submission,
+                payload: message.payload,
+                recipients: message.recipients,
+                attempts: message.attempts,
+                failed_attempts: 0,
+                first_attempt_at: None,
+            };
+            Run::new(self, job, None).simulate(policy, seed).await
+        })
     }
 }

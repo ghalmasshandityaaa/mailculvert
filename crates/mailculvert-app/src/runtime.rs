@@ -74,13 +74,6 @@ pub trait Providers: Send + Sync + 'static {
     ) -> BoxFuture<'_, Result<Arc<dyn Transport>, DomainError>>;
 }
 
-pub(crate) const fn is_urgent(class: MessageClass) -> bool {
-    matches!(
-        class,
-        MessageClass::Otp | MessageClass::Authentication | MessageClass::Reset
-    )
-}
-
 /// What one job has learned about accounts that the stored facts do not show yet.
 #[derive(Default)]
 pub(crate) struct Overrides {
@@ -140,16 +133,22 @@ impl Account {
     }
 
     /// A quarter of the permits, if there is more than one, is kept for urgent classes.
-    fn free_permits(&self, policy: &BreakerPolicy, class: MessageClass, now: Timestamp) -> u32 {
+    fn free_permits(
+        &self,
+        policy: &BreakerPolicy,
+        max_active: u32,
+        class: MessageClass,
+        now: Timestamp,
+    ) -> u32 {
         if !self.breaker.allows(policy, now) {
             return 0;
         }
-        let usable = match (is_urgent(class), now < self.bulk_until) {
-            (true, false) | (false, true) => self.max_active,
-            (true, true) => self.max_active.saturating_sub(1),
+        let usable = match (class.is_urgent(), now < self.bulk_until) {
+            (true, false) | (false, true) => max_active,
+            (true, true) => max_active.saturating_sub(1),
             (false, false) if now < self.urgent_until => 0,
-            (false, false) if self.max_active > 1 => self.max_active - (self.max_active / 4).max(1),
-            (false, false) => self.max_active,
+            (false, false) if max_active > 1 => max_active - (max_active / 4).max(1),
+            (false, false) => max_active,
         };
         usable.saturating_sub(self.active)
     }
@@ -395,7 +394,11 @@ impl<A: Providers> Runtime<A> {
         question: &Question<'_>,
     ) -> Result<(Decision, Option<Permit>), FallbackRefusal> {
         let mut live = lock(&self.live);
-        let decision = self.decide(&mut live, question)?;
+        for record in &question.inputs.accounts {
+            let account = live.accounts.entry(record.id).or_insert_with(Account::new);
+            account.max_active = record.max_concurrency;
+        }
+        let decision = self.decide(&live, question)?;
         let Some(id) = decision.selected() else {
             return Ok((decision, None));
         };
@@ -406,7 +409,7 @@ impl<A: Providers> Runtime<A> {
             account.active += 1;
             account.started_at = now;
             account.count_use(now);
-            if is_urgent(question.request.class) {
+            if question.request.class.is_urgent() {
                 account.urgent_until = now;
             } else {
                 account.bulk_until = now;
@@ -420,9 +423,14 @@ impl<A: Providers> Runtime<A> {
                 result: (BreakerSignal::Neutral, now),
             })
         });
-        if !decision.cursors.is_empty()
-            && let Some(live) = live.cursors.get_mut(&question.policy.id())
-        {
+        if !decision.cursors.is_empty() {
+            let live = live
+                .cursors
+                .entry(question.policy.id())
+                .or_insert_with(|| LiveCursors {
+                    cursors: question.inputs.cursors.clone(),
+                    dirty: false,
+                });
             let turns = decision.cursors.iter();
             live.cursors.extend(turns.map(|(k, v)| (*k, v.clone())));
             live.dirty = true;
@@ -432,24 +440,20 @@ impl<A: Providers> Runtime<A> {
 
     /// Whether another account could take over now. Changes nothing.
     pub fn can_route(&self, question: &Question<'_>) -> bool {
-        self.decide(&mut lock(&self.live), question)
+        self.preview(question)
             .is_ok_and(|decision| decision.selected().is_some())
     }
 
-    fn decide(
-        &self,
-        live: &mut Live,
-        question: &Question<'_>,
-    ) -> Result<Decision, FallbackRefusal> {
+    /// What [`Self::route`] would decide now, without taking anything.
+    pub fn preview(&self, question: &Question<'_>) -> Result<Decision, FallbackRefusal> {
+        self.decide(&lock(&self.live), question)
+    }
+
+    fn decide(&self, live: &Live, question: &Question<'_>) -> Result<Decision, FallbackRefusal> {
         let snapshot = self.snapshot(live, question);
-        let cursors = &live
-            .cursors
-            .entry(question.policy.id())
-            .or_insert_with(|| LiveCursors {
-                cursors: question.inputs.cursors.clone(),
-                dirty: false,
-            })
-            .cursors;
+        let stored = &question.inputs.cursors;
+        let cursors = live.cursors.get(&question.policy.id());
+        let cursors = cursors.map_or(stored, |live| &live.cursors);
         let evaluation = (question.policy, question.request, &snapshot, cursors);
         let (policy, request, snapshot, cursors) = evaluation;
         if question.fallback {
@@ -459,7 +463,7 @@ impl<A: Providers> Runtime<A> {
         }
     }
 
-    fn snapshot(&self, live: &mut Live, question: &Question<'_>) -> Snapshot {
+    fn snapshot(&self, live: &Live, question: &Question<'_>) -> Snapshot {
         let Question {
             policy,
             inputs,
@@ -470,6 +474,7 @@ impl<A: Providers> Runtime<A> {
         } = *question;
         let window = Duration::from_secs(u64::from(policy.sampling().window_seconds));
         let breaker = live.breaker;
+        let unused = Account::new();
         let usable = |record: &&AccountRecord| {
             !overrides.broken.contains(&record.id)
                 && overrides.only.is_none_or(|only| only == record.id)
@@ -478,8 +483,7 @@ impl<A: Providers> Runtime<A> {
             let manifest = self
                 .providers
                 .manifest(&record.provider, record.transport)?;
-            let account = live.accounts.entry(record.id).or_insert_with(Account::new);
-            account.max_active = record.max_concurrency;
+            let account = live.accounts.get(&record.id).unwrap_or(&unused);
             let state = account.breaker_state(&breaker, now);
             let snapshot = AccountSnapshot {
                 kind: if manifest.capture_only {
@@ -505,12 +509,17 @@ impl<A: Providers> Runtime<A> {
                 max_recipients: manifest.max_recipients,
                 charging: manifest.charging,
                 limits: limits(record, overrides),
-                free_permits: account.free_permits(&breaker, request.class, now),
+                free_permits: account.free_permits(
+                    &breaker,
+                    record.max_concurrency,
+                    request.class,
+                    now,
+                ),
                 active: account.active,
                 recent_uses: account.recent_uses(now),
                 metrics: account.metrics(window, now),
-                cost: None,
-                free_allowance: 0,
+                cost: record.cost,
+                free_allowance: record.free_allowance,
             };
             Some((record.id, snapshot))
         });
@@ -542,7 +551,7 @@ impl<A: Providers> Runtime<A> {
             .filter(waits_only)
             .filter_map(|exclusion| {
                 let account = live.accounts.get(&exclusion.account)?;
-                let queue = if is_urgent(class) {
+                let queue = if class.is_urgent() {
                     account.next_urgent
                 } else {
                     account.next_opening
@@ -552,7 +561,7 @@ impl<A: Providers> Runtime<A> {
             })
             .min()?;
         let account = live.accounts.get_mut(&first.1)?;
-        Some(if is_urgent(class) {
+        Some(if class.is_urgent() {
             account.queue_urgent(now)
         } else {
             account.queue_bulk(now)

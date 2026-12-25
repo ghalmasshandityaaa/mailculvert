@@ -25,7 +25,7 @@ use sqlx::{
 use crate::error::Fault;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Dialect {
+pub enum Dialect {
     Sqlite,
     Postgres,
     MySql,
@@ -115,32 +115,50 @@ impl Dialect {
             .collect()
     }
 
-    /// Projects with due work of one class, in ID order starting behind a given project. Arguments: class
-    /// (as often as the returned number says), now, that project, limit.
+    /// Finds a table of the current database. Argument: its name.
+    pub const fn find_table(self) -> &'static str {
+        match self {
+            Self::Sqlite => "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+            Self::Postgres => {
+                "SELECT table_name FROM information_schema.tables
+                 WHERE table_schema = current_schema() AND table_name = ?"
+            }
+            Self::MySql => {
+                "SELECT table_name FROM information_schema.tables
+                 WHERE table_schema = DATABASE() AND table_name = ?"
+            }
+        }
+    }
+
+    /// Lanes with due work of one class, in ID order starting behind a given lane. Arguments: class (as
+    /// often as the returned number says), now, class, that lane, limit. Paused lanes are left out.
     ///
-    /// The cost grows with the number of projects, not with the backlog. MySQL has a loose index scan
-    /// for `GROUP BY`; the others jump from project to project with a recursive query.
-    pub fn due_projects(self) -> (&'static str, usize) {
+    /// The cost grows with the number of lanes, not with the backlog. MySQL has a loose index scan
+    /// for `GROUP BY`; the others jump from lane to lane with a recursive query.
+    pub fn due_lanes(self) -> (&'static str, usize) {
         match self {
             Self::Sqlite | Self::Postgres => (
-                "WITH RECURSIVE turns (project_id) AS (
-                   SELECT MIN(due_project_id) FROM jobs WHERE class = ?
+                "WITH RECURSIVE turns (lane) AS (
+                   SELECT MIN(due_lane) FROM jobs WHERE class = ?
                    UNION ALL
-                   SELECT (SELECT MIN(j.due_project_id) FROM jobs j
-                           WHERE j.class = ? AND j.due_project_id > turns.project_id)
-                   FROM turns WHERE turns.project_id IS NOT NULL
+                   SELECT (SELECT MIN(j.due_lane) FROM jobs j WHERE j.class = ? AND j.due_lane > turns.lane)
+                   FROM turns WHERE turns.lane IS NOT NULL
                  )
-                 SELECT project_id FROM (
-                   SELECT project_id, (SELECT MIN(j.due_at) FROM jobs j
-                                       WHERE j.class = ? AND j.due_project_id = turns.project_id) AS head
-                   FROM turns WHERE project_id IS NOT NULL
-                 ) heads WHERE head <= ? ORDER BY (project_id > ?) DESC, project_id LIMIT ?",
+                 SELECT lane FROM (
+                   SELECT lane, (SELECT MIN(j.due_at) FROM jobs j WHERE j.class = ? AND j.due_lane = turns.lane) AS head
+                   FROM turns WHERE lane IS NOT NULL
+                 ) heads WHERE head <= ?
+                   AND NOT EXISTS (SELECT 1 FROM queue_pauses p WHERE p.lane IN ('', heads.lane) AND p.class IN ('', ?))
+                 ORDER BY (lane > ?) DESC, lane LIMIT ?",
                 3,
             ),
             Self::MySql => (
-                "SELECT due_project_id AS project_id FROM jobs FORCE INDEX (jobs_due)
-                 WHERE class = ? AND due_project_id > '' GROUP BY due_project_id
-                 HAVING MIN(due_at) <= ? ORDER BY (due_project_id > ?) DESC, due_project_id LIMIT ?",
+                "SELECT lane FROM (
+                   SELECT due_lane AS lane, MIN(due_at) AS head FROM jobs FORCE INDEX (jobs_due)
+                   WHERE class = ? AND due_lane > '' GROUP BY due_lane
+                 ) heads WHERE head <= ?
+                   AND NOT EXISTS (SELECT 1 FROM queue_pauses p WHERE p.lane IN ('', heads.lane) AND p.class IN ('', ?))
+                 ORDER BY (lane > ?) DESC, lane LIMIT ?",
                 1,
             ),
         }
@@ -150,7 +168,7 @@ impl Dialect {
 /// One statement argument. Columns are integers, text or bytes, and so are arguments; a NULL keeps its
 /// type because PostgreSQL asks for it.
 #[derive(Clone, Debug)]
-pub(crate) enum Arg<'a> {
+pub enum Arg<'a> {
     Int(Option<i64>),
     Text(Option<Cow<'a, str>>),
     Bytes(Option<&'a [u8]>),
@@ -204,6 +222,7 @@ arg_from! {
     id::InstanceId => Text(value => Cow::Owned(value.to_string()));
     id::SessionId => Text(value => Cow::Owned(value.to_string()));
     id::SmtpSessionId => Text(value => Cow::Owned(value.to_string()));
+    id::SuppressionId => Text(value => Cow::Owned(value.to_string()));
 }
 
 /// Builds the argument list of a statement.
@@ -212,7 +231,7 @@ macro_rules! args {
 }
 pub(crate) use args;
 
-pub(crate) enum Tx {
+pub enum Tx {
     Sqlite(Transaction<'static, Sqlite>),
     Postgres(Transaction<'static, Postgres>),
     MySql(Transaction<'static, MySql>),
@@ -355,7 +374,7 @@ impl Tx {
 }
 
 /// `?, ?, ?`
-pub(crate) fn marks(count: usize) -> String {
+pub fn marks(count: usize) -> String {
     repeat("?", count)
 }
 
@@ -372,7 +391,7 @@ fn wrap<R>(rows: Vec<R>, row: fn(R) -> Row) -> Vec<Row> {
     rows.into_iter().map(row).collect()
 }
 
-pub(crate) enum Row {
+pub enum Row {
     Sqlite(SqliteRow),
     Postgres(PgRow),
     MySql(MySqlRow),

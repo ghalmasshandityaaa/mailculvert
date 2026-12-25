@@ -20,7 +20,7 @@ use mailculvert_crypto::{Keyring, NoEncryptedData, PasswordError, Secret, Verdic
 use mailculvert_domain::{
     id::*,
     permission::{BuiltinRole, Grant, Principal, Role, Scope},
-    routing::AccountKind,
+    routing::{AccountKind, Cost},
     state::{AccountLifecycle, AccountState, BreakerState},
     submission::{Environment, TenantScope},
     time::Timestamp,
@@ -471,6 +471,7 @@ impl AdminStore for MemoryAdmin {
                 secrets_set: secrets_set.collect(),
                 senders: senders.map(|s| (s.pattern, s.verified_at)).collect(),
                 max_concurrency: new.max_concurrency,
+                cost: None,
                 version: 1,
             };
             rows.accounts.insert(new.id, account);
@@ -534,6 +535,29 @@ impl AdminStore for MemoryAdmin {
             }
             rows.audit.push(audit);
             Ok(account)
+        })
+    }
+
+    fn set_account_cost(
+        &self,
+        scope: Scope,
+        id: AccountId,
+        version: i64,
+        cost: Option<Cost>,
+        audit: AuditEntry,
+    ) -> Changing<'_, Account> {
+        transaction!(self, |rows| {
+            let account = rows.accounts.get_mut(&id);
+            let account = account.filter(|account| scope.contains(account.scope()));
+            let account = account.ok_or(ChangeError::NotFound)?;
+            if account.version != version {
+                return Err(ChangeError::Stale);
+            }
+            account.cost = cost;
+            account.version += 1;
+            let changed = account.clone();
+            rows.audit.push(audit);
+            Ok(changed)
         })
     }
 

@@ -5,6 +5,7 @@ pub mod dispatch;
 pub mod header;
 pub mod identity;
 mod job;
+pub mod operate;
 pub mod ports;
 pub mod render;
 pub mod runtime;

@@ -199,6 +199,14 @@ codes! {
         Sunday = "sunday",
     }
 
+    /// What a limit is for.
+    Purpose {
+        /// Nothing more is sent once it is used up.
+        Cap = "cap",
+        /// What the vendor does not charge for. Counted, never enforced; `free_tier_first` reads it.
+        FreeAllowance = "free_allowance",
+    }
+
     /// What the vendor counts as one message.
     ChargeBasis {
         PerMessage = "per_message",
@@ -344,6 +352,13 @@ impl Window {
     /// The `bucket_at` values to sum, end excluded.
     pub const fn buckets(self) -> Range<Timestamp> {
         self.start..self.next_reset
+    }
+
+    /// Whether the use in `bucket` moves into the current bucket of `next` when a limit changes from
+    /// this window to that one. What both count stays where it is. So a change never gives capacity
+    /// back, and changing to and fro counts nothing twice.
+    pub fn moves(self, bucket: Timestamp, next: Self) -> bool {
+        self.buckets().contains(&bucket) && !next.buckets().contains(&bucket)
     }
 }
 
@@ -1314,6 +1329,36 @@ mod tests {
             ] {
                 let window = period.window(Timestamp::from_micros(micros));
                 assert_eq!(window, Err(QuotaError::TimeOutOfRange));
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn another_window_never_gives_capacity_back_and_counts_nothing_twice(
+            periods in prop::collection::vec(any_period(), 2..6),
+            uses in prop::collection::vec((0..100_000_i64, 1..50_u64), 0..20),
+        ) {
+            let now = at("2026-03-08T07:30:00Z");
+            let mut buckets = std::collections::BTreeMap::<Timestamp, u64>::new();
+            for (seconds_ago, amount) in uses {
+                let then = Timestamp::from_micros(now.as_micros() - seconds_ago * MICROS_PER_SECOND);
+                *buckets.entry(periods[0].window(then).unwrap().bucket()).or_default() += amount;
+            }
+            let total: u64 = buckets.values().sum();
+            let used = |buckets: &std::collections::BTreeMap<Timestamp, u64>, window: Window| {
+                buckets.range(window.buckets()).map(|(_, amount)| amount).sum::<u64>()
+            };
+            for pair in periods.windows(2) {
+                let (old, new) = (pair[0].window(now).unwrap(), pair[1].window(now).unwrap());
+                let before = used(&buckets, old);
+                let moving: Vec<_> = buckets.keys().copied().filter(|b| old.moves(*b, new)).collect();
+                for bucket in moving {
+                    let amount = buckets.remove(&bucket).unwrap();
+                    *buckets.entry(new.bucket()).or_default() += amount;
+                }
+                prop_assert!(used(&buckets, new) >= before);
+                prop_assert_eq!(buckets.values().sum::<u64>(), total);
             }
         }
     }

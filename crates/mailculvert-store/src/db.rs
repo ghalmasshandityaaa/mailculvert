@@ -1,6 +1,7 @@
 //! Connections and transactions.
 
 use std::{
+    fs::{File, TryLockError},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -12,10 +13,12 @@ use sqlx::{
     pool::PoolOptions,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous},
 };
+use tokio::sync::OnceCell;
 
 use crate::{
     dialect::{Dialect, Tx},
     error::Fault,
+    migrate::MigrateError,
 };
 
 const SQLITE_READERS: u32 = 4;
@@ -34,7 +37,10 @@ enum Pools {
     Sqlite {
         writer: SqlitePool,
         readers: SqlitePool,
-        file: Arc<Path>,
+        /// Marks the one process that may migrate and serve this file. The operating system releases it when
+        /// the process ends in any way, so a crash never blocks the next start.
+        lock: Arc<OnceCell<File>>,
+        lock_path: Arc<Path>,
     },
     Postgres(PgPool),
     MySql(MySqlPool),
@@ -78,10 +84,14 @@ impl Db {
             .connect_with(options.pragma("query_only", "ON"))
             .await
             .map_err(connect_error)?;
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let lock_path = PathBuf::from(lock_path);
         Ok(Self(Pools::Sqlite {
             writer,
             readers,
-            file: path.into(),
+            lock: Arc::default(),
+            lock_path: lock_path.into(),
         }))
     }
 
@@ -126,7 +136,7 @@ impl Db {
         }
     }
 
-    pub(crate) const fn dialect(&self) -> Dialect {
+    pub const fn dialect(&self) -> Dialect {
         match &self.0 {
             Pools::Sqlite { .. } => Dialect::Sqlite,
             Pools::Postgres(_) => Dialect::Postgres,
@@ -134,19 +144,32 @@ impl Db {
         }
     }
 
-    /// Marks the one running instance of a SQLite database. `None` where several may run.
-    pub(crate) fn lock_file(&self) -> Option<PathBuf> {
+    /// Takes a SQLite database for this process alone, until the last clone of this `Db` is gone. The others
+    /// may have several instances.
+    pub(crate) async fn hold(&self) -> Result<(), MigrateError> {
+        let Pools::Sqlite {
+            lock, lock_path, ..
+        } = &self.0
+        else {
+            return Ok(());
+        };
+        let take = || async {
+            let path = Arc::clone(lock_path);
+            let taken = tokio::task::spawn_blocking(move || take_lock(&path)).await;
+            taken.map_err(|error| StoreError::Unavailable(Box::new(error)))?
+        };
+        lock.get_or_try_init(take).await.map(|_| ())
+    }
+
+    /// Whether no other process can be serving this database, as far as that matters.
+    pub(crate) fn is_held(&self) -> bool {
         match &self.0 {
-            Pools::Sqlite { file, .. } => {
-                let mut name = file.as_os_str().to_owned();
-                name.push(".lock");
-                Some(name.into())
-            }
-            Pools::Postgres(_) | Pools::MySql(_) => None,
+            Pools::Sqlite { lock, .. } => lock.initialized(),
+            Pools::Postgres(_) | Pools::MySql(_) => true,
         }
     }
 
-    pub(crate) async fn begin(&self) -> Result<Tx, Fault> {
+    pub async fn begin(&self) -> Result<Tx, Fault> {
         Ok(match &self.0 {
             // Taking the write lock first avoids the deadlock of two readers that both want to write.
             Pools::Sqlite { writer, .. } => Tx::Sqlite(writer.begin_with("BEGIN IMMEDIATE").await?),
@@ -156,7 +179,7 @@ impl Db {
     }
 
     /// A transaction for reading only. Dropping it is enough.
-    pub(crate) async fn read(&self) -> Result<Tx, Fault> {
+    pub async fn read(&self) -> Result<Tx, Fault> {
         match &self.0 {
             Pools::Sqlite { readers, .. } => Ok(Tx::Sqlite(begin(readers).await?)),
             _ => self.begin().await,
@@ -223,6 +246,21 @@ macro_rules! transact {
     };
 }
 pub(crate) use transact;
+
+fn take_lock(path: &Path) -> Result<File, MigrateError> {
+    let unavailable = |error: std::io::Error| StoreError::Unavailable(Box::new(error));
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(unavailable)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(MigrateError::InUse),
+        Err(TryLockError::Error(error)) => Err(unavailable(error).into()),
+    }
+}
 
 async fn begin<DB: sqlx::Database>(
     pool: &Pool<DB>,

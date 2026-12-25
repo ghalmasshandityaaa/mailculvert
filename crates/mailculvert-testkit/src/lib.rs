@@ -9,7 +9,7 @@ mod transport;
 
 pub use entropy::SeededEntropy;
 pub use payloads::{INLINE_LIMIT, MemoryPayloads};
-pub use store::{AttemptView, JobView, MemoryStore, Operation, StoreFault};
+pub use store::{AttemptView, JobView, MemoryStore, Operation, SLOW, StoreFault};
 pub use time::TestClock;
 pub use transport::{Delivered, Point, ScriptedProviders, Trouble, Turn};
 

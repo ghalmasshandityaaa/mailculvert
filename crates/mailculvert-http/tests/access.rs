@@ -15,20 +15,25 @@ use mailculvert_http::{Access, table};
 use mailculvert_testkit::fixture;
 use reqwest::Method;
 use serde_json::{Value, json};
-use support::{PASSWORD, credential_id, message_id, project, site, workspace};
+use support::{
+    PASSWORD, credential_id, limit_id, message_id, policy_document, policy_id, project, replay_id,
+    site, suppression_id, workspace,
+};
 
 use BuiltinRole::{Admin, Developer, Operator, SuperAdmin, Viewer};
 
 const EVERYBODY: &[BuiltinRole] = &[SuperAdmin, Admin, Operator, Developer, Viewer];
 const MANAGERS: &[BuiltinRole] = &[SuperAdmin, Admin];
+const OPERATORS: &[BuiltinRole] = &[SuperAdmin, Admin, Operator];
 const BUILDERS: &[BuiltinRole] = &[SuperAdmin, Admin, Developer];
 
 /// Copied from the architecture by hand, so that a wrong role definition is noticed too.
 fn allowed(permission: Permission) -> &'static [BuiltinRole] {
     use Permission as P;
     match permission {
-        P::MessageRead | P::ProviderRead => EVERYBODY,
-        P::ProviderManage => MANAGERS,
+        P::MessageRead | P::ProviderRead | P::RouteRead | P::QuotaRead => EVERYBODY,
+        P::ProviderManage | P::RouteManage | P::QuotaManage => MANAGERS,
+        P::MessageReplay | P::MessageResolveUnknown | P::QueueControl => OPERATORS,
         P::CredentialManage | P::MessageTest | P::MessageSubmit => BUILDERS,
         other => panic!("{other} is new here: add its row from architecture section 9"),
     }
@@ -48,6 +53,8 @@ struct Sample {
     body: Option<Value>,
     success: u16,
     reach: Reach,
+    /// The version for `If-Match`.
+    version: Option<u32>,
 }
 
 /// One valid request for tenant 1 for every route.
@@ -60,6 +67,7 @@ fn sample(method: &Method, route: &str) -> Sample {
         body,
         success,
         reach,
+        version: None,
     };
     let own = |body, success| new(route.to_owned(), body, success, Reach::Own);
     let resource = |path: String, body, success| new(path, body, success, Reach::Resource);
@@ -138,8 +146,150 @@ fn sample(method: &Method, route: &str) -> Sample {
         ) => resource(route.replace("{id}", &message.to_string()), None, 200),
         ("POST", "/v1/messages") => own(Some(mail()), 202),
         ("POST", "/v1/messages/batch") => own(Some(json!({ "messages": [mail()] })), 202),
+        _ if operator_route(method, route).is_some() => operator_route(method, route).unwrap(),
         ("GET", "/v1/messages/{id}") => resource(format!("/v1/messages/{message}"), None, 200),
         other => panic!("{other:?} has no sample: add one, so that its access is tested"),
+    }
+}
+
+/// Samples for the routes that work on the store of the operators. Those of one resource come in the
+/// order of the route table, so each finds what the one before it left.
+fn operator_route(method: &Method, route: &str) -> Option<Sample> {
+    let tenant = fixture::tenant(1);
+    let (workspace, project) = (tenant.workspace, tenant.project);
+    let place = json!({ "project_id": project, "environment": "production" });
+    let with = |more: Value| {
+        let mut body = place.as_object().unwrap().clone();
+        body.extend(more.as_object().unwrap().clone());
+        Some(Value::Object(body))
+    };
+    let document = serde_json::to_value(policy_document(1)).unwrap();
+    let list = format!("{route}?project_id={project}");
+    let id = |id: &dyn ToString| route.replace("{id}", &id.to_string());
+    let message = message_id(1);
+    let replays = json!({ "message_ids": [message], "reason": "test" });
+    let (path, body, success, version) = match (method.as_str(), route.strip_prefix("/api/v1/")?) {
+        (
+            "GET",
+            "queue" | "queue/jobs" | "queue/pauses" | "unknown-outcomes" | "dead-letters"
+            | "policies" | "limits" | "suppressions",
+        ) => (list, None, 200, None),
+        ("POST", "queue/pause") => (
+            route.to_owned(),
+            with(json!({ "reason": "test" })),
+            200,
+            None,
+        ),
+        ("POST", "queue/resume") => (route.to_owned(), with(json!({})), 204, None),
+        ("POST", "messages/{id}/pause" | "messages/{id}/resume" | "messages/{id}/cancel") => {
+            (id(&message), None, 200, None)
+        }
+        // Its outcome is not unknown.
+        ("POST", "messages/{id}/resolve") => {
+            let body = json!({ "resolution": "accepted", "reason": "test" });
+            (id(&message), Some(body), 409, None)
+        }
+        ("POST", "replays/preview") => {
+            let body = json!({ "message_ids": [message] });
+            let sample = (route.to_owned(), Some(body), 200, None);
+            return Some(own(sample));
+        }
+        ("POST", "replays") => return Some(own((route.to_owned(), Some(replays), 200, None))),
+        ("DELETE", "replays/{id}") => (id(&replay_id(1)), None, 200, None),
+        ("POST", "policies") => {
+            let body = json!({ "workspace_id": workspace, "name": "New", "document": document });
+            (route.to_owned(), Some(body), 201, None)
+        }
+        ("GET", "policies/{id}" | "policies/{id}/versions") => (id(&policy_id(1)), None, 200, None),
+        ("GET", "policies/{id}/versions/{version}") => {
+            (id(&policy_id(1)).replace("{version}", "1"), None, 200, None)
+        }
+        ("GET", "policies/{id}/difference") => (
+            format!("{}?from=1&to=1", id(&policy_id(1))),
+            None,
+            200,
+            None,
+        ),
+        ("PUT", "policies/{id}") => (
+            id(&policy_id(1)),
+            Some(json!({ "document": document })),
+            200,
+            Some(1),
+        ),
+        ("POST", "policies/{id}/activate") => (
+            id(&policy_id(1)),
+            Some(json!({ "version": 1 })),
+            200,
+            Some(2),
+        ),
+        ("POST", "policies/{id}/bind") => (id(&policy_id(1)), Some(place), 200, None),
+        ("POST", "routing/simulate") => {
+            let message = json!({ "sender": "app@example.com", "recipients": ["ann@example.net"],
+                "class": "transactional", "size_bytes": 1000 });
+            (
+                route.to_owned(),
+                with(json!({ "message": message })),
+                200,
+                None,
+            )
+        }
+        ("POST", "limits") => {
+            let body = json!({ "owner": { "kind": "workspace", "id": workspace }, "purpose": "cap",
+                "unit": "messages", "cap": 5, "period": { "kind": "hour" } });
+            (route.to_owned(), Some(body), 201, None)
+        }
+        ("GET", "limits/{id}" | "limits/{id}/adjustments" | "limits/{id}/history") => {
+            (id(&limit_id(1)), None, 200, None)
+        }
+        ("POST", "limits/{id}/adjustments") => (
+            id(&limit_id(1)),
+            Some(json!({ "delta": 1, "reason": "test" })),
+            200,
+            None,
+        ),
+        ("PUT", "limits/{id}") => {
+            let body = json!({ "cap": 5, "period": { "kind": "minute" } });
+            (id(&limit_id(1)), Some(body), 200, Some(1))
+        }
+        ("DELETE", "limits/{id}") => (id(&limit_id(1)), None, 204, Some(2)),
+        ("POST", "suppressions") => {
+            let body = json!({ "workspace_id": workspace, "project_id": project,
+                "address": "one@example.net", "reason": "test" });
+            (route.to_owned(), Some(body), 201, None)
+        }
+        ("POST", "suppressions/import") => {
+            let body = json!({ "workspace_id": workspace, "addresses": ["two@example.net"], "reason": "test" });
+            (route.to_owned(), Some(body), 200, None)
+        }
+        ("DELETE", "suppressions/{id}") => (
+            format!("{}?reason=test", id(&suppression_id(1))),
+            None,
+            204,
+            None,
+        ),
+        ("PUT", "accounts/{id}/cost") => {
+            let body = json!({ "cost": { "micros": 100, "currency": "USD" } });
+            (id(&fixture::account_id(1)), Some(body), 200, Some(1))
+        }
+        _ => return None,
+    };
+    Some(Sample {
+        path,
+        body,
+        success,
+        reach: Reach::Resource,
+        version,
+    })
+}
+
+/// A foreign message is reported like one that does not exist, and the request succeeds.
+fn own((path, body, success, version): (String, Option<Value>, u16, Option<u32>)) -> Sample {
+    Sample {
+        path,
+        body,
+        success,
+        reach: Reach::Own,
+        version,
     }
 }
 
@@ -206,10 +356,13 @@ async fn every_route_follows_the_permission_table() {
         let site = site().await;
         site.furnish(1);
         site.furnish(2);
+        site.equip(1).await;
+        site.equip(2).await;
         // Project 3 is a second one in workspace 1.
         let mut third = fixture::tenant(3);
         third.workspace = fixture::tenant(1).workspace;
         site.admin.add_project(third, "third");
+        site.found(third).await;
         // Somebody must exist, or setup would be open.
         site.user(99, Viewer, workspace(2), None).await;
         let browser = match who {
@@ -237,6 +390,9 @@ async fn every_route_follows_the_permission_table() {
             let mut request = browser.request(method.clone(), &sample.path);
             if let Some(body) = &sample.body {
                 request = request.json(body);
+            }
+            if let Some(version) = sample.version {
+                request = request.header("if-match", format!("\"{version}\""));
             }
             if route == "/api/v1/events" {
                 let status = request.send().await.unwrap().status().as_u16();

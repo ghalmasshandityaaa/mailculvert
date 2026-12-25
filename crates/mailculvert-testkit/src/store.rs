@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use mailculvert_app::ports::{
@@ -8,18 +9,29 @@ use mailculvert_app::ports::{
     JobRecipient, Lease, LeaseError, LeaseRequest, PastAttemptRow, PrepareAttempt, Prepared,
     Recheck, ReleaseJob, RoutingInputs, SealedPayload, SettleAttempt, StoreError, SubmissionStore,
 };
+use mailculvert_app::{
+    admin::{ChangeError, Changing, Reading},
+    identity::AuditEntry,
+    operate::{
+        MessageControl, MessagePlace, NewQueuePause, OrderOutcome, QueuePart, ReplayOrder,
+        Replayed, ResolveUnknown, StoredMessage,
+    },
+};
 use mailculvert_domain::{
     id::{
         AccountId, AttemptId, JobId, LimitId, MessageId, PayloadId, PolicyId, ProjectId,
         QuotaGroupId, RecipientId, SubmissionId,
     },
+    permission::{Resource, Scope},
     quota::{Limit, LimitOwner, Refused, Settlement, Usage},
-    routing::{Cursors, LimitUsage, Policy},
+    replay::{self, ReplayRefusal, ReplayTerms},
+    routing::{Cursors, Decision, LimitUsage, Policy},
     state::{
         AttemptLifecycle, AttemptOutcome, AttemptPhase, JobLifecycle, JobState, LeaseEnd,
-        RecipientLifecycle, RecipientState, recover_expired_lease,
+        OperatorOrder, Ordered, RecipientLifecycle, RecipientOutcome, RecipientState,
+        recover_expired_lease,
     },
-    submission::{Environment, MessageClass, Origin, Submission, TenantScope},
+    submission::{EmailAddress, Environment, MessageClass, Origin, Submission, TenantScope},
     time::Timestamp,
 };
 
@@ -28,6 +40,7 @@ use tokio::time::Instant;
 use crate::{MemoryPayloads, entropy::SplitMix64, lock};
 
 const CALLS_PER_INSTANT: u32 = 100_000;
+pub const SLOW: Duration = Duration::from_secs(5);
 
 /// One method of the store ports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -43,6 +56,8 @@ pub enum Operation {
     Settle,
     Release,
     Recover,
+    /// Any change that an operator asks for.
+    Operate,
 }
 
 /// What goes wrong in one call.
@@ -56,6 +71,10 @@ pub enum StoreFault {
     Hang,
     /// Never answers after the commit. With an abort this is a crash right after the write.
     HangAfterCommit,
+    /// Takes [`SLOW`] before it writes.
+    Slow,
+    /// Answers only [`SLOW`] after the commit.
+    SlowAfterCommit,
 }
 
 type IdempotencyScope = (ProjectId, Environment, &'static str, String);
@@ -88,12 +107,15 @@ struct Job {
     run_at: Timestamp,
     /// Order of acceptance.
     seq: usize,
+    parent: Option<MessageId>,
+    /// Recipients for which an attempt ever ended as accepted or unknown.
+    handed_over: BTreeSet<RecipientId>,
     fence: i64,
     lease_until: Timestamp,
     failed_attempts: u32,
     first_attempt_at: Option<Timestamp>,
     attempts: Vec<Attempt>,
-    order: JobOrder,
+    requested: Option<OperatorOrder>,
     sender_allowed: bool,
 }
 
@@ -109,6 +131,8 @@ struct State {
     jobs: BTreeMap<JobId, Job>,
     originals: BTreeMap<IdempotencyScope, Original>,
     suppressed: BTreeSet<String>,
+    pauses: Vec<QueuePart>,
+    decisions: Vec<(MessageId, Decision)>,
     faults: BTreeMap<Operation, VecDeque<StoreFault>>,
     chaos: Option<(SplitMix64, u64)>,
     log: Vec<(Operation, Option<JobId>)>,
@@ -124,6 +148,9 @@ struct State {
 pub struct JobView {
     pub id: JobId,
     pub message: MessageId,
+    /// The message that this one replays.
+    pub parent: Option<MessageId>,
+    pub addresses: Vec<EmailAddress>,
     pub state: JobState,
     pub reason: Option<&'static str>,
     pub run_at: Timestamp,
@@ -189,10 +216,10 @@ impl MemoryStore {
     }
 
     /// What an operator asks for while the job may be leased.
-    pub fn order(&self, message: MessageId, order: JobOrder) {
+    pub fn ask(&self, message: MessageId, order: OperatorOrder) {
         for job in lock(&self.state).jobs.values_mut() {
             if job.message == message {
-                job.order = order;
+                job.requested = Some(order);
             }
         }
     }
@@ -266,6 +293,11 @@ impl MemoryStore {
         })
     }
 
+    /// Every decision that led to an attempt, in order.
+    pub fn decisions(&self) -> Vec<(MessageId, Decision)> {
+        lock(&self.state).decisions.clone()
+    }
+
     pub fn cursors(&self, policy: PolicyId) -> Option<Cursors> {
         lock(&self.state).cursors.get(&policy).cloned()
     }
@@ -299,6 +331,7 @@ impl MemoryStore {
         match fault {
             Some(StoreFault::Fail) => return Err(unavailable().into()),
             Some(StoreFault::Hang) => std::future::pending().await,
+            Some(StoreFault::Slow) => tokio::time::sleep(SLOW).await,
             _ => {}
         }
         let result = {
@@ -309,6 +342,10 @@ impl MemoryStore {
         match fault {
             Some(StoreFault::FailAfterCommit) => result.and(Err(unavailable().into())),
             Some(StoreFault::HangAfterCommit) => std::future::pending().await,
+            Some(StoreFault::SlowAfterCommit) => {
+                tokio::time::sleep(SLOW).await;
+                result
+            }
             _ => result,
         }
     }
@@ -318,6 +355,8 @@ fn view(id: JobId, job: &Job) -> JobView {
     JobView {
         id,
         message: job.message,
+        parent: job.parent,
+        addresses: job.recipients.iter().map(|r| r.address.clone()).collect(),
         state: job.life.state(),
         reason: job.reason,
         run_at: job.run_at,
@@ -337,10 +376,7 @@ fn view(id: JobId, job: &Job) -> JobView {
 }
 
 impl Job {
-    fn lease_out(&mut self, id: JobId, lease: LeaseRequest) -> ClaimedJob {
-        self.life = JobLifecycle::from_storage(JobState::Leased);
-        self.fence += 1;
-        self.lease_until = lease.until;
+    fn finished_attempts(&self) -> Vec<PastAttemptRow> {
         let finished = self.attempts.iter().filter_map(|attempt| {
             Some(PastAttemptRow {
                 account: attempt.account,
@@ -349,6 +385,13 @@ impl Job {
                 finished_at: attempt.finished_at,
             })
         });
+        finished.collect()
+    }
+
+    fn lease_out(&mut self, id: JobId, lease: LeaseRequest) -> ClaimedJob {
+        self.life = JobLifecycle::from_storage(JobState::Leased);
+        self.fence += 1;
+        self.lease_until = lease.until;
         ClaimedJob {
             lease: Lease {
                 job: id,
@@ -358,7 +401,7 @@ impl Job {
             submission: self.submission.clone(),
             payload: self.payload.clone(),
             recipients: self.recipients.clone(),
-            attempts: finished.collect(),
+            attempts: self.finished_attempts(),
             failed_attempts: self.failed_attempts,
             first_attempt_at: self.first_attempt_at,
         }
@@ -374,9 +417,170 @@ impl Job {
     fn states(&self) -> impl Iterator<Item = RecipientState> + '_ {
         self.recipients.iter().map(|r| r.state)
     }
+
+    fn tenant(&self) -> TenantScope {
+        self.submission.parts().tenant
+    }
+
+    fn scope(&self) -> Scope {
+        Scope::Resource {
+            tenant: self.tenant(),
+            resource: Resource::Message(self.message),
+        }
+    }
 }
 
 impl State {
+    fn all_suppressed(&self, addresses: &[EmailAddress]) -> bool {
+        addresses
+            .iter()
+            .all(|a| self.suppressed.contains(a.as_str()))
+    }
+
+    fn new_recipients(&self, ids: &[RecipientId], to: &[EmailAddress]) -> Vec<JobRecipient> {
+        let recipients = ids.iter().zip(to).map(|(id, address)| {
+            let suppressed = self.suppressed.contains(address.as_str());
+            JobRecipient {
+                id: *id,
+                address: address.clone(),
+                state: if suppressed {
+                    RecipientState::Suppressed
+                } else {
+                    RecipientState::Queued
+                },
+                suppressed,
+            }
+        });
+        recipients.collect()
+    }
+
+    fn message(&mut self, scopes: &[Scope], id: MessageId) -> Result<&mut Job, ChangeError> {
+        let mut jobs = self.jobs.values_mut().filter(|job| job.message == id);
+        jobs.find(|job| scopes.iter().any(|scope| scope.contains(job.scope())))
+            .ok_or(ChangeError::NotFound)
+    }
+
+    fn order(
+        &mut self,
+        scope: Scope,
+        id: MessageId,
+        order: OperatorOrder,
+    ) -> Result<OrderOutcome, ChangeError> {
+        let job = self.message(&[scope], id)?;
+        let mut in_effect = true;
+        match job.life.take_order(job.requested, order)? {
+            Ordered::Unchanged => {}
+            Ordered::Later(requested) => {
+                in_effect = requested.is_none();
+                job.requested = requested;
+            }
+            Ordered::Now(JobState::Cancelled) => {
+                for recipient in &mut job.recipients {
+                    if recipient.state.is_pending() {
+                        let next = RecipientLifecycle::from_storage(recipient.state).cancel()?;
+                        recipient.state = next.state();
+                    }
+                }
+                job.life = job.life.cancel(job.states().collect::<Vec<_>>())?;
+                job.requested = None;
+            }
+            Ordered::Now(state) => job.life = JobLifecycle::from_storage(state),
+        }
+        let state = job.life.state();
+        Ok(OrderOutcome {
+            state,
+            in_effect,
+            may_have_been_sent: state == JobState::Leased || !job.handed_over.is_empty(),
+        })
+    }
+
+    fn resolve(&mut self, request: &ResolveUnknown) -> Result<JobState, ChangeError> {
+        let job = self.message(&[request.scope], request.message)?;
+        let is_expired = request.now >= job.submission.expires_at();
+        let mut recipients: Vec<_> = job.states().map(RecipientLifecycle::from_storage).collect();
+        job.life = job.life.resolve_unknown(
+            &mut recipients,
+            &request.resolution,
+            job.requested,
+            is_expired,
+        )?;
+        for (recipient, next) in job.recipients.iter_mut().zip(recipients) {
+            recipient.state = next.state();
+        }
+        job.run_at = request.now;
+        Ok(job.life.state())
+    }
+
+    fn stored(&mut self, scopes: &[Scope], id: MessageId) -> Result<StoredMessage, ChangeError> {
+        let suppressed = self.suppressed.clone();
+        let mut children = self.jobs.values().filter(|job| job.parent == Some(id));
+        let replayed_by = children.next().map(|job| job.message);
+        let job = self.message(scopes, id)?;
+        let mut recipients = job.recipients.clone();
+        for recipient in &mut recipients {
+            recipient.suppressed = suppressed.contains(recipient.address.as_str());
+        }
+        Ok(StoredMessage {
+            id,
+            submission: job.submission.clone(),
+            payload: job.payload.clone(),
+            payload_deleted: false,
+            payload_damaged: job.reason == Some("payload_integrity"),
+            job: job.life.state(),
+            recipients,
+            handed_over: job.handed_over.iter().copied().collect(),
+            attempts: job.finished_attempts(),
+            sender_allowed: job.sender_allowed,
+            replayed_by,
+        })
+    }
+
+    fn replay(
+        &mut self,
+        scopes: &[Scope],
+        id: MessageId,
+        terms: ReplayTerms,
+        order: &ReplayOrder,
+    ) -> Result<Replayed, ChangeError> {
+        let original = match self.stored(scopes, id) {
+            Err(ChangeError::NotFound) => {
+                return Ok(Replayed::Refused(ReplayRefusal::NotFound, None));
+            }
+            original => original?,
+        };
+        let replay = match replay::check(&original.replay_source(), terms) {
+            Ok(replay) => replay,
+            Err(refusal) => return Ok(Replayed::Refused(refusal, original.replayed_by)),
+        };
+        let submission = original.replayed_submission(&replay, terms.now);
+        let submission = submission.map_err(|_| corrupt("the replay is not valid"))?;
+        let addresses = submission.parts().recipients.as_slice();
+        let job = Job {
+            message: order.ids.message,
+            parent: Some(id),
+            handed_over: BTreeSet::new(),
+            recipients: self.new_recipients(&order.ids.recipients, addresses),
+            life: match replay.send_at {
+                Some(_) => JobLifecycle::scheduled(),
+                None => JobLifecycle::queued(),
+            },
+            reason: None,
+            run_at: replay.send_at.unwrap_or(terms.now),
+            seq: self.jobs.len(),
+            fence: 0,
+            lease_until: terms.now,
+            failed_attempts: 0,
+            first_attempt_at: None,
+            attempts: Vec::new(),
+            requested: None,
+            sender_allowed: true,
+            payload: original.payload,
+            submission,
+        };
+        self.jobs.insert(order.ids.job, job);
+        Ok(Replayed::Created)
+    }
+
     /// With paused time a worker that never sleeps would hang the test without a word.
     fn count_call(&mut self) {
         let now = Instant::now();
@@ -443,6 +647,12 @@ impl State {
         Ok(())
     }
 
+    fn is_paused(&self, tenant: TenantScope, class: MessageClass) -> bool {
+        self.pauses.iter().any(|part| {
+            part.tenant.is_none_or(|own| own == tenant) && part.class.is_none_or(|own| own == class)
+        })
+    }
+
     fn accept(&mut self, request: AcceptRequest) -> Accepted {
         let parts = request.submission.parts();
         let kind = match parts.origin {
@@ -452,6 +662,7 @@ impl State {
             Origin::Test { .. } => "test",
         };
         let (tenant, now) = (parts.tenant, parts.received_at);
+        let addresses = parts.recipients.as_slice();
         if let Some(key) = &parts.idempotency_key {
             let scope = (
                 tenant.project,
@@ -471,6 +682,9 @@ impl State {
                     Accepted::Conflict
                 };
             }
+            if self.all_suppressed(addresses) {
+                return Accepted::Suppressed;
+            }
             self.originals.insert(
                 scope,
                 Original {
@@ -480,18 +694,14 @@ impl State {
                     expires_at: request.idempotency_expires_at,
                 },
             );
+        } else if self.all_suppressed(addresses) {
+            return Accepted::Suppressed;
         }
-        let addresses = parts.recipients.as_slice().iter();
-        let recipients = request.recipient_ids.iter().zip(addresses);
-        let recipients = recipients.map(|(id, address)| JobRecipient {
-            id: *id,
-            address: address.clone(),
-            state: RecipientState::Queued,
-            suppressed: self.suppressed.contains(address.as_str()),
-        });
         let mut job = Job {
             message: request.message_id,
-            recipients: recipients.collect(),
+            parent: request.parent_message_id,
+            handed_over: BTreeSet::new(),
+            recipients: self.new_recipients(&request.recipient_ids, addresses),
             life: if parts.send_at.is_some() {
                 JobLifecycle::scheduled()
             } else {
@@ -505,7 +715,7 @@ impl State {
             failed_attempts: 0,
             first_attempt_at: None,
             attempts: Vec::new(),
-            order: JobOrder::Proceed,
+            requested: None,
             sender_allowed: true,
             payload: request.payload,
             submission: request.submission,
@@ -525,6 +735,7 @@ impl State {
                 job.submission.parts().class == *class
                     && job.run_at <= request.now
                     && (job.life.claim().is_ok() || job.life.state() == JobState::Held)
+                    && !self.is_paused(job.tenant(), *class)
             });
             let mut due: Vec<(Timestamp, usize, ProjectId, JobId)> = due
                 .map(|(id, job)| {
@@ -627,6 +838,7 @@ impl State {
             job.recipient(id)?.state = RecipientState::Sending;
         }
         job.first_attempt_at.get_or_insert(request.now);
+        let message = job.message;
         job.attempts.push(Attempt {
             id: request.attempt,
             account: request.account,
@@ -641,6 +853,7 @@ impl State {
             let usage = self.buckets.entry((limit.id(), *bucket)).or_default();
             usage.reserved += amount;
         }
+        self.decisions.push((message, request.decision.clone()));
         Ok(Prepared::Ready {
             reserved: reserved.into_iter().map(|(l, _, n)| (l, n)).collect(),
         })
@@ -683,6 +896,12 @@ impl State {
                 return Err(corrupt("a recipient state does not follow its result").into());
             }
             recipient.state = result.state;
+            if matches!(
+                result.outcome,
+                RecipientOutcome::Accepted | RecipientOutcome::Unknown
+            ) {
+                job.handed_over.insert(result.id);
+            }
         }
         let attempt = &mut job.attempts[position];
         attempt.life = life;
@@ -722,18 +941,29 @@ impl State {
         job.reason = request.reason;
         job.run_at = request.run_at;
         job.failed_attempts = request.failed_attempts;
+        if job.life.state().is_terminal() || job.life.state() == JobState::Paused {
+            job.requested = None;
+        }
         Ok(())
     }
 
     fn recheck(&mut self, lease: Lease) -> Result<Recheck, LeaseError> {
         let suppressed = self.suppressed.clone();
         let job = self.leased(lease)?;
+        let part = (job.tenant(), job.submission.parts().class);
+        let is_paused = self.is_paused(part.0, part.1);
+        let job = self.leased(lease)?;
         let hit = job
             .recipients
             .iter()
             .filter(|r| suppressed.contains(r.address.as_str()));
         Ok(Recheck {
-            order: job.order,
+            order: match job.requested {
+                Some(OperatorOrder::Cancel) => JobOrder::Cancel,
+                Some(OperatorOrder::Pause) => JobOrder::Pause,
+                Some(OperatorOrder::Resume) | None if is_paused => JobOrder::Requeue,
+                Some(OperatorOrder::Resume) | None => JobOrder::Proceed,
+            },
             sender_allowed: job.sender_allowed,
             suppressed: hit.map(|r| r.id).collect(),
         })
@@ -776,6 +1006,9 @@ impl State {
             };
             attempt.life = closed;
             attempt.finished_at = now;
+            if outcome == AttemptOutcome::Unknown {
+                job.handed_over.extend(&attempt.recipients);
+            }
             let charging = attempt.charging;
             for (limit, bucket, amount) in attempt.reserved.clone() {
                 let settlement = limit.settle(amount, outcome, Refused::default(), charging);
@@ -869,5 +1102,85 @@ impl DispatchStore for MemoryStore {
     async fn recover_expired(&self, now: Timestamp, limit: u32) -> Result<u32, StoreError> {
         let apply = |state: &mut State| state.recover(now, limit);
         self.call(Operation::Recover, None, apply).await
+    }
+}
+
+impl MessageControl for MemoryStore {
+    fn place<'a>(
+        &'a self,
+        scopes: &'a [Scope],
+        id: MessageId,
+    ) -> Reading<'a, Option<MessagePlace>> {
+        Box::pin(async move {
+            let mut state = lock(&self.state);
+            let job = state.message(scopes, id).ok();
+            Ok(job.map(|job| MessagePlace {
+                tenant: job.tenant(),
+                parent: job.parent,
+            }))
+        })
+    }
+
+    fn order(
+        &self,
+        scope: Scope,
+        id: MessageId,
+        order: OperatorOrder,
+        _: Timestamp,
+        _: AuditEntry,
+    ) -> Changing<'_, OrderOutcome> {
+        let apply = move |state: &mut State| state.order(scope, id, order);
+        Box::pin(self.call(Operation::Operate, None, apply))
+    }
+
+    fn resolve(&self, request: ResolveUnknown, _: AuditEntry) -> Changing<'_, JobState> {
+        let apply = move |state: &mut State| state.resolve(&request);
+        Box::pin(self.call(Operation::Operate, None, apply))
+    }
+
+    fn pause_queue(&self, pause: NewQueuePause, _: AuditEntry) -> Changing<'_, u64> {
+        let apply = move |state: &mut State| {
+            state.pauses.retain(|part| *part != pause.part);
+            state.pauses.push(pause.part);
+            let leased = state.jobs.values().filter(|job| {
+                let class = job.submission.parts().class;
+                job.life.state() == JobState::Leased && state.is_paused(job.tenant(), class)
+            });
+            Ok(leased.count() as u64)
+        };
+        Box::pin(self.call(Operation::Operate, None, apply))
+    }
+
+    fn resume_queue(&self, part: QueuePart, _: AuditEntry) -> Changing<'_, ()> {
+        let apply = move |state: &mut State| {
+            let before = state.pauses.len();
+            state.pauses.retain(|own| *own != part);
+            if state.pauses.len() == before {
+                return Err(ChangeError::NotFound);
+            }
+            Ok(())
+        };
+        Box::pin(self.call(Operation::Operate, None, apply))
+    }
+
+    fn stored_message<'a>(
+        &'a self,
+        scopes: &'a [Scope],
+        id: MessageId,
+        _: Timestamp,
+    ) -> Reading<'a, Option<StoredMessage>> {
+        Box::pin(async move { Ok(lock(&self.state).stored(scopes, id).ok()) })
+    }
+
+    fn replay<'a>(
+        &'a self,
+        scopes: &'a [Scope],
+        id: MessageId,
+        terms: ReplayTerms,
+        order: ReplayOrder,
+        _: AuditEntry,
+    ) -> Changing<'a, Replayed> {
+        let apply = move |state: &mut State| state.replay(scopes, id, terms, &order);
+        Box::pin(self.call(Operation::Operate, None, apply))
     }
 }

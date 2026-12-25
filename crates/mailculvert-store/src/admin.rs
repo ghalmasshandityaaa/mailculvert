@@ -16,6 +16,7 @@ use mailculvert_domain::{
     id::{AccountId, CredentialId, EventId, MessageId, ProjectId, WorkspaceId},
     permission::{Resource, Scope},
     quota::Provider,
+    routing::Cost,
     state::{AccountLifecycle, AccountState, BreakerState},
     submission::{Environment, TenantScope},
     time::Timestamp,
@@ -30,8 +31,9 @@ use crate::{
     dialect::{Arg, Row, Tx, args, marks},
     dispatch::tenant,
     error::Fault,
-    routing::serves,
+    routing::{cost, serves},
     scope::Place,
+    signed,
 };
 
 const PROJECT: Place = Place {
@@ -56,7 +58,7 @@ const CREDENTIAL: Place = Place {
 const PROJECTS: &str = "SELECT p.id, p.workspace_id, p.name FROM projects p";
 const ACCOUNTS: &str =
     "SELECT a.id, a.workspace_id, a.provider, a.kind, a.name, a.state, a.settings, a.secret_names,
-       a.max_concurrency, a.version, h.breaker
+       a.max_concurrency, a.cost_micros, a.cost_currency, a.version, h.breaker
      FROM accounts a LEFT JOIN account_health h ON h.account_id = a.id";
 const CREDENTIALS: &str =
     "SELECT c.id, c.workspace_id, c.project_id, c.environment, c.kind, c.name, c.lookup, c.verifier,
@@ -73,7 +75,7 @@ pub struct AccountConnection {
     pub max_concurrency: u32,
 }
 
-fn json<T: Serialize + ?Sized>(value: &T) -> Result<String, Fault> {
+pub(crate) fn json<T: Serialize + ?Sized>(value: &T) -> Result<String, Fault> {
     serde_json::to_string(value).map_err(|_| Fault::corrupt("document"))
 }
 
@@ -99,6 +101,7 @@ fn account(row: &Row) -> Result<Account, Fault> {
         secrets_set: row.json("secret_names")?,
         senders: Vec::new(),
         max_concurrency: row.number("max_concurrency")?,
+        cost: cost(row)?,
         version: row.int("version")?,
     })
 }
@@ -130,7 +133,7 @@ fn credential(row: &Row) -> Result<Credential, Fault> {
 }
 
 /// Rows in ascending ID order behind `after`. `id` is the column of the ID.
-async fn list<T: fmt::Display>(
+pub(crate) async fn list<T: fmt::Display>(
     tx: &mut Tx,
     select: &'static str,
     (id, after): (&'static str, Option<T>),
@@ -145,7 +148,7 @@ async fn list<T: fmt::Display>(
     tx.rows(sql, &arguments).await
 }
 
-async fn find<T: fmt::Display>(
+pub(crate) async fn find<T: fmt::Display>(
     tx: &mut Tx,
     select: &'static str,
     (id, wanted): (&'static str, T),
@@ -207,7 +210,7 @@ async fn add_default_policy(
     let id = new.policy.id();
     let version = i64::from(new.policy.version().get());
     tx.execute(
-        "INSERT INTO routing_policies (id, workspace_id, name, active_version) VALUES (?, ?, ?, ?)",
+        "INSERT INTO routing_policies (id, workspace_id, name, active_version, edit) VALUES (?, ?, ?, ?, 1)",
         &args![id, new.tenant.workspace, new.name.as_str(), version],
     )
     .await?;
@@ -444,6 +447,36 @@ impl Store {
         })
     }
 
+    async fn price(
+        &self,
+        (scope, id, version): (Scope, AccountId, i64),
+        cost: Option<Cost>,
+        audit: &AuditEntry,
+    ) -> Result<Account, Fault> {
+        let micros = cost.map(|cost| signed(cost.micros)).transpose()?;
+        let currency = cost.map(|cost| cost.currency.to_string());
+        audited!(self, std::slice::from_ref(audit), |tx| {
+            let place = (&ACCOUNT, &[scope][..]);
+            let row = find(tx, ACCOUNTS, ("a.id", id), place).await?;
+            row.ok_or(Fault::NotFound)?;
+            let changed = tx
+                .execute(
+                    "UPDATE accounts SET cost_micros = ?, cost_currency = ?, version = version + 1
+                     WHERE id = ? AND version = ?",
+                    &args![micros, currency.as_deref(), id, version],
+                )
+                .await?;
+            if changed == 0 {
+                return Err(Fault::Stale);
+            }
+            let row = find(tx, ACCOUNTS, ("a.id", id), place).await?;
+            let account = with_senders(tx, &[row.ok_or(Fault::NotFound)?])
+                .await?
+                .pop();
+            End::Commit(account.ok_or(Fault::NotFound)?)
+        })
+    }
+
     async fn insert_credential(
         &self,
         new: &NewCredential,
@@ -628,6 +661,17 @@ impl AdminStore for Store {
         audit: AuditEntry,
     ) -> Changing<'_, Account> {
         Box::pin(async move { Ok(self.apply_state(&change, &audit).await?) })
+    }
+
+    fn set_account_cost(
+        &self,
+        scope: Scope,
+        id: AccountId,
+        version: i64,
+        cost: Option<Cost>,
+        audit: AuditEntry,
+    ) -> Changing<'_, Account> {
+        Box::pin(async move { Ok(self.price((scope, id, version), cost, &audit).await?) })
     }
 
     fn credentials<'a>(

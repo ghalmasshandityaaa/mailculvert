@@ -10,14 +10,18 @@ mod edge;
 mod events;
 mod extract;
 mod health;
+mod limits;
 mod messages;
 mod mime;
 mod page;
+mod policies;
 mod problem;
+mod queue;
 mod routes;
 mod server;
 mod sessions;
 mod submission;
+mod suppressions;
 mod views;
 
 use std::{sync::Arc, time::Duration};
@@ -27,6 +31,7 @@ use ipnet::IpNet;
 use mailculvert_app::{
     admin::{Administration, CredentialAccess},
     identity::{Caller, Identity},
+    operate::Operations,
     ports::{Clock, Entropy},
 };
 use mailculvert_domain::{
@@ -101,6 +106,7 @@ impl Config {
 pub struct Services {
     pub identity: Identity,
     pub admin: Administration,
+    pub operations: Operations,
     pub credentials: CredentialAccess,
     pub intake: Arc<dyn Intake>,
     pub clock: Arc<dyn Clock>,
@@ -114,6 +120,7 @@ pub(crate) struct Shared {
     config: Config,
     identity: Identity,
     admin: Administration,
+    operations: Operations,
     credentials: CredentialAccess,
     intake: Arc<dyn Intake>,
     clock: Arc<dyn Clock>,
@@ -143,6 +150,7 @@ impl App {
             config,
             identity: services.identity,
             admin: services.admin,
+            operations: services.operations,
             credentials: services.credentials,
             intake: services.intake,
             clock: services.clock,

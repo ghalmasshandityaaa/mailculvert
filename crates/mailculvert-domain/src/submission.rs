@@ -42,6 +42,11 @@ codes! {
 }
 
 impl MessageClass {
+    /// Codes and links that somebody is waiting for.
+    pub const fn is_urgent(self) -> bool {
+        matches!(self, Self::Otp | Self::Authentication | Self::Reset)
+    }
+
     /// Codes and links are useless once they lapse. Other mail gets at least the four days that
     /// RFC 5321 section 4.5.4.1 asks of a sender, except notifications, which go stale in one.
     pub const fn default_ttl(self) -> Duration {

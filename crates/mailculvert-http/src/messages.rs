@@ -14,7 +14,6 @@ use mailculvert_domain::{
     submission::{
         EmailAddress, EnvelopeSender, Environment, HeaderMailbox, HeaderText, Headers, MessageClass,
     },
-    time::Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -22,7 +21,7 @@ use utoipa::{IntoParams, ToSchema};
 use crate::{
     App,
     access::SignedIn,
-    extract::{Id, Json, Query, parse_id, parse_time},
+    extract::{Id, Json, Query, parse_id, parse_position, parse_time},
     page::{Page, Paging, whole},
     problem::{Failure, Problem},
     submission::{SubmissionResult, submit_structured},
@@ -78,6 +77,9 @@ pub struct RevealQuery {
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct TimelineQuery {
+    /// Also lists internal steps, which say nothing that another entry does not.
+    #[serde(default)]
+    bookkeeping: bool,
     #[serde(skip_serializing)]
     limit: Option<u32>,
     #[serde(skip_serializing)]
@@ -110,12 +112,6 @@ impl MessageQuery {
     }
 }
 
-/// `<microseconds>/<id>`
-fn parse_position<T: std::str::FromStr>(text: &str) -> Option<(Timestamp, T)> {
-    let (at, id) = text.split_once('/')?;
-    Some((Timestamp::from_micros(at.parse().ok()?), id.parse().ok()?))
-}
-
 /// Newest first.
 #[utoipa::path(get, path = "/api/v1/messages", tag = "messages", params(MessageQuery),
     responses((status = 200, body = Page<views::MessageSummary>), (status = 403, body = Problem), (status = 404, body = Problem)))]
@@ -146,7 +142,9 @@ pub async fn list(
     let revealed = shown
         .map(|message| (message.id, message.scope()))
         .filter(|(_, scope)| views::addresses_for(caller, query.reveal, *scope) == Addresses::Full);
-    app.admin.record_reveal(caller, revealed).await?;
+    app.admin
+        .record_reveal(caller, "message.reveal", revealed)
+        .await?;
     let page = paging.page(
         messages,
         |message| format!("{}/{}", message.created_at.as_micros(), message.id),
@@ -172,7 +170,9 @@ pub async fn read(
     let scope = message.summary.scope();
     let addresses = views::addresses_for(caller, query.reveal, scope);
     if addresses == Addresses::Full {
-        app.admin.record_reveal(caller, [(id, scope)]).await?;
+        app.admin
+            .record_reveal(caller, "message.reveal", [(id, scope)])
+            .await?;
     }
     Ok(axum::Json(views::Message::new(message, addresses)))
 }
@@ -194,11 +194,11 @@ pub async fn timeline(
     let reach = session.caller.reach(right::MessageRead, Scope::Instance)?;
     let events = app
         .admin
-        .timeline(&reach, id, after, paging.fetch())
+        .timeline(&reach, id, after, paging.fetch(), query.bookkeeping)
         .await?;
     let page = paging.page(
         events,
-        |event| format!("{}/{}", event.at.as_micros(), event.id),
+        |entry| format!("{}/{}", entry.event.at.as_micros(), entry.event.id),
         Into::into,
     );
     Ok(axum::Json(page))

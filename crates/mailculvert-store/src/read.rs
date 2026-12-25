@@ -30,7 +30,7 @@ use crate::{
 
 const PREVIEW_RECIPIENTS: i64 = 3;
 
-const MESSAGE: Place = Place {
+pub(crate) const MESSAGE: Place = Place {
     workspace: "m.workspace_id",
     project: "m.project_id",
     environment: "m.environment",
@@ -157,7 +157,7 @@ impl Store {
     }
 
     /// The address looks different in every workspace.
-    async fn recipient_macs(
+    pub(crate) async fn recipient_macs(
         &self,
         tx: &mut Tx,
         scopes: &[Scope],
@@ -245,7 +245,7 @@ impl Store {
         })
     }
 
-    fn address(&self, row: &Row, tenant: TenantScope) -> Result<EmailAddress, Fault> {
+    pub(crate) fn address(&self, row: &Row, tenant: TenantScope) -> Result<EmailAddress, Fault> {
         let context = FieldContext {
             table: "recipients",
             column: "address_enc",
@@ -320,8 +320,9 @@ impl Store {
         });
         arguments.extend(args![at, at, event, i64::from(limit)]);
         let sql = format!(
-            "SELECT e.id, e.at, e.kind, e.recipient_id, e.attempt_id, e.detail
+            "SELECT e.id, e.at, e.kind, e.recipient_id, e.attempt_id, e.detail, c.name AS account_name
              FROM message_events e JOIN messages m ON m.id = e.message_id
+             LEFT JOIN attempts a ON a.id = e.attempt_id LEFT JOIN accounts c ON c.id = a.account_id
              WHERE e.message_id = ? AND {within} AND (e.at > ? OR (e.at = ? AND e.id > ?))
              ORDER BY e.at, e.id LIMIT ?"
         );
@@ -334,6 +335,7 @@ impl Store {
                     kind: row.text("kind")?.to_owned(),
                     recipient_id: row.opt_parse("recipient_id")?,
                     attempt_id: row.opt_parse("attempt_id")?,
+                    account_name: row.opt_text("account_name")?.map(str::to_owned),
                     detail: row.json("detail")?,
                 })
             })
@@ -350,39 +352,56 @@ impl Store {
         if !visible(&mut tx, scopes, id).await? {
             return Ok(None);
         }
-        let mut arguments = args![id].to_vec();
-        let within = MESSAGE.within(scopes, &mut arguments);
-        let sql = format!(
-            "SELECT a.id, a.ordinal, a.account_id, c.name AS account_name, a.phase, a.outcome, a.upstream_id,
-               a.smtp_code, a.enhanced_code, a.error, a.started_at, a.finished_at, a.policy_id, a.policy_version,
-               a.decision
-             FROM attempts a JOIN messages m ON m.id = a.message_id JOIN accounts c ON c.id = a.account_id
-             WHERE a.message_id = ? AND {within} ORDER BY a.ordinal"
-        );
-        let rows = tx.rows(sql, &arguments).await?;
-        rows.iter()
-            .map(|row| {
-                Ok(AttemptRecord {
-                    id: row.parse("id")?,
-                    ordinal: row.number("ordinal")?,
-                    account_id: row.parse("account_id")?,
-                    account_name: row.text("account_name")?.to_owned(),
-                    phase: row.parse("phase")?,
-                    outcome: row.opt_parse("outcome")?,
-                    upstream_id: row.opt_text("upstream_id")?.map(str::to_owned),
-                    smtp_code: smtp_code(row)?,
-                    enhanced_code: row.opt_text("enhanced_code")?.map(str::to_owned),
-                    error: row.opt_text("error")?.map(str::to_owned),
-                    started_at: row.time("started_at")?,
-                    finished_at: row.opt_time("finished_at")?,
-                    policy_id: row.parse("policy_id")?,
-                    policy_version: row.number("policy_version")?,
-                    decision: row.json("decision")?,
-                })
-            })
-            .collect::<Result<Vec<_>, Fault>>()
-            .map(Some)
+        Ok(Some(
+            attempts_of(&mut tx, &[id])
+                .await?
+                .remove(&id)
+                .unwrap_or_default(),
+        ))
     }
+}
+
+/// Oldest first. The caller has checked that the messages are visible.
+pub(crate) async fn attempts_of(
+    tx: &mut Tx,
+    messages: &[MessageId],
+) -> Result<BTreeMap<MessageId, Vec<AttemptRecord>>, Fault> {
+    let mut found = BTreeMap::<_, Vec<_>>::new();
+    for chunk in messages.chunks(500) {
+        let sql = format!(
+            "SELECT a.id, a.message_id, a.ordinal, a.account_id, c.name AS account_name, a.phase, a.outcome,
+               a.upstream_id, a.smtp_code, a.enhanced_code, a.error, a.started_at, a.finished_at, a.policy_id,
+               a.policy_version, a.decision
+             FROM attempts a JOIN accounts c ON c.id = a.account_id
+             WHERE a.message_id IN ({}) ORDER BY a.message_id, a.ordinal",
+            marks(chunk.len())
+        );
+        let ids: Vec<Arg<'_>> = chunk.iter().map(|id| Arg::from(*id)).collect();
+        for row in &tx.rows(sql, &ids).await? {
+            let attempt = AttemptRecord {
+                id: row.parse("id")?,
+                ordinal: row.number("ordinal")?,
+                account_id: row.parse("account_id")?,
+                account_name: row.text("account_name")?.to_owned(),
+                phase: row.parse("phase")?,
+                outcome: row.opt_parse("outcome")?,
+                upstream_id: row.opt_text("upstream_id")?.map(str::to_owned),
+                smtp_code: smtp_code(row)?,
+                enhanced_code: row.opt_text("enhanced_code")?.map(str::to_owned),
+                error: row.opt_text("error")?.map(str::to_owned),
+                started_at: row.time("started_at")?,
+                finished_at: row.opt_time("finished_at")?,
+                policy_id: row.parse("policy_id")?,
+                policy_version: row.number("policy_version")?,
+                decision: row.json("decision")?,
+            };
+            found
+                .entry(row.parse("message_id")?)
+                .or_default()
+                .push(attempt);
+        }
+    }
+    Ok(found)
 }
 
 fn smtp_code(row: &Row) -> Result<Option<u16>, Fault> {

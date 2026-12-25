@@ -161,6 +161,33 @@ pub fn parse_time(path: &str, text: &str) -> Result<Timestamp, Failure> {
         .map_err(|_| Failure::field(path, "invalid", "Write the time as in RFC 3339."))
 }
 
+/// `<microseconds>/<id>`
+pub fn parse_position<T: FromStr>(text: &str) -> Option<(Timestamp, T)> {
+    let (at, id) = text.split_once('/')?;
+    Some((Timestamp::from_micros(at.parse().ok()?), id.parse().ok()?))
+}
+
+/// The version from `If-Match: "3"`.
+pub fn if_match(headers: &HeaderMap) -> Result<Option<i64>, Failure> {
+    let Some(value) = headers.get(header::IF_MATCH) else {
+        return Ok(None);
+    };
+    let version = value.to_str().ok();
+    let version = version.and_then(|v| v.strip_prefix('"')?.strip_suffix('"')?.parse().ok());
+    version.map(Some).ok_or_else(|| {
+        let message = "Send the version in quotes, such as \"3\".";
+        Failure::field("If-Match", "invalid", message)
+    })
+}
+
+/// For a change that must name the version it is based on.
+pub fn required_if_match(headers: &HeaderMap) -> Result<i64, Failure> {
+    if_match(headers)?.ok_or_else(|| {
+        let message = "Send the version that you changed, such as \"3\".";
+        Failure::field("If-Match", "required", message)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use serde::Deserialize;

@@ -42,6 +42,13 @@ rights! {
     ProviderManage
     CredentialManage
     SettingsManage
+    MessageReplay
+    MessageResolveUnknown
+    QueueControl
+    RouteRead
+    RouteManage
+    QuotaRead
+    QuotaManage
 }
 
 /// One authenticated request: who asks, what they were granted, from where and when.

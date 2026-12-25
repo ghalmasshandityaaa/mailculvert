@@ -12,13 +12,14 @@ use crate::{
     hex, sha256,
 };
 
-struct Migration {
-    version: i64,
-    source: &'static str,
+#[derive(Clone, Copy)]
+pub struct Migration {
+    pub version: i64,
+    pub source: &'static str,
 }
 
 /// In ascending order. A released migration never changes: its checksum is stored.
-const MIGRATIONS: &[Migration] = &[Migration {
+pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     source: include_str!("../../../migrations/critical/0001_core.sql"),
 }];
@@ -32,6 +33,11 @@ const POSTGRES_LOCK: i64 = 0x6d61_696c_6375_6c76;
 pub enum MigrateError {
     #[error("the database has schema version {found}, but this program knows only {supported}")]
     NewerDatabase { found: i64, supported: i64 },
+    #[error("the database has schema version {found}, but this program needs {supported}")]
+    OlderDatabase { found: i64, supported: i64 },
+    /// SQLite serves one process. Several need PostgreSQL or MySQL.
+    #[error("another process is using this database")]
+    InUse,
     #[error("migration {version} was changed after it was applied")]
     ChecksumMismatch { version: i64 },
     /// MySQL cannot undo DDL. Restore the backup, or drop the database if it was new.
@@ -50,15 +56,71 @@ impl From<Fault> for MigrateError {
 }
 
 impl Db {
-    /// Brings the schema up to date. Safe to call from several instances at once: one migrates, the
+    /// Brings the schema up to date. On SQLite this first takes the database for this process alone, and
+    /// keeps it until the process ends: a newer version that is started by mistake must not change the
+    /// schema under a running one. On the others several instances may call it at once: one migrates, the
     /// others wait and then find nothing to do.
     pub async fn migrate(&self, now: Timestamp) -> Result<(), MigrateError> {
         migrate(self, MIGRATIONS, now).await
     }
+
+    /// For commands that run next to a server: fails unless the schema is exactly the one of this program.
+    /// Takes no lock and changes nothing.
+    pub async fn check_schema(&self) -> Result<(), MigrateError> {
+        let mut tx = self.read().await?;
+        let supported = supported(MIGRATIONS);
+        let older = |found| Err(MigrateError::OlderDatabase { found, supported });
+        let table = tx.dialect().find_table();
+        if tx.row(table, &args!["schema_migrations"]).await?.is_none() {
+            return older(0);
+        }
+        let applied = applied(&mut tx, MIGRATIONS).await?;
+        if applied.len() < MIGRATIONS.len() {
+            return older(applied.last().copied().unwrap_or(0));
+        }
+        Ok(())
+    }
 }
 
-async fn migrate(db: &Db, migrations: &[Migration], now: Timestamp) -> Result<(), MigrateError> {
-    // On SQLite this holds the write lock, and everything below is one transaction.
+fn supported(migrations: &[Migration]) -> i64 {
+    migrations.last().map_or(0, |last| last.version)
+}
+
+/// The versions in the database. Fails when one of them is not exactly as this program knows it.
+async fn applied(tx: &mut Tx, migrations: &[Migration]) -> Result<Vec<i64>, MigrateError> {
+    let rows = tx
+        .rows(
+            "SELECT version, checksum, finished_at FROM schema_migrations ORDER BY version",
+            &[],
+        )
+        .await?;
+    let mut versions = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let version = row.int("version")?;
+        let Some(known) = migrations.iter().find(|m| m.version == version) else {
+            return Err(MigrateError::NewerDatabase {
+                found: version,
+                supported: supported(migrations),
+            });
+        };
+        if row.text("checksum")? != checksum(known) {
+            return Err(MigrateError::ChecksumMismatch { version });
+        }
+        if row.opt_int("finished_at")?.is_none() {
+            return Err(MigrateError::Interrupted { version });
+        }
+        versions.push(version);
+    }
+    Ok(versions)
+}
+
+pub async fn migrate(
+    db: &Db,
+    migrations: &[Migration],
+    now: Timestamp,
+) -> Result<(), MigrateError> {
+    db.hold().await?;
+    // On SQLite everything below is one transaction.
     let mut tx = db.begin().await?;
     match db.dialect() {
         Dialect::Sqlite => {}
@@ -111,29 +173,8 @@ async fn apply(tx: &mut Tx, migrations: &[Migration], now: Timestamp) -> Result<
     for statement in tx.dialect().ddl(create) {
         tx.raw(statement).await?;
     }
-    let applied = tx
-        .rows(
-            "SELECT version, checksum, finished_at FROM schema_migrations ORDER BY version",
-            &[],
-        )
-        .await?;
-    let supported = migrations.last().map_or(0, |last| last.version);
-    // Look at everything before changing anything.
-    for row in &applied {
-        let version = row.int("version")?;
-        let Some(known) = migrations.iter().find(|m| m.version == version) else {
-            return Err(MigrateError::NewerDatabase {
-                found: version,
-                supported,
-            });
-        };
-        if row.text("checksum")? != checksum(known) {
-            return Err(MigrateError::ChecksumMismatch { version });
-        }
-        if row.opt_int("finished_at")?.is_none() {
-            return Err(MigrateError::Interrupted { version });
-        }
-    }
+    // Looks at everything before changing anything.
+    let applied = applied(tx, migrations).await?;
     for migration in &migrations[applied.len().min(migrations.len())..] {
         let version = migration.version;
         tx.execute(

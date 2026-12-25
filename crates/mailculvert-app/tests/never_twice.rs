@@ -7,16 +7,26 @@
 
 mod common;
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
-use common::{LEASE, World};
+use common::{LEASE, World, audit};
+use mailculvert_app::{
+    admin::ChangeError,
+    operate::{MessageControl as _, NewQueuePause, QueuePart, Reason, Replayed},
+    ports::Clock as _,
+};
 use mailculvert_domain::{
+    id::MessageId,
     quota::{LimitOwner, Unit},
-    state::{JobState, RecipientOutcome as O, RecipientState as R},
+    state::{JobState, OperatorOrder, RecipientOutcome as O, RecipientState as R},
     submission::MessageClass,
     time::Timestamp,
 };
-use mailculvert_testkit::{JobView, Operation, Point, Trouble, Turn, fixture};
+use mailculvert_testkit::{JobView, Operation, Point, SLOW, StoreFault, Trouble, Turn, fixture};
 use proptest::{prelude::*, sample::select};
 
 const NEVER: Timestamp = Timestamp::from_micros(i64::MAX);
@@ -78,6 +88,21 @@ enum Step {
     Suspend {
         seconds: u64,
     },
+    /// What operators do, to any message or replay so far.
+    Order {
+        message: usize,
+        order: OperatorOrder,
+    },
+    Resolve {
+        message: usize,
+        resend: bool,
+    },
+    Replay {
+        message: usize,
+    },
+    PauseQueue {
+        paused: bool,
+    },
 }
 
 fn steps() -> impl Strategy<Value = Step> {
@@ -87,6 +112,10 @@ fn steps() -> impl Strategy<Value = Step> {
         2 => (0..3_usize, 0..20_u64).prop_map(|(worker, grace)| Step::Restart { worker, grace }),
         1 => (0..20_usize).prop_map(|message| Step::Steal { message }),
         1 => (1..200_u64).prop_map(|seconds| Step::Suspend { seconds }),
+        4 => (0..20_usize, select(OperatorOrder::ALL)).prop_map(|(message, order)| Step::Order { message, order }),
+        4 => (0..20_usize, any::<bool>()).prop_map(|(message, resend)| Step::Resolve { message, resend }),
+        3 => (0..20_usize).prop_map(|message| Step::Replay { message }),
+        1 => any::<bool>().prop_map(|paused| Step::PauseQueue { paused }),
     ]
 }
 
@@ -105,7 +134,7 @@ fn plans() -> impl Strategy<Value = Plan> {
         0..25_u64,
         any::<bool>(),
         prop::collection::vec((1..4_u8, turns()), 0..40),
-        prop::collection::vec(steps(), 1..25),
+        prop::collection::vec(steps(), 1..35),
     )
         .prop_map(|(seed, store_failures, idempotent, turns, steps)| Plan {
             seed,
@@ -143,6 +172,17 @@ async fn run(plan: Plan) {
     }
 
     let mut messages = Vec::new();
+    // Operator decisions, by message.
+    let mut resent: BTreeMap<MessageId, usize> = BTreeMap::new();
+    let mut marked = BTreeSet::new();
+    let everything = QueuePart {
+        tenant: Some(fixture::tenant(1)),
+        class: None,
+    };
+    let any_message = |number: usize| {
+        let jobs = world.store.jobs();
+        Some(jobs.get(number % jobs.len().max(1))?.message)
+    };
     for (i, step) in plan.steps.iter().enumerate() {
         match step {
             Step::Submit {
@@ -175,11 +215,48 @@ async fn run(plan: Plan) {
                 }
             }
             Step::Suspend { seconds } => world.clock.jump(Duration::from_secs(*seconds)),
+            Step::Order { message, order } => {
+                if let Some(message) = any_message(*message) {
+                    let _ = world.order(message, *order).await;
+                }
+            }
+            Step::Resolve { message, resend } => {
+                let Some(message) = any_message(*message) else {
+                    continue;
+                };
+                // After a storage error nobody knows whether it counted.
+                let refused = |error| matches!(error, ChangeError::Refused(_));
+                if !world.resolve(message, *resend).await.is_err_and(refused) {
+                    if *resend {
+                        *resent.entry(message).or_default() += 1;
+                    } else {
+                        marked.insert(message);
+                    }
+                }
+            }
+            Step::Replay { message } => {
+                if let Some(message) = any_message(*message) {
+                    let day = world.clock.now().plus(Duration::from_secs(24 * 3600));
+                    let _ = world.replay(message, i as u8, Some(day)).await;
+                }
+            }
+            Step::PauseQueue { paused: true } => {
+                let pause = NewQueuePause {
+                    part: everything,
+                    reason: Reason::parse("test").unwrap(),
+                    now: world.clock.now(),
+                };
+                let _ = world.store.pause_queue(pause, audit()).await;
+            }
+            Step::PauseQueue { paused: false } => {
+                let _ = world.store.resume_queue(everything, audit()).await;
+            }
         }
     }
 
     // The trouble ends. Whatever is not held must now come to an end by itself.
     world.store.chaos(0, 0);
+    let _ = world.store.resume_queue(everything, audit()).await;
     tokio::time::sleep(LEASE * 3).await;
     for worker in &workers {
         worker.shutdown(Duration::ZERO).await;
@@ -191,7 +268,15 @@ async fn run(plan: Plan) {
     };
     while !world.store.jobs().into_iter().all(at_rest) {
         let days = started.elapsed().as_secs() / (24 * 3600);
-        assert!(days < 5, "no end: {:#?}", world.store.jobs());
+        assert!(days < 6, "no end: {:#?}", world.store.jobs());
+        for job in world.store.jobs() {
+            if job.state == JobState::Paused {
+                world
+                    .order(job.message, OperatorOrder::Resume)
+                    .await
+                    .unwrap();
+            }
+        }
         tokio::time::sleep(Duration::from_secs(60)).await;
     }
 
@@ -200,7 +285,7 @@ async fn run(plan: Plan) {
     // Four processes that poll once a second, and what the jobs themselves cause. With four
     // workers an idle poll takes three claims to ask for all six classes.
     let seconds = started.elapsed().as_secs() as usize + 1;
-    let bound = 4 * 3 * seconds + 200 * (messages.len() + 1);
+    let bound = 4 * 3 * seconds + 200 * (world.store.jobs().len() + 1);
     assert!(claims <= bound, "{claims} claims in {seconds} s");
 
     let mut copies: BTreeMap<String, usize> = BTreeMap::new();
@@ -209,23 +294,42 @@ async fn run(plan: Plan) {
             *copies.entry(recipient.as_str().to_owned()).or_default() += 1;
         }
     }
-    for (message, to) in &messages {
-        let job = world.job(*message);
-        for (address, state) in to.iter().zip(&job.recipients) {
-            let copies = copies.get(address).copied().unwrap_or(0);
-            let expected = match state {
-                R::ProviderAccepted => 1..=1,
-                R::Unknown => 0..=1,
-                R::Rejected | R::Dead | R::Expired => 0..=0,
-                // One unknown recipient holds the job, and the others wait with it.
-                R::Queued | R::Deferred if job.recipients.contains(&R::Unknown) => 0..=0,
-                other => panic!("{other} is not an end: {job:#?}"),
-            };
-            assert!(
-                expected.contains(&copies),
-                "{address} is {state} with {copies} copies: {job:#?}"
-            );
+    let jobs = world.store.jobs();
+    let mut parents = BTreeSet::new();
+    for job in &jobs {
+        if let Some(parent) = job.parent {
+            assert!(parents.insert(parent), "{parent} was replayed twice");
         }
+    }
+    // An address belongs to one submitted message and its replays.
+    for address in messages.iter().flat_map(|(_, to)| to) {
+        let copies = copies.get(address).copied().unwrap_or(0);
+        let mut states = Vec::new();
+        let (mut resends, mut is_marked) = (0, false);
+        for job in &jobs {
+            let mut own = job.addresses.iter().zip(&job.recipients);
+            let Some((_, state)) = own.find(|(own, _)| own.as_str() == address) else {
+                continue;
+            };
+            let waits = matches!(state, R::Queued | R::Deferred);
+            // One unknown recipient holds the job, and the others wait with it.
+            assert!(
+                !waits || job.recipients.contains(&R::Unknown),
+                "{address} was forgotten: {job:#?}"
+            );
+            states.push(*state);
+            resends += resent.get(&job.message).copied().unwrap_or(0);
+            is_marked |= marked.contains(&job.message);
+        }
+        let arrived = states.contains(&R::ProviderAccepted);
+        // Without an accepted risk, an accepted or unknown recipient got at most one copy, and any
+        // other got none. Each accepted risk may add one.
+        let most = resends + usize::from(arrived || states.contains(&R::Unknown));
+        let least = usize::from(arrived && !is_marked);
+        assert!(
+            (least..=most).contains(&copies),
+            "{address} is {states:?} with {copies} copies after {resends} resends: {jobs:#?}"
+        );
     }
     assert_eq!(world.store.usage(limit.id()).reserved, 0);
 }
@@ -241,5 +345,96 @@ proptest! {
             .build()
             .unwrap();
         runtime.block_on(run(plan));
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Act {
+    Order(OperatorOrder),
+    Resolve,
+    Replay,
+}
+
+/// Slows the worker down at every step of an attempt, and lets an operator act in that moment.
+#[tokio::test(start_paused = true)]
+async fn no_order_at_any_step_of_an_attempt_leads_to_a_second_copy() {
+    use Operation::{Claim, MarkCommitting, Prepare, Recheck, Release, RoutingInputs, Settle};
+    let steps = [
+        Claim,
+        Recheck,
+        RoutingInputs,
+        Prepare,
+        MarkCommitting,
+        Settle,
+        Release,
+    ];
+    let acts = [
+        Act::Order(OperatorOrder::Pause),
+        Act::Order(OperatorOrder::Resume),
+        Act::Order(OperatorOrder::Cancel),
+        Act::Resolve,
+        Act::Replay,
+    ];
+    let lost = Turn::Fail(Point::Accepted, Trouble::Disconnect);
+    for turn in [Turn::Accept, lost, Turn::PerRecipient(vec![O::Throttled])] {
+        for step in steps {
+            for fault in [StoreFault::Slow, StoreFault::SlowAfterCommit] {
+                for act in acts {
+                    let at = format!("{turn:?}, {step:?} {fault:?}, {act:?}");
+                    let world = World::new(&[1, 2]);
+                    let account = fixture::account_id(1);
+                    world.providers.script(account, [turn.clone()]);
+                    let to = ["ann@example.net", "bob@example.net"];
+                    let message = world.send(MessageClass::Transactional, &to).await;
+                    world.store.fail(step, [fault]);
+                    world.start();
+                    tokio::time::sleep(SLOW / 2).await;
+                    let before = world.job(message).state;
+                    let was_leased = before == JobState::Leased;
+                    let is_busy = was_leased || before == JobState::Held;
+                    match act {
+                        Act::Order(order) => {
+                            let outcome = world.order(message, order).await;
+                            if let Ok(outcome) = outcome {
+                                assert_eq!(outcome.in_effect, !is_busy, "{at}");
+                                let sent = world.deliveries(to[0]) + world.deliveries(to[1]) > 0;
+                                assert!(outcome.may_have_been_sent || !sent, "{at}");
+                                if order == OperatorOrder::Cancel && outcome.in_effect {
+                                    assert_eq!(outcome.state, JobState::Cancelled, "{at}");
+                                }
+                            }
+                        }
+                        Act::Resolve => {
+                            // Only an outcome that is known to be unknown can be resolved.
+                            let result = world.resolve(message, true).await;
+                            assert!(!was_leased || result.is_err(), "{at}");
+                        }
+                        Act::Replay => {
+                            let result = world.replay(message, 1, None).await.unwrap();
+                            assert!(!was_leased || result != Replayed::Created, "{at}");
+                        }
+                    }
+                    tokio::time::sleep(LEASE * 3).await;
+                    if world.job(message).state == JobState::Paused {
+                        world.order(message, OperatorOrder::Resume).await.unwrap();
+                    }
+                    let end = world.at_rest(message).await;
+                    // The one thing that may add a copy is a resend that somebody accepted.
+                    let resent = matches!(act, Act::Resolve) && end.state != JobState::Held;
+                    let _ = world.replay(message, 2, None).await;
+                    tokio::time::sleep(LEASE).await;
+                    for (address, state) in to.iter().zip(&end.recipients) {
+                        let copies = world.deliveries(address);
+                        let most = if resent { 2 } else { 1 };
+                        assert!(
+                            copies <= most,
+                            "{address} got {copies} copies: {at}: {end:#?}"
+                        );
+                        let missing = *state == R::ProviderAccepted && copies == 0;
+                        assert!(!missing, "{address} got nothing: {at}: {end:#?}");
+                    }
+                }
+            }
+        }
     }
 }

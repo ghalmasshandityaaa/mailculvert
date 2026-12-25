@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use mailculvert_app::ports::{AccountRecord, RoutingInputs, TransportKind};
 use mailculvert_domain::{
     id::{AccountId, PolicyId, QuotaGroupId, WorkspaceId},
-    quota::LimitOwner,
-    routing::{Cursors, LimitUsage, Policy},
+    quota::{LimitOwner, Purpose},
+    routing::{Cost, Cursors, LimitUsage, Policy},
     rules::SenderPattern,
     submission::TenantScope,
     time::Timestamp,
@@ -15,7 +15,7 @@ use mailculvert_domain::{
 use crate::{
     Store,
     db::{End, transact},
-    dialect::{Arg, Tx, args, marks},
+    dialect::{Arg, Row, Tx, args, marks},
     error::Fault,
     quota,
 };
@@ -29,6 +29,17 @@ pub(crate) fn serves(account: &str, workspace: &str) -> String {
            OR EXISTS (SELECT 1 FROM account_access x
                       WHERE x.account_id = {account}.id AND x.workspace_id = {workspace}))))"
     )
+}
+
+/// `row` has the columns `cost_micros` and `cost_currency`.
+pub(crate) fn cost(row: &Row) -> Result<Option<Cost>, Fault> {
+    let Some(currency) = row.opt_parse("cost_currency")? else {
+        return Ok(None);
+    };
+    Ok(Some(Cost {
+        micros: row.number("cost_micros")?,
+        currency,
+    }))
 }
 
 impl Store {
@@ -122,7 +133,7 @@ async fn usable_accounts(
         .rows(
             format!(
                 "SELECT a.id, a.workspace_id, a.quota_group_id, a.provider, a.kind, a.state, a.version, a.max_concurrency,
-                   a.settings
+                   a.settings, a.cost_micros, a.cost_currency
                  FROM accounts a WHERE {} ORDER BY a.id",
                 serves("a", "?")
             ),
@@ -150,6 +161,8 @@ async fn usable_accounts(
             senders: Vec::new(),
             max_concurrency: row.number("max_concurrency")?,
             limits: Vec::new(),
+            cost: cost(row)?,
+            free_allowance: 0,
         };
         let group: Option<QuotaGroupId> = row.opt_parse("quota_group_id")?;
         owners.insert(LimitOwner::Account(account.id));
@@ -185,10 +198,12 @@ async fn usable_accounts(
         }
     }
 
+    let mut allowances = BTreeMap::<AccountId, u64>::new();
     let owners: Vec<LimitOwner> = owners.into_iter().collect();
     let limits = quota::limits_of(tx, &owners).await?;
-    let usage = quota::usage(tx, &limits, now).await?;
-    for (limit, usage) in limits.into_iter().zip(usage) {
+    let all: Vec<_> = limits.iter().map(|(limit, _)| limit).collect();
+    let usage = quota::usage(tx, &all, now).await?;
+    for ((limit, purpose), usage) in limits.into_iter().zip(usage) {
         for (account, group) in accounts.iter_mut().zip(&groups) {
             let applies = match limit.owner() {
                 LimitOwner::Account(id) => *id == account.id,
@@ -197,7 +212,13 @@ async fn usable_accounts(
                 LimitOwner::Workspace(_) | LimitOwner::Project(_) => true,
                 LimitOwner::Credential(_) => false,
             };
-            if applies {
+            if applies && purpose == Purpose::FreeAllowance {
+                // Several allowances apply together, so the smallest one decides.
+                let left = limit.remaining(usage);
+                let known = allowances.entry(account.id).or_insert(left);
+                *known = left.min(*known);
+                account.free_allowance = *known;
+            } else if applies {
                 account.limits.push(LimitUsage {
                     limit: limit.clone(),
                     usage,

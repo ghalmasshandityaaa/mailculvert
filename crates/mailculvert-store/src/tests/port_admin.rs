@@ -273,7 +273,7 @@ pub async fn the_last_account_stops_only_after_an_acknowledgement(backend: &Back
     let stopped = stop(&shared, AccountState::Disabled, true).await.unwrap();
     assert_eq!(stopped.state, AccountState::Disabled);
     let again = stop(&shared, AccountState::Enabled, true).await;
-    assert_eq!(again.unwrap_err(), ErrorCode::Conflict.into());
+    assert!(matches!(again.unwrap_err(), Refusal::NotPossible(_)));
 }
 
 pub async fn a_change_based_on_an_old_version_is_refused(backend: &Backend) {

@@ -478,6 +478,7 @@ where
                 message: message_id,
             }),
             Accepted::Conflict => Ok(Submitted::Conflict),
+            Accepted::Suppressed => Err(ErrorCode::RecipientSuppressed.into()),
         }
     }
 }

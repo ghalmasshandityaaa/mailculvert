@@ -42,6 +42,13 @@ codes! {
         Dead = "dead",
     }
 
+    /// What an operator can ask for one message.
+    OperatorOrder {
+        Pause = "pause",
+        Resume = "resume",
+        Cancel = "cancel",
+    }
+
     /// Always derived from the recipients, see [`MessageState::derive`].
     MessageState {
         Queued = "queued",
@@ -314,7 +321,7 @@ impl AttemptOutcome {
 }
 
 /// An operator's statement that sending again may reach the recipient twice.
-/// Deliberately neither `Clone`, `Default` nor deserializable: one confirmation, one resend.
+/// Deliberately neither `Clone`, `Default` nor deserializable: one confirmation, one message.
 #[derive(Debug)]
 pub struct DuplicateRiskAcknowledged(());
 
@@ -381,7 +388,8 @@ impl RecipientLifecycle {
         }
     }
 
-    pub fn resolve(self, resolution: UnknownResolution) -> Result<Self, InvalidTransition> {
+    /// One confirmation covers the unknown recipients of one message.
+    pub fn resolve(self, resolution: &UnknownResolution) -> Result<Self, InvalidTransition> {
         match (self.0, resolution) {
             (RecipientState::Unknown, UnknownResolution::Accepted) => {
                 Ok(Self(RecipientState::ProviderAccepted))
@@ -569,6 +577,18 @@ impl JobState {
     }
 }
 
+/// How a job takes an operator's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ordered {
+    /// Nothing has the job, so it changes now. For a cancellation, cancel the pending recipients first.
+    Now(JobState),
+    /// A worker has the job, or an unknown outcome holds it. Whoever continues with it finds this order
+    /// before the next attempt. `None` withdraws an earlier one.
+    Later(Option<OperatorOrder>),
+    /// It already is as asked.
+    Unchanged,
+}
+
 /// Methods that take `recipients` need the current state of every recipient of the job. They
 /// refuse a change that would drop a pending recipient or send to an unknown one again.
 impl JobLifecycle {
@@ -617,6 +637,60 @@ impl JobLifecycle {
             _ => return Err(self.refuse("be settled this way with its recipient states")),
         };
         Ok(Self(next))
+    }
+
+    /// `requested` is the earlier order that has not been honored yet. A requested cancellation was
+    /// promised to somebody, so nothing replaces it.
+    pub fn take_order(
+        self,
+        requested: Option<OperatorOrder>,
+        order: OperatorOrder,
+    ) -> Result<Ordered, InvalidTransition> {
+        use OperatorOrder as Order;
+        let is_busy = matches!(self.0, JobState::Leased | JobState::Held);
+        match order {
+            Order::Pause if is_busy && requested != Some(Order::Cancel) => {
+                Ok(Ordered::Later(Some(Order::Pause)))
+            }
+            Order::Pause if self.0 == JobState::Paused => Ok(Ordered::Unchanged),
+            Order::Pause => Ok(Ordered::Now(self.pause()?.0)),
+            Order::Resume if is_busy && requested == Some(Order::Pause) => Ok(Ordered::Later(None)),
+            Order::Resume => Ok(Ordered::Now(self.resume()?.0)),
+            Order::Cancel if is_busy => Ok(Ordered::Later(Some(Order::Cancel))),
+            Order::Cancel if self.is_waiting() => Ok(Ordered::Now(JobState::Cancelled)),
+            Order::Cancel => Err(self.refuse("be cancelled")),
+        }
+    }
+
+    /// An operator decides about every unknown recipient of a held job. `recipients` are all of its
+    /// recipients, updated in place; nothing changes on error.
+    pub fn resolve_unknown(
+        self,
+        recipients: &mut [RecipientLifecycle],
+        resolution: &UnknownResolution,
+        requested: Option<OperatorOrder>,
+        is_expired: bool,
+    ) -> Result<Self, InvalidTransition> {
+        if self.0 != JobState::Held {
+            return Err(self.refuse("have its outcome resolved"));
+        }
+        if matches!(resolution, UnknownResolution::Resend(_)) {
+            if is_expired {
+                return Err(self.refuse("be sent again after it expired"));
+            }
+            if requested == Some(OperatorOrder::Cancel) {
+                return Err(self.refuse("be sent again after a cancellation was requested"));
+            }
+        }
+        let mut resolved = recipients.to_vec();
+        for recipient in &mut resolved {
+            if recipient.state() == RecipientState::Unknown {
+                *recipient = recipient.resolve(resolution)?;
+            }
+        }
+        let next = self.resolve_hold(resolved.iter().map(|r| r.state()))?;
+        recipients.copy_from_slice(&resolved);
+        Ok(next)
     }
 
     /// Refused while leased: the message may be on the wire. The worker sees the pause itself.
@@ -853,8 +927,8 @@ mod tests {
             Step::StartSending => recipient.start_sending(),
             Step::Record(outcome) => recipient.record(outcome),
             Step::Observe(event) => Ok(recipient.observe(event)),
-            Step::MarkAccepted => recipient.resolve(UnknownResolution::Accepted),
-            Step::Resend => recipient.resolve(UnknownResolution::Resend(
+            Step::MarkAccepted => recipient.resolve(&UnknownResolution::Accepted),
+            Step::Resend => recipient.resolve(&UnknownResolution::Resend(
                 DuplicateRiskAcknowledged::confirmed_by_operator(),
             )),
             Step::Suppress => recipient.suppress(),
@@ -1122,5 +1196,95 @@ mod tests {
         let accepted = received.validate().unwrap().accept().unwrap();
         assert!(accepted.reject().is_err());
         assert!(received.reject().unwrap().validate().is_err());
+    }
+
+    #[test]
+    fn an_order_waits_for_whoever_has_the_job_and_never_undoes_a_cancellation() {
+        use OperatorOrder::{Cancel, Pause, Resume};
+        for state in JobState::ALL {
+            let job = JobLifecycle::from_storage(*state);
+            let waiting = matches!(
+                state,
+                JobState::Scheduled | JobState::Queued | JobState::Deferred
+            );
+            let busy = matches!(state, JobState::Leased | JobState::Held);
+            let paused = *state == JobState::Paused;
+            let expect = |when: bool, result| if when { Some(result) } else { None };
+            assert_eq!(
+                job.take_order(None, Pause).ok(),
+                expect(waiting, Ordered::Now(JobState::Paused))
+                    .or(expect(busy, Ordered::Later(Some(Pause))))
+                    .or(expect(paused, Ordered::Unchanged)),
+                "{state}"
+            );
+            assert_eq!(
+                job.take_order(None, Cancel).ok(),
+                expect(waiting || paused, Ordered::Now(JobState::Cancelled))
+                    .or(expect(busy, Ordered::Later(Some(Cancel)))),
+                "{state}"
+            );
+            assert_eq!(
+                job.take_order(None, Resume).ok(),
+                expect(paused, Ordered::Now(JobState::Queued)),
+                "{state}"
+            );
+            assert_eq!(
+                job.take_order(Some(Pause), Resume).ok(),
+                expect(paused, Ordered::Now(JobState::Queued))
+                    .or(expect(busy, Ordered::Later(None))),
+                "{state}"
+            );
+            if busy {
+                assert!(job.take_order(Some(Cancel), Pause).is_err(), "{state}");
+                assert!(job.take_order(Some(Cancel), Resume).is_err(), "{state}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_held_job_is_resolved_and_a_resend_respects_expiry_and_cancellation() {
+        let of = |states: &[RecipientState]| -> Vec<_> {
+            states
+                .iter()
+                .map(|s| RecipientLifecycle::from_storage(*s))
+                .collect()
+        };
+        let resend =
+            || UnknownResolution::Resend(DuplicateRiskAcknowledged::confirmed_by_operator());
+        let start = of(&[R::Unknown, R::Queued, R::ProviderAccepted]);
+        let held = JobLifecycle::from_storage(JobState::Held);
+
+        let mut recipients = start.clone();
+        let job = held
+            .resolve_unknown(&mut recipients, &resend(), None, false)
+            .unwrap();
+        assert_eq!(job.state(), JobState::Queued);
+        assert_eq!(recipients, of(&[R::Queued, R::Queued, R::ProviderAccepted]));
+
+        let mut recipients = of(&[R::Unknown, R::Unknown]);
+        let job = held
+            .resolve_unknown(
+                &mut recipients,
+                &UnknownResolution::Accepted,
+                Some(OperatorOrder::Cancel),
+                true,
+            )
+            .unwrap();
+        assert_eq!(job.state(), JobState::Done);
+
+        for (state, requested, expired) in [
+            (JobState::Leased, None, false),
+            (JobState::Done, None, false),
+            (JobState::Held, None, true),
+            (JobState::Held, Some(OperatorOrder::Cancel), false),
+        ] {
+            let mut recipients = start.clone();
+            let job = JobLifecycle::from_storage(state);
+            assert!(
+                job.resolve_unknown(&mut recipients, &resend(), requested, expired)
+                    .is_err()
+            );
+            assert_eq!(recipients, start);
+        }
     }
 }

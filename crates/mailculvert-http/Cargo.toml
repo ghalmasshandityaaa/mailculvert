@@ -33,6 +33,7 @@ utoipa-axum.workspace = true
 memory-serve.workspace = true
 
 [dev-dependencies]
+mailculvert-store.workspace = true
 mailculvert-testkit.workspace = true
 reqwest.workspace = true
 stats_alloc.workspace = true

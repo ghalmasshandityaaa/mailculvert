@@ -3,7 +3,7 @@
 
 use mailculvert_domain::{
     id::{AccountId, MessageId, SessionId},
-    permission::Scope,
+    permission::{Permission, Scope},
 };
 use tokio::sync::broadcast;
 
@@ -30,6 +30,10 @@ impl Change {
     /// Decided for every event, at the time given by [`Caller::at`].
     pub fn is_visible_to(&self, caller: &Caller) -> bool {
         match self.subject {
+            // It concerns everybody, and says nothing about anybody.
+            Subject::Queue if self.scope == Scope::Instance => {
+                caller.holds(Permission::MessageRead)
+            }
             Subject::Message(_) | Subject::Queue => {
                 caller.authorize(right::MessageRead, self.scope).is_ok()
             }

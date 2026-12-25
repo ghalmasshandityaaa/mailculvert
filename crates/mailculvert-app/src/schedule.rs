@@ -8,8 +8,6 @@ use std::sync::Arc;
 use mailculvert_domain::submission::MessageClass;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
-use crate::runtime::is_urgent;
-
 const CLASSES: usize = MessageClass::ALL.len();
 
 const fn weight(class: MessageClass) -> i64 {
@@ -62,7 +60,7 @@ impl Slots {
     pub fn can_take(&self, classes: [bool; CLASSES]) -> bool {
         let (free, bulk) = self.free();
         let mut wanted = MessageClass::ALL.iter().zip(classes).filter(|(_, w)| *w);
-        free > 0 && wanted.any(|(class, _)| bulk > 0 || is_urgent(*class))
+        free > 0 && wanted.any(|(class, _)| bulk > 0 || class.is_urgent())
     }
 
     pub async fn freed(&self) {
@@ -78,7 +76,7 @@ impl Slots {
     }
 
     pub fn try_take(&self, class: MessageClass) -> Option<Slot> {
-        let bulk = if is_urgent(class) {
+        let bulk = if class.is_urgent() {
             None
         } else {
             Some(Arc::clone(&self.bulk).try_acquire_owned().ok()?)
@@ -89,7 +87,7 @@ impl Slots {
 
     /// `None` only if the semaphore was closed, which never happens.
     pub async fn take(&self, class: MessageClass) -> Option<Slot> {
-        let bulk = if is_urgent(class) {
+        let bulk = if class.is_urgent() {
             None
         } else {
             Some(Arc::clone(&self.bulk).acquire_owned().await.ok()?)
@@ -115,7 +113,7 @@ impl Shares {
             let mut total = 0;
             let mut best: Option<usize> = None;
             for (i, class) in MessageClass::ALL.iter().enumerate() {
-                if !open[i] || (bulk == 0 && !is_urgent(*class)) {
+                if !open[i] || (bulk == 0 && !class.is_urgent()) {
                     continue;
                 }
                 total += weight(*class);
@@ -127,7 +125,7 @@ impl Shares {
             let Some(best) = best else { break };
             self.credit[best] -= total;
             quota[best] += 1;
-            if !is_urgent(MessageClass::ALL[best]) {
+            if !MessageClass::ALL[best].is_urgent() {
                 bulk -= 1;
             }
         }

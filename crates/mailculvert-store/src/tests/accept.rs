@@ -27,7 +27,7 @@ pub async fn one_key_creates_one_message(backend: &Backend) {
             match site.accept(request).await {
                 Accepted::Created { .. } => (true, own),
                 Accepted::Existing { message_id, .. } => (false, message_id),
-                Accepted::Conflict => panic!("the content is the same"),
+                other => panic!("the content is the same: {other:?}"),
             }
         });
     }

@@ -91,14 +91,16 @@ impl Paging {
     ) -> Page<T> {
         let more = rows.len() > self.limit as usize;
         rows.truncate(self.limit as usize);
-        let next_cursor = rows
-            .last()
-            .filter(|_| more)
-            .map(|last| format!("{}{}", self.tag, hex(position(last).as_bytes())));
+        let last = rows.last().filter(|_| more);
+        let next_cursor = last.map(|last| self.cursor(&position(last)));
         Page {
             items: rows.into_iter().map(view).collect(),
             next_cursor,
         }
+    }
+
+    pub fn cursor(&self, position: &str) -> String {
+        format!("{}{}", self.tag, hex(position.as_bytes()))
     }
 
     pub const fn fetch(&self) -> u32 {

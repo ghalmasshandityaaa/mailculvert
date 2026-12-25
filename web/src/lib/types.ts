@@ -27,6 +27,8 @@ export type ProviderManifest = {
   capture_only: boolean
   verification: string
 }
+// Millionths of the currency unit.
+export type Money = { micros: number; currency: string }
 export type Account = {
   id: string
   workspace_id: string | null
@@ -39,6 +41,7 @@ export type Account = {
   secrets_set: string[]
   senders: { pattern: string; verified_at: string | null }[]
   max_concurrency: number
+  cost: Money | null
   capture_only: boolean
   version: number
   blocked_reasons: string[]
@@ -128,3 +131,240 @@ export type Attempt = {
     scores: { account_id: string; score: number }[]
   }
 }
+
+export type MessageClass =
+  | 'otp'
+  | 'authentication'
+  | 'reset'
+  | 'transactional'
+  | 'notification'
+  | 'marketing'
+export type JobState =
+  | 'scheduled'
+  | 'queued'
+  | 'leased'
+  | 'deferred'
+  | 'held'
+  | 'paused'
+  | 'done'
+  | 'dead'
+  | 'cancelled'
+  | 'expired'
+export type QueueDepth = {
+  project_id: string
+  environment: Environment
+  class: MessageClass
+  state: JobState
+  paused: boolean
+  jobs: number
+  oldest_at: string
+  oldest_age_seconds: number
+}
+export type QueuedJob = {
+  id: string
+  message_id: string
+  project_id: string
+  environment: Environment
+  class: MessageClass
+  state: JobState
+  reason: string | null
+  next_attempt_at: string | null
+  expires_at: string
+  first_attempt_at: string | null
+  attempt_count: number
+  requested_order: 'pause' | 'resume' | 'cancel' | null
+  paused: boolean
+  created_at: string
+}
+export type QueuePause = {
+  project_id: string | null
+  environment: Environment | null
+  class: MessageClass | null
+  reason: string
+  paused_at: string
+}
+export type OrderResult = {
+  state: JobState
+  // False: it counts before the next attempt.
+  in_effect: boolean
+  may_have_been_sent: boolean
+}
+export type UnknownOutcome = {
+  message_id: string
+  project_id: string
+  environment: Environment
+  class: MessageClass
+  held_since: string
+  expires_at: string
+  repeats_at: string | null
+  attempt_id: string
+  account_id: string
+  account_name: string
+  upstream_id: string | null
+  unknown_recipients: number
+  waiting_recipients: number
+}
+export type DeadLetter = {
+  message_id: string
+  project_id: string
+  environment: Environment
+  class: MessageClass
+  reason: string
+  created_at: string
+  ended_at: string
+  expires_at: string
+  failed_recipients: number
+  recipient_count: number
+  policy_id: string | null
+  policy_version: number | null
+  payload_kept_until: string | null
+  payload_deleted: boolean
+  replayed_by: string | null
+  attempts: Attempt[]
+}
+export type ReplayRefusal = 'not_found' | 'not_finished' | 'already_replayed' | 'nothing_to_replay' | 'payload_deleted' | 'payload_damaged' | 'expired_for_good' | 'expired' | 'sender_not_authorized' | 'recipient_suppressed' | 'policy_denied'
+export type ReplayResult = {
+  message_id: string
+  can_replay: boolean
+  refusal: ReplayRefusal | null
+  recipients: number
+  replay_id: string | null
+}
+
+export type RuleAction = { use_pool: string } | 'deny' | 'capture'
+export type Weekday =
+  | 'monday'
+  | 'tuesday'
+  | 'wednesday'
+  | 'thursday'
+  | 'friday'
+  | 'saturday'
+  | 'sunday'
+export type RuleCondition =
+  | 'always'
+  | { all: RuleCondition[] }
+  | { any: RuleCondition[] }
+  | { not: RuleCondition }
+  | { sender: string }
+  | { recipient_domain: string }
+  | { project: string }
+  | { environment: Environment }
+  | { credential: string }
+  | { class: MessageClass }
+  | { size_above: number }
+  | { recipients_above: number }
+  | { time_of_day: { zone: string; from: string; until: string } }
+  | { weekday: { zone: string; days: Weekday[] } }
+  | { remaining_quota_below: { target: string; percent: number } }
+  | { health: { target: string; is: Account['health'] } }
+  | { latency_above: { target: string; millis: number } }
+  | { cost_above: { target: string; cost: Money } }
+export type PolicyDocument = {
+  rules: { name: string; when: RuleCondition; action: RuleAction }[]
+  default: RuleAction
+  pools: {
+    id: string
+    name: string
+    strategy: 'priority' | 'round_robin' | 'weighted_round_robin' | 'random' | 'weighted_random' | 'least_used' | 'least_active' | 'most_remaining_quota' | 'lowest_latency' | 'highest_success_rate' | 'cost_based' | 'free_tier_first' | 'adaptive'
+    members: { target: string; weight?: number | null; priority?: number | null; cost?: Money | null }[]
+    fallback?: { pool: string; on: string[] }[] | null
+  }[]
+  limits: { max_attempts: number; max_elapsed_seconds: number; cooldown_seconds: number }
+  sampling?: {
+    min_attempts?: number | null
+    window_seconds?: number | null
+    max_age_seconds?: number | null
+  } | null
+}
+export type RoutingPolicy = {
+  id: string
+  workspace_id: string
+  name: string
+  // For If-Match.
+  version: number
+  active_version: number
+  latest_version: number
+  bindings: { project_id: string; environment: Environment }[]
+}
+export type PolicyVersion = { version: number; created_by: string; created_at: string }
+export type StoredPolicy = { policy_id: string; version: number; document: PolicyDocument }
+export type PolicyDifference = { path: string; before: unknown; after: unknown }
+export type RouteStep = { account_id: string; pools: string[]; on: string[] | null }
+export type SimulatedRoute = {
+  // Positions among the recipients that are asked about.
+  recipients: number[]
+  policy_id: string | null
+  policy_version: number | null
+  rule: { index: number; name: string } | null
+  skipped_rules: {
+    index: number
+    name: string
+    because: { path: string; condition: string; reason: string }[]
+  }[]
+  route: 'send' | 'deny' | 'capture' | 'unavailable'
+  selected: RouteStep | null
+  fallbacks: RouteStep[]
+  retry_at: string | null
+  exclusions: { account_id: string; reasons: string[] }[]
+  scores: {
+    pool_id: string
+    strategy: string
+    members: { target: string; value: number | null; basis: string }[]
+  }[]
+  is_exploration: boolean
+}
+export type Simulation = { routes: SimulatedRoute[] }
+
+export type Period =
+  | { kind: 'second' | 'minute' | 'hour' | 'rolling_24_hours' }
+  | { kind: 'day'; zone: string; at: string }
+  | { kind: 'week'; zone: string; starts_on: Weekday; at: string }
+  | { kind: 'month'; zone: string; day: number; at: string }
+  | {
+      kind: 'custom'
+      zone: string
+      first: string
+      at: string
+      every: { days: number } | { months: number }
+    }
+  | { kind: 'sliding'; length: number }
+export type QuotaLimit = {
+  id: string
+  owner: {
+    kind: 'account' | 'provider' | 'quota_group' | 'workspace' | 'project' | 'credential'
+    id: string
+  }
+  purpose: 'cap' | 'free_allowance'
+  unit: 'messages' | 'recipients' | 'bytes'
+  cap: number
+  period: Period
+  version: number
+  // Others use it too: the next two and exhausted_at are null.
+  is_shared: boolean
+  consumed: number | null
+  reserved: number | null
+  remaining: number
+  next_reset_at: string
+  exhausted_at: string | null
+}
+export type LimitAdjustment = {
+  id: string
+  at: string
+  delta: number
+  source: string
+  reason: string
+  actor: string
+}
+export type LimitPeriod = { at: string; consumed: number; reserved: number }
+
+export type Suppression = {
+  id: string
+  workspace_id: string
+  project_id: string | null
+  address: string
+  reason: string
+  created_at: string
+  expires_at: string | null
+  sensitive: boolean
+}
+export type SuppressionImport = { added: number; already_present: number; invalid: number[] }

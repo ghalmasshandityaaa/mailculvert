@@ -15,6 +15,7 @@ use mailculvert_domain::{
     id::{EventId, ProjectId, RequestId, SessionId, UserId, WorkspaceId},
     permission::Grant,
     rules::Name,
+    state::InvalidTransition,
     time::Timestamp,
 };
 
@@ -43,6 +44,9 @@ pub enum Refusal {
     /// Nothing could send mail any more. The caller may acknowledge that and repeat the request.
     #[error("this is the last enabled account")]
     LastAccount,
+    /// The state of the resource does not allow it. The text names states only.
+    #[error(transparent)]
+    NotPossible(#[from] InvalidTransition),
 }
 
 impl From<ErrorCode> for Refusal {
