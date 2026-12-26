@@ -484,13 +484,16 @@ async fn settings_count_without_a_restart() {
     assert_eq!(changed.status(), 200);
     eventually("a new session with the new size", async || {
         let mut smtp = Smtp::start_tls(gateway.smtp, &certificate).await.ok()?;
-        let offer = smtp.ask("EHLO client.example").await.ok()?;
+        let offer = smtp.offers().await.ok()?;
         offer.contains("SIZE 70000").then_some(())
     })
     .await;
     // One that was open keeps what it was told.
-    let offer = old.ask("EHLO client.example").await.unwrap();
-    assert!(!offer.contains("SIZE 70000"), "{offer}");
+    let offer = old.offers().await.unwrap();
+    assert!(
+        offer.contains("SIZE") && !offer.contains("SIZE 70000"),
+        "{offer}"
+    );
     assert_eq!(
         api.get("/api/v1/session").await["time_zone"],
         "Asia/Jakarta"
@@ -499,7 +502,7 @@ async fn settings_count_without_a_restart() {
     gateway.terminate().await;
     let gateway = installation.start().await;
     let mut smtp = Smtp::start_tls(gateway.smtp, &certificate).await.unwrap();
-    let offer = smtp.ask("EHLO client.example").await.unwrap();
+    let offer = smtp.offers().await.unwrap();
     assert!(offer.contains("SIZE 70000"), "{offer}");
     installation.assert_no_secret_was_logged();
 }

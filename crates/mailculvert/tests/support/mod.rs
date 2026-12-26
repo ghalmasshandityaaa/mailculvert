@@ -529,21 +529,36 @@ type Lines<S> = tokio::io::BufReader<S>;
 
 pub struct Smtp(Lines<TlsStream<TcpStream>>);
 
-async fn ask<S: AsyncRead + AsyncWrite + Unpin>(
+/// All lines of the reply.
+async fn reply<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut Lines<S>,
     text: &str,
 ) -> std::io::Result<String> {
     stream.write_all(text.as_bytes()).await?;
     stream.flush().await?;
+    let mut reply = String::new();
     loop {
-        let mut line = String::new();
-        if stream.read_line(&mut line).await? == 0 {
+        let start = reply.len();
+        if stream.read_line(&mut reply).await? == 0 {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
-        if line.as_bytes().get(3) == Some(&b' ') {
-            return Ok(line);
+        if reply.as_bytes().get(start + 3) == Some(&b' ') {
+            return Ok(reply);
         }
     }
+}
+
+/// The last line of the reply.
+async fn ask<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut Lines<S>,
+    text: &str,
+) -> std::io::Result<String> {
+    let reply = reply(stream, text).await?;
+    Ok(reply
+        .split_inclusive('\n')
+        .next_back()
+        .unwrap_or_default()
+        .to_owned())
 }
 
 pub fn base64(data: &[u8]) -> String {
@@ -609,6 +624,11 @@ impl Smtp {
     /// The last line of the reply.
     pub async fn ask(&mut self, command: &str) -> std::io::Result<String> {
         ask(&mut self.0, &format!("{command}\r\n")).await
+    }
+
+    /// What the gateway offers, one extension in each line.
+    pub async fn offers(&mut self) -> std::io::Result<String> {
+        reply(&mut self.0, "EHLO client.example\r\n").await
     }
 
     pub async fn sign_in(&mut self, login: &Login) -> std::io::Result<()> {
