@@ -59,8 +59,8 @@ A refusal of this kind leaves the message to another account. Without one, it is
 ## Webhook setup
 
 - **Amazon SES**: publish events to an SNS topic, list the topic ARN in the account, and subscribe the webhook URL over HTTPS. The gateway confirms the subscription itself. Raw message delivery must stay off, because it removes the signature. Set the topic attribute `SignatureVersion` to `2`; version 1 uses SHA-1 and is accepted because it is still the default. A complaint can name every recipient at the complaining domain, not only the person who complained.
-- **Resend**: put the signing secret (`whsec_…`) of the webhook into the account.
-- **Brevo, Postmark, Mailjet, SMTP2GO**: these do not sign. Make up a long random webhook secret, put it into the account, and give the vendor the webhook URL that ends in it, or set it as the password of basic authentication (the user name is not checked) or as a bearer token. **The body itself is not authenticated**: whoever learns the secret can report anything, and a repeated call is only recognised by its event ID. Always use HTTPS.
+- **Resend**: create the webhook with the address, and then put its signing secret (`whsec_…`) into the account.
+- **Brevo, Postmark, Mailjet, SMTP2GO**: these do not sign. Make up a long random webhook secret, put it into the account, and give the vendor the event address of the account. That address holds a secret of its own, so the vendor does not have to send the webhook secret; it only turns the events on. **The body itself is not authenticated**: whoever learns the secret can report anything, and a repeated call is only recognised by its event ID. Always use HTTPS.
   - **Brevo** discards an event for good after a 5xx, and after any 4xx but 429, so the receiver stores the events before it answers. Leave batched webhooks off.
   - **Postmark**: switch `EnableSmtpApiErrorHooks` on for the server when the account uses SMTP, or late refusals stay unseen.
   - **Mailjet**: grouped events (version 2) and single ones are both read.

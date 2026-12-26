@@ -1,17 +1,17 @@
 # syntax=docker/dockerfile:1
-ARG NODE_VERSION=24
-ARG RUST_VERSION=1.100.0
+# Everything that ends up in a signed image is pinned by digest. Dependabot proposes newer ones.
 
-FROM --platform=$BUILDPLATFORM node:${NODE_VERSION}-trixie-slim AS web
+FROM --platform=$BUILDPLATFORM node:24-trixie-slim@sha256:fc3d17e5f2086c620cceb5410af6a7b1e44e6e3079865fbd991101784c896fe6 AS web
 WORKDIR /src/web
-RUN npm install --global pnpm@12.30.1
+ADD --checksum=sha256:a9b3e7fecaed8b0948da2739d81946ad9b01576b615970eef267e3e7f6432104 https://registry.npmjs.org/pnpm/-/pnpm-12.30.1.tgz /pnpm.tgz
+RUN npm install --global /pnpm.tgz
 COPY web/package.json web/pnpm-lock.yaml ./
 RUN --mount=type=cache,target=/pnpm-store pnpm install --frozen-lockfile --store-dir /pnpm-store
 COPY web/ ./
 RUN pnpm build
 
 # Always runs on the build machine's own architecture and cross-compiles, because emulation is far slower.
-FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-trixie AS build
+FROM --platform=$BUILDPLATFORM rust:1.100.0-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS build
 ARG TARGETARCH
 ARG BUILDARCH
 # Lower this on a machine with little memory: docker compose build --build-arg CARGO_BUILD_JOBS=2
@@ -37,7 +37,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # Named volumes take ownership and mode from these directories when they are first created.
 RUN install -d -m 0750 /out/volumes/data && install -d -m 0700 /out/volumes/keys
 
-FROM gcr.io/distroless/cc-debian13:nonroot
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 # Copies the parent: COPY takes over the mode of what is inside its source, not of the source itself.
 COPY --from=build --chown=65532:65532 /out/volumes/ /
 COPY --from=build /out/usr/local/bin/mailculvert /usr/local/bin/mailculvert

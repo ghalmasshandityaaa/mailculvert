@@ -24,6 +24,9 @@ All of these are on. They show incidents in the dashboard only, because no chann
 | Audit trail broken | the chain does not verify | critical | at once | 5 min |
 | Metrics gap | no metrics for 15 minutes | warning | at once | 5 min |
 | Budget reached | 100 % is spent | warning | at once | 1 h |
+| Backup missing | the latest backup failed, or the last good one is older than one and a half periods of the schedule | warning | at once | 5 min |
+
+There are no budgets yet, so that rule stays quiet. "Refused" is not known for a credential either: when a provider refuses the sign-in of an account, its breaker opens, and "Account unhealthy" tells of it.
 
 When the gateway cannot find something out, for example the queue length while the database is down, that opens nothing and resolves nothing.
 
@@ -68,7 +71,7 @@ A notice about delivery must not wait in the queue that it is about.
 - **Email through its own server** connects straight to an SMTP server that you name. It uses no queue, no account and no database.
 - **Email through the gateway** is convenient, but stops when the gateway cannot deliver.
 
-For every rule except connector trouble, a broken audit trail and a metrics gap:
+For every rule except connector trouble, a broken audit trail, a metrics gap and a missing backup:
 
 - If email through the gateway would be the only target, the rule **cannot be saved**.
 - If the dashboard is the only other target, the rule is saved and **flagged**, because the dashboard tells nobody who is not looking.

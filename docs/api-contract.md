@@ -4,7 +4,7 @@ This file fixes the conventions and the first slice so that the dashboard and `m
 
 ## Conventions
 
-- Two prefixes on one listener: `/api/v1` for management (session cookie or service account token) and `/v1` for mail submission (project API key). Turning REST submission off removes only the `/v1` submission routes.
+- Two prefixes on one listener: `/api/v1` for management (session cookie or service account token) and `/v1` for mail submission (project API key). While REST is not an input, `POST /v1/messages` and `POST /v1/messages/batch` answer 403 with code `input_disabled` to whoever holds a key. Everything else goes on, `GET /v1/messages/{id}` included.
 - JSON uses `snake_case`. Times are RFC 3339 UTC strings with microseconds. IDs are the prefixed strings from `architecture.md`. Money is `{ "micros": 100, "currency": "USD" }`.
 - Unknown request fields are rejected.
 - Lists return `{ "items": [...], "next_cursor": "..." | null }` and take `limit` (default 50, maximum 200) and `cursor`. Cursors are opaque and bound to the filter that produced them.
@@ -20,7 +20,12 @@ This file fixes the conventions and the first slice so that the dashboard and `m
 - Login sets `mc_session`: `HttpOnly`, `SameSite=Strict`, `Path=/`, and `Secure` when the request arrived over TLS or from a trusted proxy that says so.
 - A session ends after 1 hour without a request, after 12 hours, or when it is revoked. The browser keeps the cookie after that: it opens nothing, but it marks a browser that has signed in before, so that failed sign-ins of others cannot lock its user out.
 - Every request that changes state must carry `X-CSRF-Token`, taken from `GET /api/v1/session`, and pass an `Origin` check.
-- Issuing a credential and allowing an internal destination are sensitive actions. Sensitive actions need a verification newer than 10 minutes. Otherwise the reply is 403 with code `verification_required`, and the dashboard asks for it through `POST /api/v1/session/verify`.
+- Issuing or rotating a credential, allowing an internal destination, and every change to members, grants, roles, invitations, service accounts, security settings, identity providers and the own ways to sign in are sensitive actions. Sensitive actions need a verification newer than 10 minutes. Otherwise the reply is 403 with code `verification_required`, and the dashboard asks for it through `POST /api/v1/session/verify`.
+- A verification takes a password, a code or a passkey. For a member with a second factor, the password alone is not enough, and the second factor alone is.
+- At sign-in with a password, a wrong password, a missing or wrong second factor and too many guesses at one get the same 401 `authentication_failed`. Typed codes are limited for each person, not for each session; `POST /api/v1/session/verify` then answers 429. A passkey still works. The sign-in form always offers the field for a code.
+- `second_factor` in a session is null when nothing is missing. `enroll`: the instance or a workspace requires a second factor and the member has none; the rights there are withheld, and the member can set one up in this session. `verify`: the member has one and did not show it, for example after a sign-in through a provider; there are no rights until `POST /api/v1/session/verify`.
+- A service account sends `Authorization: Bearer mc_service_...` instead of a cookie. It needs neither `Origin` nor CSRF token. A request with both a cookie and a token gets 401. Routes marked "session" below, and `GET /api/v1/events`, are for members only and answer 403 to it.
+- An event stream ends when its session ends or the rights in it change. The browser connects again and gets `resync`.
 
 ## First slice
 
@@ -30,26 +35,28 @@ This file fixes the conventions and the first slice so that the dashboard and `m
 | `GET /readyz` | | 200 or 503 with `{ "ready", "live_traffic_ready", "checks": [{ "name", "status", "detail" }] }`. An unconfigured but healthy installation is `ready: true, live_traffic_ready: false` |
 | `GET /api/v1/setup` | | `{ "state": "needs_admin" \| "needs_account" \| "needs_credential" \| "needs_test" \| "complete" }`. Without a session only `needs_admin` or `complete` is revealed |
 | `POST /api/v1/setup/admin` | `{ code, email, display_name, password }` | 201 and a session; 409 when an administrator exists |
-| `POST /api/v1/session` | `{ email, password }` | 200 and a session, or 401 with one message for every cause |
-| `GET /api/v1/session` | | `{ user, csrf_token, verified_at, grants: [{ role, scope, permissions, expires_at }] }` |
-| `POST /api/v1/session/verify` | `{ password }` | 204 |
+| `POST /api/v1/session` | `{ email, password, code, passkey }`; the last two may be left out | 200 and a session, or 401 with one message for every cause |
+| `GET /api/v1/session` | | `{ user, csrf_token, verified_at, second_factor: "enroll" \| "verify" \| null, grants: [{ role, scope, permissions, expires_at }] }` |
+| `POST /api/v1/session/verify` | `{ password, code, passkey }`, at least one | 204 |
 | `DELETE /api/v1/session` | | 204 |
-| `GET /api/v1/projects` | | list of `{ id, workspace_id, name, environments }` |
+| `GET /api/v1/projects` | | list of Project |
 | `GET /api/v1/providers` | | capability manifests: `{ kind, name, transports, fields: [{ name, label, kind, required, secret, transport, options: [{ value, label }] }], capture_only, verification }` |
-| `GET /api/v1/accounts` | | list of Account |
+| `GET /api/v1/accounts` | | list of Account, with those that the instance shares with a workspace of the caller |
 | `POST /api/v1/accounts` | `{ provider, name, workspace_id, settings, secrets, senders, max_concurrency, allow_internal_destination }` | 201 Account in state `draft`. `allow_internal_destination: true` lets this account's exact host and port resolve to a private or loopback address; it needs `settings.manage` and is audited |
 | `POST /api/v1/accounts/{id}/test` | | `{ ok, steps: [{ name, status, detail, duration_ms }] }`. Sends no mail |
 | `PUT /api/v1/accounts/{id}/cost` | `If-Match`, `{ cost: Money \| null }` | Account. The price that routing by cost compares |
 | `POST /api/v1/accounts/{id}/state` | `{ state, acknowledge_last_account }` | Account; 409 with code `last_account` until acknowledged |
 | `GET /api/v1/credentials` | | list of Credential without secrets |
 | `POST /api/v1/credentials` | `{ project_id, environment, kind, name, allowed_senders, allowed_classes, allowed_networks, delivery_mode, expires_at }` | 201 `{ credential, username, secret, smtp_endpoint: { host, starttls_port, tls_port } \| null }`. The secret appears only here. The endpoint comes from the public host and port settings, because Docker may map ports differently |
+| `POST /api/v1/credentials/{id}/rotate` | `{ overlap_seconds }`, at most 30 days | the same as for a new one, with the same ID, rules and limits. The secret so far works until `previous_expires_at`. A credential rotated again during the overlap loses the oldest secret at once |
+| `GET /api/v1/credentials/expiring` | `within_days` from 1 to 366, 30 by default | list of `{ kind, id, name, scope, expires_at }`, soonest first, with service account tokens for a caller who also holds `member.manage` |
 | `DELETE /api/v1/credentials/{id}` | | 204 |
 | `POST /api/v1/messages/test` | `{ project_id, environment, account_id, from, to }` | 202 `{ submission_id, message_id }` |
-| `GET /api/v1/messages` | filters: `state`, `class`, `account_id`, `from`, `to`, `q`, `recipient` | list of MessageSummary |
+| `GET /api/v1/messages` | filters: `state`, `class`, `account_id`, `outcome` (of an attempt, through `account_id` if given), `attempt_from` and `attempt_to` (when that attempt began; 422 without `account_id` or `outcome`), `domain` (of a recipient, complete), `from`, `to`, `q` (a complete message, submission, request, SMTP session or upstream ID), `recipient` (a complete address, found through its keyed hash) | list of MessageSummary |
 | `GET /api/v1/messages/{id}` | | Message with recipients |
 | `GET /api/v1/messages/{id}/timeline` | | list of TimelineEvent, oldest first. `bookkeeping=true` adds internal steps, such as a worker taking the job |
 | `GET /api/v1/messages/{id}/attempts` | | list of Attempt with the routing decision |
-| `GET /api/v1/events` | `Last-Event-ID` | Server-sent events, filtered by the caller's scope: `message.changed`, `queue.changed`, `account.changed`, `resync` |
+| `GET /api/v1/events` | `Last-Event-ID` | Server-sent events, filtered by the caller's scope: `message.changed`, `queue.changed`, `account.changed`, `log.changed`, `inputs.changed`, `incident.changed`, `resync` |
 
 ```ts
 type Account = {
@@ -57,10 +64,15 @@ type Account = {
   state: 'draft' | 'tested' | 'enabled' | 'draining' | 'disabled'
   health: 'healthy' | 'degraded' | 'unhealthy'; breaker: 'closed' | 'open' | 'half_open'
   settings: Record<string, unknown>; secrets_set: string[]
-  senders: { pattern: string; verified_at: string | null }[]
+  senders: { pattern: string; verified_at: string | null; workspace_ids: string[] | null }[]
   max_concurrency: number; cost: { micros: number; currency: string } | null
   capture_only: boolean; version: number
-  blocked_reasons: string[]
+  blocked_reasons: string[]; details_hidden: boolean
+}
+type Project = {
+  id: string; workspace_id: string; name: string
+  environments: ('development' | 'staging' | 'production')[]
+  archived_at: string | null; version: number
 }
 type MessageSummary = {
   id: string; submission_id: string; parent_message_id: string | null
@@ -93,6 +105,79 @@ Addresses are masked (`j***@example.com`) and `sensitive: false` is set on the r
 
 `summary` tells an operator what happened, with the name of the account, and may change its wording. `kind` is stable. A summary says "accepted by" and never "delivered", unless an event of the provider proved the delivery.
 
+## Identity
+
+Without a session:
+
+| Method and path | Request | Response |
+|---|---|---|
+| `GET /api/v1/session/options` | | `{ password, passkeys, identity_providers: [{ id, name }] }`: what the sign-in page offers |
+| `POST /api/v1/session/passkey/challenge` | | `{ challenge, options }`. `options` goes to `navigator.credentials.get`, with base64url for every binary value |
+| `POST /api/v1/session/passkey` | `{ challenge, credential }` | 200 and a session. Counts as two factors |
+| `POST /api/v1/session/oidc` | `{ identity_provider_id, invitation }` | `{ authorization_url }` and the cookie `mc_flow`, which binds the answer to this browser for 10 minutes |
+| `POST /api/v1/session/oidc/complete` | `{ identity_provider_id, state, code, iss }` | 200 and a session |
+| `POST /api/v1/invitations/accept` | `{ token, display_name, password }` | 201 and a session. 409 when the address has an account: that member signs in and joins |
+| `POST /api/v1/recovery` | `{ code, display_name, password }` | 201 and a session. The code comes from `mailculvert recover-admin` on the host; no request can create one |
+
+The dashboard has these pages for links and redirects: `/invitation#<token>`, `/recovery`, and `/sign-in/oidc/{identity_provider_id}`, to which that provider returns with `state`, `code` and possibly `iss` in the query. The page sends all four on with `POST`: to `session/oidc/complete`, or to `session/identities/complete` when the member started from the own account.
+
+For the own account, with a session:
+
+| Method and path | Request | Response |
+|---|---|---|
+| `POST /api/v1/session/password` | `{ current_password, new_password }` | 204. Ends the other sessions |
+| `GET /api/v1/session/factors` | | Factors |
+| `POST /api/v1/session/totp` | | `{ challenge, secret, url }`. Nothing is stored yet |
+| `POST /api/v1/session/totp/confirm` | `{ challenge, code }` | `{ recovery_codes }`: ten with the first second factor, else null |
+| `DELETE /api/v1/session/totp` | | 204 |
+| `POST /api/v1/session/passkeys/challenge` | | `{ challenge, options }` for `navigator.credentials.create` |
+| `POST /api/v1/session/passkeys` | `{ name, passkey: { challenge, credential } }` | 201 `{ recovery_codes }` |
+| `DELETE /api/v1/session/passkeys/{id}` | | 204; 409 when it is the last way in |
+| `POST /api/v1/session/recovery-codes` | | `{ recovery_codes }`. The set before stops working |
+| `GET /api/v1/sessions` | | list of OpenSession |
+| `DELETE /api/v1/sessions/{id}`, `DELETE /api/v1/sessions` | | 204. Without an ID: all but this one |
+| `GET /api/v1/session/history` | | list of SignInEvent, newest first, also failed ones |
+| `GET /api/v1/session/identities` | | list of IdentityLink |
+| `POST /api/v1/session/identities` | `{ identity_provider_id }` | `{ authorization_url }`, as for a sign-in |
+| `POST /api/v1/session/identities/complete` | `{ identity_provider_id, state, code, iss }` | 204; 409 when somebody else has that identity |
+| `DELETE /api/v1/session/identities/{id}` | | 204; 409 when it is the last way in |
+| `POST /api/v1/invitations/join` | `{ token }` | 204. For somebody who has an account with the invited address |
+
+Management:
+
+| Method and path | Permission | Request | Response |
+|---|---|---|---|
+| `GET /api/v1/members` | `member.manage` | scope | list of Member with the grants that the caller manages |
+| `GET /api/v1/members/{id}` | `member.manage` | | Member |
+| `GET /api/v1/members/{id}/permissions` | `member.manage` | scope | list of `{ permission, grant_id }`: what the member may do there, and why |
+| `POST /api/v1/members/{id}/state` | `member.manage` on the instance | `{ disabled }` | 204. Disabling ends the sessions |
+| `DELETE /api/v1/members/{id}` | `member.manage` | scope | 204. Takes every grant in that scope. An account without any grant left is removed |
+| `POST /api/v1/grants` | `member.manage` | `{ principal_id, role, workspace_id, project_id, environment, expires_at }` | 201 Grant |
+| `PUT /api/v1/grants/{id}` | `member.manage` | `{ expires_at }` | Grant |
+| `DELETE /api/v1/grants/{id}` | `member.manage` | | 204 |
+| `GET /api/v1/roles` | `member.manage` | `workspace_id` | list of CustomRole |
+| `POST /api/v1/roles` | `role.manage` | `{ workspace_id, name, permissions }` | 201 CustomRole |
+| `PUT /api/v1/roles/{id}` | `role.manage` | `If-Match`, `{ name, permissions }` | CustomRole |
+| `DELETE /api/v1/roles/{id}` | `role.manage` | | 204; 409 while it is in use |
+| `GET /api/v1/invitations` | `member.manage` | scope | list of open Invitations |
+| `POST /api/v1/invitations` | `member.manage` | `{ email, role, workspace_id, project_id, environment, grant_expires_at }` | 201 `{ invitation, link }`. The link appears only here and works for seven days |
+| `DELETE /api/v1/invitations/{id}` | `member.manage` | | 204 |
+| `GET`, `PUT /api/v1/workspaces/{id}/security` | `member.manage` | `{ require_second_factor }` | the same |
+| `GET`, `PUT /api/v1/security` | `settings.manage` | `If-Match`, `{ require_second_factor, password_sign_in }` | Security |
+| `GET`, `POST /api/v1/identity-providers` | `settings.manage` | `{ name, issuer, client_id, client_secret, groups_claim, domains, rules, satisfies_second_factor, allow_internal_destination, enabled }` | IdentityProvider without the secret. |
+| `GET`, `PUT`, `DELETE /api/v1/identity-providers/{id}` | `settings.manage` | `If-Match` for `PUT` | IdentityProvider |
+| `GET /api/v1/service-accounts` | `member.manage` | `workspace_id` | list of ServiceAccount |
+| `POST /api/v1/service-accounts` | `member.manage` | `{ workspace_id, name }` | 201 ServiceAccount, without any right until it gets a grant |
+| `GET`, `DELETE /api/v1/service-accounts/{id}` | `member.manage` | | ServiceAccount |
+| `GET /api/v1/service-accounts/{id}/permissions` | `member.manage` | scope | as for a member |
+| `POST /api/v1/service-accounts/{id}/state` | `member.manage` | `{ disabled }` | 204 |
+| `POST /api/v1/service-accounts/{id}/tokens` | `member.manage` | `{ name, allowed_networks, expires_at }`, at most 366 days | 201 `{ token, secret }`. The secret appears only here |
+| `DELETE /api/v1/service-accounts/{id}/tokens/{token}` | `member.manage` | | 204 |
+
+- `scope` is `workspace_id`, `project_id` and `environment`; without any of them, everything that the caller manages.
+- Nobody gives a permission they lack, or for longer than they have it: 403 `permission_denied`. The same holds for changing somebody who holds more than the caller.
+- What would leave the instance without a super administrator who can sign in gets 409 `last_administrator`.
+
 ## Operations
 
 Limits, policies and accounts need `If-Match` where the table says so; without it the answer is 422. Every `reason` is required, is kept in the audit trail and must not contain an address.
@@ -120,7 +205,7 @@ Limits, policies and accounts need `If-Match` where the table says so; without i
 | `GET /api/v1/policies/{id}/difference` | `route.read` | `from`, `to` | list of `{ path, before, after }` |
 | `POST /api/v1/policies/{id}/activate` | `route.manage` | `If-Match`, `{ version }` | RoutingPolicy |
 | `POST /api/v1/policies/{id}/bind` | `route.manage` | `{ project_id, environment }` | RoutingPolicy |
-| `POST /api/v1/routing/simulate` | `route.read` | `{ message_id }` or `{ project_id, environment, message }`, with `policy_id` and `policy_version`, or `draft`, or neither | Simulation. `message_id` also needs `message.read` |
+| `POST /api/v1/routing/simulate` | `route.read` | `{ message_id }` or `{ project_id, environment, message }`, with `policy_id` and `policy_version`, or `draft`, or neither | Simulation. `message_id` also needs `message.read`. `message.from` is the address in the `From` field, by default the `sender`; the null sender needs it |
 | `GET /api/v1/limits` | `quota.read` | scope | list of QuotaLimit with its use |
 | `POST /api/v1/limits` | `quota.manage` | `{ owner: { kind, id }, purpose, unit, cap, period }` | 201 QuotaLimit |
 | `GET /api/v1/limits/{id}` | `quota.read` | | QuotaLimit |
@@ -138,6 +223,189 @@ The types, the policy document and the period of a limit are in `web/openapi.jso
 
 `version` of a RoutingPolicy is what `If-Match` takes. It is not the number of the active document, which is `active_version`.
 
+## Workspaces, projects and shared accounts
+
+| Method and path | Permission | Request | Response |
+|---|---|---|---|
+| `GET /api/v1/workspaces` | any grant there | | list of `{ id, name, archived_at, version }` |
+| `POST /api/v1/workspaces` | `settings.manage` | `{ name }` | 201 Workspace |
+| `PUT /api/v1/workspaces/{id}` | `project.manage` on the workspace | `If-Match`, `{ name }` | Workspace |
+| `POST /api/v1/workspaces/{id}/archive`, `/unarchive` | `settings.manage` | as for a project | Workspace |
+| `POST /api/v1/projects` | `project.manage` on the workspace | `{ workspace_id, name, environments }` | 201 Project |
+| `PUT /api/v1/projects/{id}` | `project.manage` | `If-Match`, `{ name, environments }` | Project. 409 when an environment is left out that still has a working credential, an enabled source or waiting mail |
+| `POST /api/v1/projects/{id}/archive` | `project.manage` | `{ waiting_mail: "send" \| "cancel", acknowledge_last_project }` | Project. 409 `last_project` until acknowledged when it is the last one in use of its workspace; 409 when nothing enabled would be left to take mail |
+| `POST /api/v1/projects/{id}/unarchive` | `project.manage` | | Project. 409 while waiting mail is still being cancelled, or while the workspace is archived |
+| `PUT /api/v1/accounts/{id}` | `provider.manage` | `If-Match`, `{ name, settings, secrets, senders, sender_access, max_concurrency, allow_internal_destination }` | Account |
+| `DELETE /api/v1/accounts/{id}` | `provider.manage` | `If-Match` | `{ outcome: "deleted" \| "archived" }`. 409 while it is enabled or draining, or while a policy names it |
+| `GET /api/v1/accounts/{id}/access` | `provider.manage` on the instance | | `{ everybody, workspace_ids, senders: [{ pattern, workspace_ids }], version }`. 409 for the account of a workspace |
+| `PUT /api/v1/accounts/{id}/access` | `provider.manage` on the instance | `If-Match` of the account, `{ everybody, workspace_ids, senders, acknowledge_last_account }` | the same. 409 `last_account` until acknowledged when a workspace is left without an enabled account |
+| `GET /api/v1/quota-groups` | `quota.read` on the instance | | list of `{ id, provider, name, account_ids, version }` |
+| `POST /api/v1/quota-groups` | `quota.manage` on the instance | `{ provider, name, account_ids }` | 201 QuotaGroup. 409 for an account of another provider or in another group |
+| `PUT /api/v1/quota-groups/{id}` | `quota.manage` on the instance | `If-Match`, `{ name, account_ids }` | QuotaGroup |
+| `DELETE /api/v1/quota-groups/{id}` | `quota.manage` on the instance | `If-Match` | 204. Its limits are deleted too |
+
+**Archived projects.** From the answer on, nothing new is accepted. Its credentials get 401 or SMTP 535, a session that is still open gets `permission_denied`, its sources are shown as paused and take nothing, and its messages cannot be replayed. `cancel` cancels what no provider has yet. An unknown outcome waits for its resolution as always. History, limits and audit trail stay readable. Bringing the project back turns the same credentials and sources on again. Archiving a workspace does this for all its projects; those that were archived by themselves stay archived when it comes back.
+
+**Editing an account.** `PUT` replaces everything but the provider. A secret that is not named stays, and an empty text removes it.
+
+- When `transport`, `host`, `port`, `server`, `region`, `endpoint` or `tenant` changes, every stored secret but `webhook_secret` has to be entered again. Otherwise the answer is 422 with the path `secrets.<name>`: a stored password never goes to a new server.
+- An account that is enabled or draining is tested with the new settings or secrets inside the request, and sends with the old ones meanwhile. If the test fails, the answer is 422 `account_test_failed` and nothing has changed. If it passes, the next attempt uses the new ones.
+- A tested account becomes a draft again and needs a new test. Name, senders and concurrency alone need none.
+- An account that never sent is deleted. One that did is archived: it leaves every list, loses its secrets and its place in a group, and keeps its name in the history.
+
+**Shared accounts.** An account with `workspace_id: null` belongs to the instance. `everybody` offers it to all workspaces, later ones included; otherwise only those in `workspace_ids` may use it, and an empty list means nobody. A workspace without access gets the answers it would get if there were no such account. Access is checked again in the transaction that begins an attempt.
+
+Each sender of a shared account names the workspaces that may use it. While only one workspace may use the account, its new senders belong to that one. Otherwise they belong to nobody until somebody chooses. `sender_access` of an edit and `senders` of an access change are lists of `{ pattern, workspace_ids }`; a sender that they do not name keeps its workspaces, less those that lost the account. This holds for routing, the simulator, test messages, sources and alert mail. A sender of another workspace gives the same answer as one that is not on the account.
+
+A member who only uses a shared account sees it with `details_hidden: true`: no settings, secrets or price, and only the senders of the own workspaces. What is left of its limits is in `GET /api/v1/limits`, without who else used it.
+
+**Quota groups.** The accounts of one organization at a provider share the limits of their group, on top of their own. A limit is made with `POST /api/v1/limits` and the owner `{ kind: "quota_group", id }`. An attempt reserves from all of them or from none.
+
+## Storage, backups and keys
+
+All of these need a role on the whole instance. Whatever moves data, or changes keys, also needs a recent verification. `docs/storage.md` and `docs/backup.md` explain the operations.
+
+| Method and path | Permission | Request | Response |
+|---|---|---|---|
+| `GET /api/v1/storage` | `storage.manage` | | Storage: the database in use, and its moves, newest first |
+| `POST /api/v1/storage/check` | `storage.manage` | `{ target }` | AccountTest with the steps `connection`, `content`, `version`, `character_set`, `clock`, `max_allowed_packet` and `permissions`, as far as they apply |
+| `POST /api/v1/storage/moves` | `storage.manage` | `{ target }` | 202 `{ id }`; 409 while another move runs; 422 when the check fails |
+| `POST /api/v1/storage/moves/{id}/switch` | `storage.manage` | | 202. The pause begins as soon as the copy is ready |
+| `POST /api/v1/storage/moves/{id}/cancel` | `storage.manage` | | 202; 409 after the switch |
+| `DELETE /api/v1/storage/moves/{id}/source` | `storage.manage` | | 204. Deletes the data in the database that the move left |
+| `GET /api/v1/backups` | `backup.manage` | | Backups: files, settings, `last_done_at`, `failed`, `overdue` |
+| `POST /api/v1/backups` | `backup.manage` | | 202 `{ id }` |
+| `PUT /api/v1/backups/settings` | `backup.manage` | `If-Match`, `{ every_hours, keep }` | Backups |
+| `GET /api/v1/restoration` | `backup.manage` | | Restoration; 404 when the installation was never restored |
+| `POST /api/v1/restoration/decide` | `backup.manage` | `{ decision: "release" \| "cancel", acknowledge_duplicate_risk, reason }` | `{ messages }`; 422 for `release` without `acknowledge_duplicate_risk: true` |
+| `POST /api/v1/restoration/quotas` | `backup.manage` | `{ reason }` | `{ limits }`: how many had their current window marked as used |
+| `GET /api/v1/keys` | `key.manage` | | Keys: versions, their use, and what is left to wrap |
+| `POST /api/v1/keys` | `key.manage` | | 201 `{ version }`, which is not used yet |
+| `POST /api/v1/keys/{version}/activate` | `key.manage` | | 202; 409 until every running gateway has the version |
+| `POST /api/v1/keys/{version}/retire` | `key.manage` | | 204; 409 with the reason in `detail` |
+
+A `target` is `{ kind: "server", engine, host, port, database, username, password, tls, allow_internal_destination, certificate_authorities }`, `{ kind: "sqlite" }`, or `{ kind: "previous", move_id }` for the database that a move left. The password is stored encrypted and never returned. After new mail, going back is a move in the other direction and never a switch back; the interface says so where it offers `previous`.
+
+When the data moves, the gateway starts again in the same process: open connections end, and the listeners stay open.
+
+## Inputs
+
+SMTP, REST and any number of sources are the inputs. One version covers all of them, so two people cannot turn off the last two at once.
+
+| Method and path | Permission | Request | Response |
+|---|---|---|---|
+| `GET /api/v1/source-kinds` | `provider.read` | | list of SourceKind: the form of each kind |
+| `GET /api/v1/inputs` | `provider.read` | | Inputs: both switches, and the sources of the caller's scopes with status, health and lag |
+| `PATCH /api/v1/inputs` | `source.manage` | `If-Match`, `{ changes }`, 1 to 50 | Inputs. 422 lists every problem of every change; 409 `last_input` when nothing enabled would be left |
+| `POST /api/v1/sources/{id}/test` | `source.manage` | | AccountTest. Takes no message |
+| `GET /api/v1/quarantine` | `message.read` | scope, `source_id` | list of QuarantinedMessage, newest first, for 30 days: reason and size, nothing of the message |
+| `POST /v1/sources/{id}/messages` | signature | `webhook-id`, `webhook-timestamp`, `webhook-signature` | 200 once stored. 401 for every wrong signature and for a source that does not exist, 413, 422 with the reason as code, 503 to try again |
+
+A change is one of these; all are made or none, and only the result counts:
+
+- `{ action: "smtp" | "rest", enabled }`, which needs `settings.manage`
+- `{ action: "create", project_id, environment, enabled, source }`
+- `{ action: "edit", id, source }`
+- `{ action: "enable", id, enabled }`, `{ action: "remove", id }`
+- `{ action: "pause", id, paused }`, for maintenance. A paused source takes nothing and still counts as an enabled input
+
+`source` is `{ kind, name, settings, secrets, senders, null_sender, classes, max_size, max_recipients, concurrency, prefetch, rate_per_second, allow_internal_destination }`. A host in the own network and a kind that reads a local file need `settings.manage` and a recent verification.
+
+`prefetch` is an upper limit: the gateway takes fewer messages at once when large ones could fill its memory. A message above twice `max_size` and 1 MiB is refused with `message_too_large` before it is read. Two sources of one workspace cannot read the same place, which is 422 `same_place`.
+
+In `secrets`, of a source and of an alert channel, a text sets the secret of that name and `null` removes the stored one. A stored one that is not named stays while the settings do. When the settings change, each stored one must be named, or the answer is 422 with its path and the code `secret_required`: a password never follows a source to another server, and none is dropped in silence.
+
+A change takes effect within seconds and without a restart. SMTP stops listening, and a session may finish the message that it is receiving, for up to 20 seconds. A disabled source gives back what is not stored yet. What a source has delivered is still sent after it was disabled, but not after it was removed, or once its allowed senders do not include the sender any more.
+
+## Provider events
+
+| Method and path | Permission | Request | Response |
+|---|---|---|---|
+| `POST /webhooks/{account}/{secret}` | the path, and the provider's signature | at most 1 MiB, as the provider sends it | 200 once the events are stored; 404 for every refusal, 429, 503 to try again |
+| `GET /api/v1/accounts/{id}/events` | `provider.manage` | | AccountEvents: the address to enter at the provider, whether calls can be checked, the last event, and calls refused since the start |
+| `POST /api/v1/accounts/{id}/events/renew` | `provider.manage` | | AccountEvents with a new address. The old one stops working at once |
+| `PUT /api/v1/accounts/{id}/events` | `provider.manage` | `If-Match`, `{ webhook_secret, sns_topics }`. What is left out stays, and an empty text removes it | AccountEvents |
+
+The secret in the address is made with the account and checked before the body is read. A wrong account, path, signature, time or body gives the same 404; the log says which it was. Calls are limited per account and source, and many refusals from one source stop only that source at that account. Providers often show their signing secret only after they know the address, which is why it can be set later. `Account.events` says in every list whether events are set up.
+
+## Overview, search and content
+
+| Method and path | Permission | Request | Response |
+|---|---|---|---|
+| `GET /api/v1/overview` | `message.read` | scope, `from`, `to`: the last day, and at most 400 days | Overview |
+| `GET /api/v1/problems` | any | | list of KnownProblem: `metrics_unavailable`, `metrics_lost` (`metrics.read`), `audit_chain_broken` (`audit.read` on the instance) |
+| `GET /api/v1/messages/{id}/content` | `message.read_sensitive` | | MessageContent: headers, text, harmless HTML, attachments by name and size. Audited; 409 when the content is not kept any more |
+| `GET /api/v1/messages/{id}/source` | `message.read_sensitive` | | the message as a file. Audited |
+| `GET /api/v1/session/filters` | session | | list of SavedFilter of this person |
+| `POST /api/v1/session/filters` | session | `{ name, filter }`, with parameters of `GET /api/v1/messages` | 201 `{ id }`; at most 50, stored encrypted |
+| `DELETE /api/v1/session/filters/{id}` | session | | 204 |
+| `GET /api/v1/domains` | `provider.read` | `workspace_id` | list of SendingDomain with the last report and its age |
+| `POST /api/v1/domains/diagnose` | `provider.read` | `{ workspace_id, domain, selectors }` | SendingDomain; 404 for a domain that no account of the owner sends for; ten times in ten minutes per person |
+
+- `messages` counts the messages accepted in the period, each once, by its state now. `provider_accepted` is not delivery. `messages_before` is the period of the same length right before.
+- An entry of `account_troubles` leads to its messages through `account_id` and `outcome` of `GET /api/v1/messages`. It counts by the time of the attempt, so `attempt_from` and `attempt_to` with the `from` and `to` of `messages` list exactly those.
+- The HTML is parsed as a browser does and keeps only listed tags and attributes. Its first 128 KiB are shown, and `truncated` says that there was more. It has no script, style, form, link target or picture source. Show it only as `srcdoc` of a frame with an empty `sandbox` attribute.
+
+## Metrics
+
+`docs/metrics.md` defines the measures. The caller's scopes decide which numbers count.
+
+| Method and path | Permission | Request | Response |
+|---|---|---|---|
+| `GET /api/v1/metrics` | `metrics.read` | scope, `measure`, `from`, `to`, `step`, `time_zone`, `class`, `ingress`, `provider`, `account_id`, `outcome`, `group_by`, `compare`, `top`, `lowest`, `min_sample` | MetricAnswer |
+| `GET /api/v1/metrics/anomaly` | `metrics.read` | the same; the hour of `to`, and only for counts | MetricAnomaly |
+| `GET /api/v1/metrics/cost` | `metrics.read` | the same without `measure`, `reference_account_id` | CostEstimate. Prices only of accounts that the caller may see |
+| `GET /api/v1/metrics/export` | `metrics.read` and `export.create` | the same, `format`: `csv` or `json` | a file. Audited |
+| `GET /api/v1/metrics/runtime` | `metrics.read` on the instance | | list of RuntimeReading |
+| `GET /api/v1/metrics/database` | `storage.manage` | | MetricsDatabase: its problem, what waits, and the last move since the start |
+| `POST /api/v1/metrics/database/check` | `storage.manage` | `{ target }` | 204; 422 with the reason |
+| `POST /api/v1/metrics/database/move` | `storage.manage` | `{ target }` | 202 |
+| `POST /api/v1/metrics/database/start-over` | `storage.manage` | `{ target }` | 204; 409 while the database in use works |
+
+- `folded` says that some mail is counted under `other`, because there were too many distinct values.
+- `step` is `whole`, `day`, `week`, `month`, or minutes and hours such as `5m` and `1h`. `compare` is `previous`, `day_before` or `week_before`. Several values are separated by commas.
+- 503 means that the metrics database does not answer. That is not zero, and mail and readiness do not depend on it.
+- What is left of quotas is under `GET /api/v1/limits`, which also has the forecast.
+- `target` is that of a storage move without `previous`. `{ kind: "sqlite" }` is a new file in the data directory. The three changes need a recent verification.
+
+## Audit trail and log
+
+| Method and path | Permission | Request | Response |
+|---|---|---|---|
+| `GET /api/v1/audit` | `audit.read` | scope, `from`, `to`, `actor`, `action` (or its beginning up to a dot), `resource` | list of AuditEntry, newest first |
+| `GET /api/v1/audit/export` | `audit.read` and `export.create` | the same | one JSON list as a file. The export is an entry itself |
+| `GET /api/v1/audit/chain` | `audit.read` on the instance | | AuditChainCheck: the last result; 404 before the first |
+| `POST /api/v1/audit/chain` | `audit.read` on the instance | | AuditChainCheck, checked now. It is also done every six hours |
+| `GET /api/v1/logs` | `settings.manage` on the instance | `level`, `event` (or its beginning up to a dot) | RecentLogs: the latest 5000 events of this process, and how many were dropped |
+
+`log.changed` in the event stream says that the log has new events, at most once in a second. The request for the log itself is not among them.
+
+## Alerts and incidents
+
+`docs/alerts.md` explains rules, channels and maintenance windows.
+
+| Method and path | Permission | Request | Response |
+|---|---|---|---|
+| `GET /api/v1/alert-channel-kinds` | `alert.manage` | | list of AlertChannelKind: the form of each kind |
+| `GET /api/v1/alerts` | `alert.manage` | | Alerting: rules, channels and windows of the caller's scopes, and `concerns` about them |
+| `PATCH /api/v1/alerts` | `alert.manage` | `If-Match`, `{ changes }`, 1 to 50 | Alerting. 422 `only_through_gateway` for a delivery rule that nothing but the gateway's own mail would tell of; 409 `channel_in_use` for a channel that rules use, with their names in `detail` |
+| `POST /api/v1/alert-channels/{id}/test` | `alert.manage` | `{ address }`, for email channels only | `{ arrived, trouble }` |
+| `GET /api/v1/incidents` | any | `state`, `severity` | list of Incident, newest first |
+| `GET /api/v1/incidents/{id}` | any | | IncidentReport: the incident, its history, and for alert managers what became of its notices |
+| `POST /api/v1/incidents/{id}/acknowledge` | `incident.acknowledge` | `{ reason }`, may be left out | 204. Stops reminders and escalation. 409 when it is not open |
+| `POST /api/v1/incidents/{id}/close` | `incident.acknowledge` | `{ reason }`, may be left out | 204; 409 when it is resolved |
+| `GET /api/v1/notices` | any | | list of InAppNotice, newest first |
+
+- A change has the action `put_rule`, `put_channel`, `put_window`, `remove_rule`, `remove_channel` or `remove_window`. `put` adds, or replaces what has the same `id`; the client may make a new ID itself, so that a rule can name a channel of the same request.
+- `any` means a session or a service account. An incident is visible to whoever may read its subject: `provider.read` for an account, `message.read` for a queue, `quota.read` for a limit, `route.read` for an environment, `metrics.read` for the rest. Trouble with an account that the instance shares is visible in the workspaces that use it, without its name.
+- A contact's address is shown to those who manage the rule, since they enter it. Addresses of members are always masked.
+
 ## Submission
 
 `POST /v1/messages` takes structured JSON, or raw MIME as `message/rfc822` with the envelope in `X-Envelope-From` and `X-Envelope-To`. `POST /v1/messages/batch` takes up to 100 structured messages and reports a result for each. `GET /v1/messages/{id}` returns status to the project that submitted it. `Idempotency-Key` is accepted with or without the quotes of the draft standard. For a batch it covers each message by its position, so a repeated batch returns the first IDs of what was accepted. Raw MIME takes `class`, `send_at` and `expires_at` as query parameters, and follows the header and line rules of SMTP. The class defaults to the only one of the key, or to `transactional`. The delivery mode comes from the key. Durable mode returns 202; synchronous mode returns 200 only when the provider accepted every recipient, and 207 with a result for each recipient otherwise.
+
+**Who a message is from.** Every address in the `From` and `Sender` fields must be an allowed sender of the key, just like the envelope sender. The same holds for SMTP and for sources, and in structured messages for `from`. An address that is spelled out in the display name counts as well, so `"customer@example.org via Shop" <shop@example.com>` needs both. Otherwise the answer is 403 `from_not_authorized`, or SMTP `550 5.7.1`. A field that mail programs could read in different ways is 422 `message_malformed`, in a structured message 422 `validation_failed`.
+
+A service that sends with a bounce address of its own, such as `bounces@mail.example.com` for mail from `shop@example.com`, needs both addresses in two places: in `allowed_senders` of its key, credential or source, and in the senders of the account. `@example.com` does not cover `mail.example.com`. With the null sender `<>`, the `From` address is still needed in both.
+
+SMTP and REST check the key again when the message is stored. If it was revoked or restricted since the sign-in, the answer is `permission_denied`, 403 or SMTP 550.

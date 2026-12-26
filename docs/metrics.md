@@ -182,3 +182,7 @@ The critical store holds the ID of the active metrics database and the last batc
 Until step 4 the old database is active and complete, so a failure or crash at any point needs no repair: repeat the move. A move that died stops holding the consumer after 2 minutes. No step touches quota, queue or messages. The settings of the new database must be stored before step 4.
 
 If the active database is lost for good, `Metrics::start_over` makes an empty one active. Its numbers begin with the oldest event that is still in the outbox.
+
+In the running gateway the database is `metrics.db` in the data directory, or the one that `metrics_database_url` names. A move in the dashboard goes before both: where the new database is gets stored, encrypted, before it becomes the active one. The old one is left as it is. A SQLite file that a move makes is called `metrics-<random>.db`.
+
+A missing file is never made again by itself, because an empty database would look like no mail. The gateway notices within a few seconds that the file in use is gone, names the problem `metrics_lost`, and goes on sending. Events wait in the critical store up to the limit in the section on storage. Put the file back, or start over.
