@@ -84,8 +84,13 @@ impl Shared {
 
     /// How many messages the source may be asked for in one go: its prefetch, or what the memory allows.
     pub fn at_once(&self, record: &SourceRecord) -> usize {
+        self.at_once_of(record, self.limit(record))
+    }
+
+    /// The same for a source that may send messages of up to `size` bytes.
+    pub fn at_once_of(&self, record: &SourceRecord, size: u64) -> usize {
         let sources = self.sources.load(Ordering::Relaxed);
-        let allowed = self.memory.at_once(sources, self.limit(record));
+        let allowed = self.memory.at_once(sources, size);
         allowed.min(record.prefetch as usize)
     }
 

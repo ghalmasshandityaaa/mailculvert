@@ -181,6 +181,8 @@ impl Backend {
         use testcontainers::{ImageExt as _, runners::AsyncRunner as _};
         let container = testcontainers_modules::postgres::Postgres::default()
             .with_tag("18")
+            // Several cases run at a time, each with pools of its own.
+            .with_cmd(["-c", "fsync=off", "-c", "max_connections=400"])
             .start()
             .await
             .unwrap();
@@ -207,6 +209,7 @@ impl Backend {
                 "--innodb-flush-log-at-trx-commit=0",
                 "--innodb-flush-method=nosync",
                 "--innodb-doublewrite=OFF",
+                "--max-connections=400",
             ])
             .with_startup_timeout(std::time::Duration::from_secs(180))
             .start()

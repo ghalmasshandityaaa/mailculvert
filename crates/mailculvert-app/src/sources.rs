@@ -51,6 +51,8 @@ const MAX_SIZE: u64 = 100 * 1024 * 1024;
 const MAX_RECIPIENTS: u32 = 1000;
 const MAX_CONCURRENCY: u32 = 100;
 const MAX_PREFETCH: u32 = 1000;
+/// In a workspace. Each may have a large message in memory, whatever its broker sends.
+const MAX_SOURCES: usize = 50;
 const MAX_RATE: u32 = 10_000;
 const TEST_TIMEOUT: Duration = Duration::from_secs(25);
 /// How long the description of a refused message is kept, as long as the body of a message that ended.
@@ -168,6 +170,9 @@ pub enum SetRefusal {
     /// other gets after a crash would be accepted twice. Names all sources that share a place.
     #[error("another source reads from the same place")]
     SamePlace(Vec<SourceId>),
+    /// Names the new sources of the workspace.
+    #[error("the workspace has too many sources")]
+    TooMany(Vec<SourceId>),
 }
 
 impl InputSet {
@@ -208,6 +213,16 @@ impl InputSet {
         }
         if !next.has_enabled() {
             return Err(SetRefusal::NoInputLeft);
+        }
+        let is_new = |source: &&SourceRecord| self.source(source.id).is_none();
+        for added in next.sources.iter().filter(is_new) {
+            let workspace = added.tenant.workspace;
+            let ours = next.sources.iter();
+            let ours = ours.filter(|source| source.tenant.workspace == workspace);
+            if ours.clone().count() > MAX_SOURCES {
+                let new = ours.filter(is_new).map(|source| source.id).collect();
+                return Err(SetRefusal::TooMany(new));
+            }
         }
         let mut places: BTreeMap<_, Vec<SourceId>> = BTreeMap::new();
         for source in &next.sources {
@@ -578,21 +593,21 @@ impl Sources {
             SetRefusal::NoInputLeft => Refusal::LastInput,
             SetRefusal::UnknownSource(_) => ErrorCode::NotFound.into(),
             SetRefusal::OtherTenant(_) => ErrorCode::ValidationFailed.into(),
-            SetRefusal::SamePlace(sources) => {
-                let is_put = |action| matches!(action, "source.create" | "source.edit");
-                let wrong = touched.iter().enumerate().filter(|(_, (action, id))| {
-                    is_put(*action) && id.is_some_and(|id| sources.contains(&id))
-                });
-                let wrong = wrong.map(|(index, _)| {
-                    FieldError::new(
-                        format!("changes[{index}].source.settings"),
-                        "same_place",
-                        "Another source already reads from this queue or table. Two of them could accept one \
-                         message twice.",
-                    )
-                });
-                Refusal::Invalid(wrong.collect())
-            }
+            SetRefusal::SamePlace(sources) => wrong_puts(
+                &touched,
+                &sources,
+                ".settings",
+                "same_place",
+                "Another source already reads from this queue or table. Two of them could accept one message \
+                 twice.",
+            ),
+            SetRefusal::TooMany(sources) => wrong_puts(
+                &touched,
+                &sources,
+                "",
+                "too_many_sources",
+                "A workspace can have 50 sources. Remove one first.",
+            ),
         })?;
         let audit = touched.into_iter().map(|(action, id)| {
             let state = |set: &InputSet| match id {
@@ -653,6 +668,25 @@ fn visible(mut set: InputSet, caller: &Caller) -> InputSet {
             || caller.authorize(SourceManage, source.scope()).is_ok()
     });
     set
+}
+
+/// Names those of the changes that added or edited one of these sources.
+fn wrong_puts(
+    touched: &[(&str, Option<SourceId>)],
+    sources: &[SourceId],
+    field: &str,
+    code: &'static str,
+    message: &'static str,
+) -> Refusal {
+    let is_put = |action| matches!(action, "source.create" | "source.edit");
+    let wrong = touched
+        .iter()
+        .enumerate()
+        .filter(|(_, (action, id))| is_put(*action) && id.is_some_and(|id| sources.contains(&id)));
+    let wrong = wrong.map(|(index, _)| {
+        FieldError::new(format!("changes[{index}].source{field}"), code, message)
+    });
+    Refusal::Invalid(wrong.collect())
 }
 
 /// Collects wrong fields, so that one answer names those of all changes, with the position in the request in

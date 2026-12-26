@@ -41,12 +41,20 @@ macro_rules! cases {
 
         #[cfg(feature = "containers")]
         mod containers {
+            use futures_util::{StreamExt as _, future::LocalBoxFuture, stream};
+
             use crate::tests::support::Backend;
 
             async fn run_all(backend: Backend) {
-                $(eprintln!("case {}", stringify!($name));
+                let backend = &backend;
                 // On the heap: all cases in one future are more than a stack holds.
-                Box::pin(super::$module::$name(&backend)).await;)+
+                let cases: Vec<LocalBoxFuture<'_, ()>> = vec![$(Box::pin(async move {
+                    let started = std::time::Instant::now();
+                    super::$module::$name(backend).await;
+                    eprintln!("passed {} in {:.1?}", stringify!($name), started.elapsed());
+                })),+];
+                // Each has a database of its own, and mostly waits for the server to create it.
+                stream::iter(cases).buffer_unordered(6).collect::<()>().await;
             }
 
             #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

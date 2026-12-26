@@ -375,6 +375,7 @@ async fn what_is_particular_to_mqtt() {
         messages_without_a_key(&source).await;
         retained_messages_are_not_mail(&source).await;
         refused_messages(&source).await;
+        a_message_above_every_limit(&source).await;
         qos_0_loses_and_says_so(&Source::new(&broker, version, QoS::AtMostOnce)).await;
     }
     what_only_mqtt_5_has(&broker).await;
@@ -531,6 +532,54 @@ async fn refused_messages(source: &Source) {
         assert_eq!(quarantined[0].code, ErrorCode::ValidationFailed);
     }
     assert_eq!(world.health().loss, None);
+    world.stop().await;
+}
+
+/// The gateway of the tests takes packets of up to about 3 MiB.
+async fn a_message_above_every_limit(source: &Source) {
+    let installation = Installation::create().await;
+    source.clear(&installation).await;
+    let huge = ("huge".to_owned(), "A".repeat(4 * 1024 * 1024));
+    source.publish(&[huge, message("good")]).await;
+    let world = installation.start(&source.connection(), Mood::Normal).await;
+    if source.version == "5" {
+        // The broker knows the limit and does not send it.
+        until("the good one is stored", async || {
+            installation.messages().await == 1
+        })
+        .await;
+        assert_eq!(world.state(), Some(SourceState::Running));
+        world.stop().await;
+        return;
+    }
+    until("the source stops", async || {
+        let problem = world.health().problem;
+        problem.is_some_and(|problem| problem.contains("larger than the gateway takes"))
+    })
+    .await;
+    let connected = async || source.broker.log().await.matches(" as gateway ").count();
+    let before = connected().await;
+    assert!(before > 0);
+    // Four times the longest pause before another connection.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(connected().await, before);
+    assert_eq!(world.state(), Some(SourceState::Failing));
+
+    // A new session no longer has it.
+    source.clear(&installation).await;
+    world.change(|record| record.paused = true);
+    until("the source pauses", async || {
+        world.state() == Some(SourceState::Paused)
+    })
+    .await;
+    let before = installation.messages().await;
+    world.change(|record| record.paused = false);
+    running(&world).await;
+    source.publish(&[message("later")]).await;
+    until("it works again", async || {
+        installation.messages().await == before + 1
+    })
+    .await;
     world.stop().await;
 }
 

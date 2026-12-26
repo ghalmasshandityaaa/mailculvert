@@ -382,11 +382,6 @@ async fn the_data_moves_through_all_databases_while_mail_flows() {
         last = id;
     }
     let accepted = load.end().await;
-    for line in installation.output().lines() {
-        if line.contains("storage.switched") {
-            println!("{line}");
-        }
-    }
     let gap = longest_gap(&accepted);
     println!("{} accepted, longest gap {gap:?}", accepted.len());
     let tokens: Vec<_> = accepted.into_iter().map(|(token, _)| token).collect();

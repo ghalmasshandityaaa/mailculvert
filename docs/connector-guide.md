@@ -40,7 +40,9 @@ The runner does the rest: concurrency, prefetch, rate, backoff, pause, drain, he
 
 All sources together may hold 256 MiB, or two of the largest messages if that is more. A source is asked for as many messages in one go as fit into its share of that, the total divided by the enabled sources, and at least for one. The largest message counts as twice `max_size` and 1 MiB, and never as less than 16 MiB. So `prefetch` is an upper limit, and a source with a smaller `max_size` may take more at once, up to that.
 
-This is a limit on what is asked for, not on what a server sends. The clients of RabbitMQ, Redis and MQTT read a message completely before they say how large it is, so what the server lets through counts. RabbitMQ 4 takes 16 MiB by default, RabbitMQ 3 up to 128 MiB (`max_message_size`), Redis 512 MiB (`proto-max-bulk-len`). Lower these where producers are not trusted. With many sources, the one message that each may always take adds up as well.
+This is a limit on what is asked for, not on what a server sends. The clients of RabbitMQ, Redis and MQTT read a message completely before they say how large it is, so what the server lets through counts. RabbitMQ 4 takes 16 MiB by default, RabbitMQ 3 up to 128 MiB (`max_message_size`), Redis 512 MiB (`proto-max-bulk-len`). Lower these where producers are not trusted. The one message that each source may always take adds up as well, so a workspace can have 50 sources.
+
+MQTT packets are taken up to twice the gateway's largest message and 1 MiB. An MQTT 5 broker is told so and drops a larger message without telling anybody, as the protocol wants it. An MQTT 3.1.1 broker would send it after every connection, so the source stops with a problem that says so. Remove the message by ending the session at the broker, which drops everything else that waits in it, then pause and resume the source.
 
 ## What to use, and what goes wrong
 
@@ -103,7 +105,7 @@ Mosquitto, as it comes, drops messages beyond 1,000 queued per client (`max_queu
 
 One client ID is one connection: a second gateway instance takes the session over, and the first one takes it back later. Nothing is lost or stored twice, but one instance works at a time, also with a shared subscription. The count of failed deliveries starts again when the gateway restarts.
 
-rumqttc starts with a limit of 10 KiB for incoming packets, and `set_receive_maximum` and its like put it back, so lift it last. On a session that the broker kept and the library knows nothing about, the MQTT 5 library sends no `SUBSCRIBE` and no publish; `NothingKept` in `mqtt.rs` tells it that the session is empty. Both libraries have the crate name `rumqttc`, so the workspace renames them.
+rumqttc starts with a limit of 10 KiB for incoming packets, and `set_receive_maximum` and its like put it back, so set ours last. On a session that the broker kept and the library knows nothing about, the MQTT 5 library sends no `SUBSCRIBE` and no publish; `NothingKept` in `mqtt.rs` tells it that the session is empty. Both libraries have the crate name `rumqttc`, so the workspace renames them.
 
 ## Signed webhooks
 

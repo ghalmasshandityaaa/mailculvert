@@ -795,16 +795,19 @@ async fn an_outage_is_one_incident_that_people_hear_of() {
     })
     .await;
     assert!(recovered.1, "the signature is valid");
-    let report = api.get(&path).await;
+    // The receiver has a notice a moment before the gateway writes down that it was sent.
+    let report = eventually("all notices to be marked as sent", async || {
+        let report = api.get(&path).await;
+        let mut deliveries = report["deliveries"].as_array().unwrap().iter();
+        let all_sent = deliveries.all(|one| one["state"] == "sent");
+        all_sent.then_some(report)
+    })
+    .await;
     assert_eq!(report["incident"]["state"], "resolved");
     let steps = report["history"].as_array().unwrap().iter();
     let steps: Vec<_> = steps.map(|step| step["kind"].as_str().unwrap()).collect();
     assert_eq!(steps, ["opened", "acknowledged", "resolved"]);
-    let deliveries = report["deliveries"].as_array().unwrap();
-    assert!(
-        deliveries.iter().all(|one| one["state"] == "sent"),
-        "{report}"
-    );
+    assert!(!report["deliveries"].as_array().unwrap().is_empty());
     let notices = api.list("/api/v1/notices?limit=50").await;
     assert!(notices.iter().any(|notice| notice["kind"] == "resolved"));
 

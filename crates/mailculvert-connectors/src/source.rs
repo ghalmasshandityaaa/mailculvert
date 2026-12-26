@@ -23,6 +23,10 @@ pub enum SourceError {
     /// With the code that the server gave.
     #[error("{0} (code {1})")]
     Refused(&'static str, String),
+    /// Another connection would end in the same way, so the source stops until somebody changes it, or
+    /// pauses and resumes it.
+    #[error("{0}")]
+    Final(&'static str),
 }
 
 pub type Outcome<T = ()> = Result<T, SourceError>;
