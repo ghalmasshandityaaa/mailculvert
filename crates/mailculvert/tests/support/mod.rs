@@ -174,7 +174,7 @@ impl Installation {
                 }
             })
         };
-        let readers = [
+        let readers = vec![
             copy(Box::new(child.stdout.take().unwrap())),
             copy(Box::new(child.stderr.take().unwrap())),
         ];
@@ -241,11 +241,19 @@ impl Drop for Installation {
 
 pub struct Gateway {
     pub child: Child,
-    readers: [JoinHandle<()>; 2],
+    readers: Vec<JoinHandle<()>>,
     pub http: SocketAddr,
     pub smtp: SocketAddr,
     pub smtps: SocketAddr,
     pub started_in: Duration,
+}
+
+impl Drop for Gateway {
+    /// A test that fails must not leave its gateway running.
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 impl Gateway {
@@ -260,9 +268,9 @@ impl Gateway {
             self.child.try_wait().unwrap()
         })
         .await;
-        let [out, err] = self.readers;
-        out.join().unwrap();
-        err.join().unwrap();
+        for reader in std::mem::take(&mut self.readers) {
+            reader.join().unwrap();
+        }
         status
     }
 
