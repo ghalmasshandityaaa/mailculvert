@@ -1,5 +1,6 @@
 /target
 /data
+/keys
 node_modules
 /web/dist
 *.db

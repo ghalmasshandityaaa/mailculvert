@@ -45,6 +45,8 @@ COPY --from=build /out/usr/local/bin/mailculvert /usr/local/bin/mailculvert
 COPY LICENSE THIRD-PARTY-NOTICES.md /usr/share/doc/mailculvert/
 # The rest of the file system may be read-only, and SQLite stops when it cannot make a temporary file.
 ENV SQLITE_TMPDIR=/data
+# Outside of a container the program listens on its own machine only.
+ENV MAILCULVERT_HTTP_LISTEN=0.0.0.0:8080 MAILCULVERT_SMTP_LISTEN=0.0.0.0:2525 MAILCULVERT_SMTPS_LISTEN=0.0.0.0:4650
 # Large bodies go back to the system once they are sent. Without it the process keeps several hundred megabytes.
 ENV MALLOC_MMAP_THRESHOLD_=131072
 USER 65532:65532

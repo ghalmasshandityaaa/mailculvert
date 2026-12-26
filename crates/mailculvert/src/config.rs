@@ -33,9 +33,9 @@ const LOCAL_NAME: &str = "mailculvert.localhost";
 const DEFAULTS: &[(&str, &str)] = &[
     ("data_dir", "/data"),
     ("key_dir", "/keys"),
-    ("http_listen", "0.0.0.0:8080"),
-    ("smtp_listen", "0.0.0.0:2525"),
-    ("smtps_listen", "0.0.0.0:4650"),
+    ("http_listen", "127.0.0.1:8080"),
+    ("smtp_listen", "127.0.0.1:2525"),
+    ("smtps_listen", "127.0.0.1:4650"),
     ("public_host", LOCAL_NAME),
     ("public_url", "http://localhost:8080"),
     ("public_smtp_port", "2525"),
@@ -98,9 +98,9 @@ pub const HELP: &str = "\
 Keys of the TOML file. Each can also be given as a variable, such as MAILCULVERT_DATA_DIR.
   data_dir            /data            database, large bodies, generated certificate
   key_dir             /keys            master keys; back them up separately
-  http_listen         0.0.0.0:8080     dashboard and API
-  smtp_listen         0.0.0.0:2525     SMTP with STARTTLS
-  smtps_listen        0.0.0.0:4650     SMTP with TLS from the start
+  http_listen         127.0.0.1:8080   dashboard and API
+  smtp_listen         127.0.0.1:2525   SMTP with STARTTLS
+  smtps_listen        127.0.0.1:4650   SMTP with TLS from the start
   public_host         localhost        full name of this gateway, also in its certificate
   public_url          http://localhost:8080
                                        address of the dashboard in the browser; passkeys and
@@ -616,7 +616,7 @@ mod tests {
     fn works_without_a_file_or_variables() {
         let config = read(None, &[("PATH", "/bin")]).unwrap();
         assert_eq!(config.data_dir, Path::new("/data"));
-        assert_eq!(config.http_listen, "0.0.0.0:8080".parse().unwrap());
+        assert_eq!(config.http_listen, "127.0.0.1:8080".parse().unwrap());
         assert_eq!(config.log_level, LogLevel::Info);
         assert!(matches!(config.database, Database::Sqlite));
     }

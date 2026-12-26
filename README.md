@@ -55,10 +55,10 @@ Needs the Rust version in `rust-toolchain.toml`, a C compiler, Node.js 24 and pn
 ```sh
 pnpm --dir web install --frozen-lockfile && pnpm --dir web build
 cargo build --release --locked --package mailculvert
-MAILCULVERT_DATA_DIR=./data MAILCULVERT_KEY_DIR=./keys ./target/release/mailculvert serve
+MAILCULVERT_DATA_DIR="$PWD/data" MAILCULVERT_KEY_DIR="$PWD/keys" ./target/release/mailculvert serve
 ```
 
-The program holds the dashboard, so the one file is all you need to copy.
+The program holds the dashboard, so the one file is all you need to copy. Other machines reach it once you set `http_listen` and `smtp_listen`; `serve --help` lists all settings.
 
 ## First message
 

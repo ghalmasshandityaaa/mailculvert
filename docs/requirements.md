@@ -535,7 +535,7 @@ Measured on 26 December with SQLite, on 14 cores under WSL2 with a virtual disk.
 | Faults of disks and servers | yes, not in the normal run | `mailculvert/tests/faults.rs`: all 8 passed |
 | Installation from an image | yes, not in the normal run | `deploy/check-image-install.sh` |
 | Migration, backup | yes | `store/src/tests/custody.rs`, `store/src/tests/backup.rs` |
-| Fuzzing | **partly** | two targets in `smtp/fuzz/fuzz_targets/`. A normal test runs their properties on 4,096 random inputs (`smtp/src/fuzzing.rs`). CI compiles the targets. Each ran for 5 minutes on 26 December of cargo-fuzz. No target covers the MIME parser of the preview or the provider webhooks |
+| Fuzzing | **partly** | two targets in `smtp/fuzz/fuzz_targets/` for cargo-fuzz. A normal test runs their properties on 4,096 random inputs (`smtp/src/fuzzing.rs`). CI compiles the targets. Each ran for 5 minutes on 26 December. No target covers the MIME parser of the preview or the provider webhooks |
 | Load | yes | `bench/load.py` for SMTP and REST with SQLite. 10,000 messages for each broker with crashes, such as `kafka_ten_thousand_with_crashes` |
 | Visual regression | **no** | screenshots are taken and never compared |
 | Soak | **partly** | `bench/load.py --soak`, half an hour. The result is at the top. No workflow runs it, and nothing ran for a day |
@@ -585,7 +585,7 @@ What will be missed most comes first. The number is that of the section.
 1. No provider was tried against its real service. The first real account of each kind can show that a choice was wrong (36). No event of a real provider has arrived (32).
 2. Nothing is published, and no workflow ever ran on GitHub: no CI, no nightly run, no release with scan, signature and SBOM (47, 48).
 3. Not tried for real either: a broker service in a cloud, AWS SQS, Telegram, Discord, Slack, an identity provider, an ACME authority such as Let's Encrypt, a managed database (7, 20, 37, 40, 49).
-4. `the_data_moves_through_all_databases_while_mail_flows` failed in 2 of 9 earlier runs, and the cause was not found. It has passed since (7).
+4. `the_data_moves_through_all_databases_while_mail_flows` failed in 2 of 9 earlier runs on a busy machine, and the cause was not found. It has passed every time since, 12 times in a row on 26 December (7).
 5. No figures for the whole path with PostgreSQL or MySQL, and no budget for throughput (2).
 6. Nobody from outside tested the security, and there is no full review against ASVS level 2 (21).
 7. The dashboard was not made by the model that was asked for, which was not available. Claude agents made it (3).
