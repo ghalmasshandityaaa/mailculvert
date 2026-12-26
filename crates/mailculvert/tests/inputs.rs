@@ -12,7 +12,7 @@ use std::{
     collections::HashSet,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -269,11 +269,12 @@ async fn inputs_change_while_mail_is_being_submitted() {
     // Both keep on sending through everything that follows, and write down what was accepted.
     let accepted: Arc<Mutex<HashSet<String>>> = Arc::default();
     let is_over = Arc::new(AtomicBool::new(false));
+    let refused = Arc::new(AtomicUsize::new(0));
     let rest = {
         let (accepted, is_over) = (Arc::clone(&accepted), Arc::clone(&is_over));
+        let refused = Arc::clone(&refused);
         let (client, base, key) = (api.client.clone(), api.base.clone(), key.clone());
         tokio::spawn(async move {
-            let mut refused = 0;
             for n in 0.. {
                 if is_over.load(Ordering::Relaxed) {
                     break;
@@ -283,13 +284,12 @@ async fn inputs_change_while_mail_is_being_submitted() {
                     (202, _) => drop(accepted.lock().unwrap().insert(token)),
                     (403, problem) => {
                         assert_eq!(problem["code"], "input_disabled");
-                        refused += 1;
+                        refused.fetch_add(1, Ordering::Relaxed);
                     }
                     other => panic!("{other:?}"),
                 }
                 sleep(Duration::from_millis(20)).await;
             }
-            refused
         })
     };
     let smtp = {
@@ -327,6 +327,10 @@ async fn inputs_change_while_mail_is_being_submitted() {
     eventually("REST to be off", async || {
         let (status, body) = submit(&api.client, &api.base, &key, "canary-unused").await;
         (status == 403 && body["code"] == "input_disabled").then_some(())
+    })
+    .await;
+    eventually("the client to be refused", async || {
+        (refused.load(Ordering::Relaxed) > 0).then_some(())
     })
     .await;
     // Whoever is in the middle of a message may finish it.
@@ -420,7 +424,7 @@ async fn inputs_change_while_mail_is_being_submitted() {
     .await;
     is_over.store(true, Ordering::Relaxed);
     smtp.await.unwrap();
-    assert!(rest.await.unwrap() > 0, "REST was off for a while");
+    rest.await.unwrap();
     accepted.lock().unwrap().insert("rest-alone".to_owned());
 
     let accepted = accepted.lock().unwrap().clone();
