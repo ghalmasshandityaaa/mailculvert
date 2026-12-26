@@ -2,7 +2,7 @@
 # Images and tools are pinned by digest. Dependabot proposes newer images. The arm64 cross compiler comes
 # from Debian without a version.
 
-FROM --platform=$BUILDPLATFORM node:24-trixie-slim@sha256:fc3d17e5f2086c620cceb5410af6a7b1e44e6e3079865fbd991101784c896fe6 AS web
+FROM --platform=$BUILDPLATFORM node:26-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS web
 WORKDIR /src/web
 ADD --checksum=sha256:a9b3e7fecaed8b0948da2739d81946ad9b01576b615970eef267e3e7f6432104 https://registry.npmjs.org/pnpm/-/pnpm-12.30.1.tgz /pnpm.tgz
 RUN npm install --global /pnpm.tgz
