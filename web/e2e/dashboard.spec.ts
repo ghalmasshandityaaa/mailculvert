@@ -235,3 +235,15 @@ test('the switch to another database says how long mail pauses and that there is
   await page.getByRole('dialog').getByRole('button', { name: 'Switch over' }).click()
   await expect(page.getByText('The switch begins as soon as the copy is ready')).toBeVisible()
 })
+
+for (const path of ['/sources', '/quotas', '/incidents', '/settings', '/members', '/queue']) {
+  test(`${path} can be left from each of its views`, async ({ page }) => {
+    await mockApi(page)
+    await page.goto(path)
+    const views = page.locator('main nav a')
+    await expect(views.first()).toBeVisible()
+    for (let n = 0; n < (await views.count()); n++) await views.nth(n).click()
+    await page.getByRole('link', { name: 'Overview' }).click()
+    await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible()
+  })
+}

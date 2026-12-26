@@ -127,7 +127,7 @@ function Result({ found, workspace, onErased }: { found: Found; workspace: strin
 function Erased({ result: r, person, again }: { result: ErasedData; person: Person; again: () => void }) {
   const section = useRef<HTMLElement>(null)
   // The button that opened the dialog is gone.
-  useEffect(() => section.current?.focus(), [])
+  useEffect(() => { section.current?.focus() }, [])
   return (
     <section ref={section} tabIndex={-1} aria-labelledby="erased" className="max-w-3xl space-y-3 px-4 py-5 text-sm outline-none md:px-6">
       <h2 id="erased" className="font-semibold break-all">{r.complete ? 'Erased' : 'Partly erased'}: {person.address}</h2>
