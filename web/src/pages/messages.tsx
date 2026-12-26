@@ -1,17 +1,22 @@
-import { useEffect, useRef, type KeyboardEvent } from 'react'
-import { useInfiniteQuery } from '@tanstack/react-query'
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { getRouteApi, Link } from '@tanstack/react-router'
 import { useVirtualizer } from '@tanstack/react-virtual'
+import { NativeSelect } from '@/components/native-select'
 import { EmptyState, ErrorState, PageHeader, RowsSkeleton } from '@/components/page'
+import { SavedFilters } from '@/components/saved-filters'
 import { StateLabel } from '@/components/state'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { api, query } from '@/lib/api'
-import { formatAge, formatDateTime, humanize } from '@/lib/format'
-import { useScope } from '@/lib/scope'
+import { formatAge, formatDateTime, humanize, startOfDay } from '@/lib/format'
+import { accountsQuery, useCan } from '@/lib/queries'
+import { messageFilters, useScope, type MessageFilters } from '@/lib/scope'
 import type { MessageSummary, Page } from '@/lib/types'
 
 const route = getRouteApi('/messages')
+const classes = ['otp', 'authentication', 'reset', 'transactional', 'notification', 'marketing']
+const outcomes = ['accepted', 'partial', 'throttled', 'quota_exhausted', 'transient_rejection', 'permanent_rejection', 'pre_submission_failure', 'auth_failure', 'policy_denied', 'unknown']
 const states = ['queued', 'sending', 'deferred', 'provider_accepted', 'delivered', 'partial', 'unknown', 'bounced', 'rejected', 'dead', 'expired']
 const columns = 'grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 md:grid-cols-[11rem_minmax(0,1.4fr)_minmax(0,1fr)_7rem_8rem]'
 
@@ -19,14 +24,19 @@ export function Messages() {
   const search = route.useSearch()
   const navigate = route.useNavigate()
   const { projectId, environment } = useScope()
+  // A complete address stays out of the browser's address bar and history.
+  const [recipient, setRecipient] = useState<string>()
+  const [more, setMore] = useState(false)
+  const accounts = useQuery({ ...accountsQuery, enabled: useCan('provider.read') })
+  const filters = { ...search, from: startOfDay(search.from), to: startOfDay(search.to, 1), recipient }
   const scroller = useRef<HTMLDivElement>(null)
 
   const list = useInfiniteQuery({
-    queryKey: ['messages', projectId, environment, search.state, search.q],
+    queryKey: ['messages', projectId, environment, filters],
     enabled: projectId !== undefined,
     initialPageParam: null as string | null,
     queryFn: ({ pageParam, signal }) =>
-      api<Page<MessageSummary>>(`/messages${query({ project_id: projectId, environment, state: search.state, q: search.q, cursor: pageParam, limit: 100 })}`, { signal }),
+      api<Page<MessageSummary>>(`/messages${query({ project_id: projectId, environment, ...filters, cursor: pageParam, limit: 100 })}`, { signal }),
     getNextPageParam: (page) => page.next_cursor,
   })
   const rows = list.data?.pages.flatMap((page) => page.items) ?? []
@@ -53,31 +63,48 @@ export function Messages() {
     if (!focus()) requestAnimationFrame(focus)
   }
 
-  const filtered = Boolean(search.state ?? search.q)
+  const change = (next: MessageFilters) => {
+    const all = { ...search, ...next }
+    // The time of an attempt says nothing without an account or an outcome.
+    if (!all.account_id && !all.outcome) all.attempt_from = all.attempt_to = undefined
+    void navigate({ search: all })
+  }
+  const extra = messageFilters.slice(2).filter((name) => search[name]).length
+  const attempts = [search.attempt_from && `since ${formatDateTime(search.attempt_from)}`, search.attempt_to && `before ${formatDateTime(search.attempt_to)}`].filter(Boolean).join(' and ')
+  const filtered = Boolean(search.state ?? search.q ?? recipient) || extra > 0
+  const clear = () => { setRecipient(undefined); void navigate({ search: {} }) }
   return (
     <div className="flex h-full flex-col">
       <PageHeader title="Messages" />
-      <form
-        role="search"
-        className="flex flex-wrap gap-2 border-b px-4 py-2 md:px-6"
-        onSubmit={(event) => {
+      <div className="space-y-2 border-b px-4 py-2 md:px-6">
+        <form role="search" className="flex flex-wrap gap-2" onSubmit={(event) => {
           event.preventDefault()
           const q = String(new FormData(event.currentTarget).get('q')).trim()
-          void navigate({ search: { state: search.state, q: q || undefined } })
-        }}
-      >
-        <Input name="q" type="search" key={search.q} defaultValue={search.q} data-page-search aria-label="Search messages" placeholder="Message, request or upstream ID" className="w-full sm:w-72" />
-        <select
-          aria-label="State"
-          className="h-8 rounded-md border border-input bg-background px-2 text-sm"
-          value={search.state ?? ''}
-          onChange={(event) => void navigate({ search: { q: search.q, state: event.target.value || undefined } })}
-        >
-          <option value="">Any state</option>
-          {states.map((state) => <option key={state} value={state}>{humanize(state)}</option>)}
-        </select>
-        {filtered && <Button type="button" variant="ghost" onClick={() => void navigate({ search: {} })}>Clear filters</Button>}
-      </form>
+          const isAddress = q.includes('@')
+          setRecipient(isAddress ? q : undefined)
+          change({ q: isAddress ? undefined : q || undefined })
+        }}>
+          <Input name="q" type="search" key={recipient ?? search.q} defaultValue={recipient ?? search.q} data-page-search aria-label="Search messages" placeholder="ID, or a complete recipient address" className="w-full sm:w-72" />
+          <div className="w-40"><NativeSelect aria-label="State" value={search.state ?? ''} onChange={(event) => change({ state: event.target.value || undefined })}>
+            <option value="">Any state</option>
+            {states.map((state) => <option key={state} value={state}>{humanize(state)}</option>)}
+          </NativeSelect></div>
+          <Button type="button" variant="outline" aria-expanded={more || extra > 0} onClick={() => setMore(!more)}>More filters{extra > 0 && ` (${extra})`}</Button>
+          {filtered && <Button type="button" variant="ghost" onClick={clear}>Clear filters</Button>}
+          <SavedFilters filter={{ ...search, recipient }} apply={({ recipient: address, ...saved }) => { setRecipient(address); void navigate({ search: saved }) }} />
+        </form>
+        {(more || extra > 0) && (
+          <div className="grid grid-cols-2 gap-2 md:flex md:flex-wrap">
+            <NativeSelect aria-label="Class" value={search.class ?? ''} onChange={(e) => change({ class: e.target.value || undefined })}><option value="">Any class</option>{classes.map((c) => <option key={c} value={c}>{humanize(c)}</option>)}</NativeSelect>
+            {accounts.data && <NativeSelect aria-label="Account" value={search.account_id ?? ''} onChange={(e) => change({ account_id: e.target.value || undefined })}><option value="">Any account</option>{accounts.data.items.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</NativeSelect>}
+            <NativeSelect aria-label="Attempt outcome" value={search.outcome ?? ''} onChange={(e) => change({ outcome: e.target.value || undefined })}><option value="">Any attempt</option>{outcomes.map((o) => <option key={o} value={o}>{humanize(o)}</option>)}</NativeSelect>
+            <Input key={search.domain} aria-label="Recipient domain" placeholder="Recipient domain" defaultValue={search.domain} className="md:w-44" onBlur={(e) => { if (e.target.value.trim() !== (search.domain ?? '')) change({ domain: e.target.value.trim() || undefined }) }} onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }} />
+            <label className="flex items-center gap-2 text-sm">From <Input type="date" value={search.from?.slice(0, 10) ?? ''} onChange={(e) => change({ from: e.target.value || undefined })} /></label>
+            <label className="flex items-center gap-2 text-sm">To <Input type="date" value={search.to?.slice(0, 10) ?? ''} onChange={(e) => change({ to: e.target.value || undefined })} /></label>
+          </div>
+        )}
+        {attempts && <p className="text-sm text-muted-foreground">Attempts {attempts}</p>}
+      </div>
       {list.isPending ? (
         <RowsSkeleton />
       ) : list.isError ? (

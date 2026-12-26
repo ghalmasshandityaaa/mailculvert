@@ -5,6 +5,14 @@ const relative = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto', style
 export const formatDateTime = (iso: string) => dateTime.format(new Date(iso))
 export const formatClock = (iso: string) => clock.format(new Date(iso))
 
+/** A date from an address bar as the local start of that day. A complete time stays as it is. */
+export function startOfDay(date: string | undefined, plusDays = 0): string | undefined {
+  if (!date || !/^\d{4}-\d\d-\d\d$/.test(date)) return date
+  const day = new Date(`${date}T00:00:00`)
+  day.setDate(day.getDate() + plusDays)
+  return day.toISOString()
+}
+
 export function formatAge(iso: string, now = Date.now()): string {
   const seconds = Math.round((new Date(iso).getTime() - now) / 1000)
   const size = Math.abs(seconds)
@@ -27,10 +35,11 @@ export function formatDuration(milliseconds: number): string {
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KiB`
-  return `${(bytes / 1024 ** 2).toFixed(1)} MiB`
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`
+  return `${(bytes / 1024 ** 3).toFixed(1)} GiB`
 }
 
 export const humanize = (code: string) => {
-  const text = code.replaceAll('_', ' ').replace(/\b(otp|smtp|rest|tls|id|ip|dns)\b/g, (word) => word.toUpperCase())
+  const text = code.replaceAll('_', ' ').replace(/\b(otp|smtp|rest|tls|id|ip|dns|ses|totp)\b/g, (word) => word.toUpperCase())
   return text.charAt(0).toUpperCase() + text.slice(1)
 }

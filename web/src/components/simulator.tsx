@@ -37,14 +37,15 @@ export function Simulator({ projectId, environment, draft, policyId, nameOf }: P
     const form = new FormData(event.currentTarget)
     run.mutate({
       project_id: projectId, environment, ...(draft ? { draft } : { policy_id: policyId }),
-      message: { sender: form.get('sender'), recipients: String(form.get('recipients')).split(/[\s,]+/).filter(Boolean), class: form.get('class'), size_bytes: Math.round(Number(form.get('size')) * 1024), raw_mime: form.get('raw') !== null },
+      message: { sender: form.get('sender') || form.get('from'), from: form.get('from'), recipients: String(form.get('recipients')).split(/[\s,]+/).filter(Boolean), class: form.get('class'), size_bytes: Math.round(Number(form.get('size')) * 1024), raw_mime: form.get('raw') !== null },
     })
   }
   return (
     <section aria-labelledby="simulator" className="space-y-4">
       <div><h2 id="simulator" className="text-sm font-semibold">Try a message</h2><p className="text-sm text-muted-foreground">Uses {draft ? 'your unsaved changes' : 'the active policy'} with the current state of every account. Nothing is sent or counted.</p></div>
       <form onSubmit={submit} className="space-y-3">
-        <Field id="sender" label="From"><Input id="sender" name="sender" required placeholder="billing@example.com" autoComplete="off" /></Field>
+        <Field id="from" label="From"><Input id="from" name="from" required placeholder="billing@example.com" autoComplete="off" /></Field>
+        <Field id="sender" label="Bounce address, if it is another one"><Input id="sender" name="sender" autoComplete="off" /></Field>
         <Field id="recipients" label="To"><Input id="recipients" name="recipients" required defaultValue="someone@example.net" autoComplete="off" /></Field>
         <div className="grid grid-cols-2 gap-3">
           <Field id="sim-class" label="Class"><NativeSelect id="sim-class" name="class" defaultValue="transactional">{['otp', 'authentication', 'reset', 'transactional', 'notification', 'marketing'].map((c) => <option key={c} value={c}>{humanize(c)}</option>)}</NativeSelect></Field>

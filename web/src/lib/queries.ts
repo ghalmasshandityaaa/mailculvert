@@ -28,6 +28,12 @@ export function useCan(permission: string): boolean {
   return data?.grants.some((grant) => grant.permissions.includes(permission)) ?? false
 }
 
+/** Like useCan, for one place: `{}` is the whole installation. */
+export function useMay(permission: string): (scope: Record<string, string>) => boolean {
+  const { data } = useQuery(sessionQuery)
+  return (scope) => data?.grants.some((grant) => grant.permissions.includes(permission) && Object.entries(grant.scope).every(([key, value]) => scope[key] === value)) ?? false
+}
+
 /** A cursor-paged list. The first part of the key is what event stream messages refresh. */
 export function usePaged<T>(key: string, path: string, params: Record<string, string | undefined>, enabled = true) {
   return useInfiniteQuery({
@@ -53,6 +59,10 @@ export function useEventStream(): StreamState {
     source.addEventListener('message.changed', refresh('messages'))
     source.addEventListener('queue.changed', refresh('queue'))
     source.addEventListener('account.changed', refresh('accounts'))
+    source.addEventListener('log.changed', refresh('logs'))
+    source.addEventListener('inputs.changed', refresh('inputs'))
+    source.addEventListener('incident.changed', refresh('incidents'))
+    source.addEventListener('limit.changed', refresh('limits'))
     source.addEventListener('resync', () => void client.invalidateQueries())
     return () => source.close()
   }, [client])

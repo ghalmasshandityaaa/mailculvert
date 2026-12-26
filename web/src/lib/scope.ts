@@ -5,6 +5,9 @@ import type { Environment } from './types'
 
 export type ScopeSearch = { project?: string; env?: Environment }
 
+export const messageFilters = ['state', 'q', 'class', 'account_id', 'outcome', 'attempt_from', 'attempt_to', 'domain', 'from', 'to'] as const
+export type MessageFilters = { [name in (typeof messageFilters)[number]]?: string }
+
 const environments: readonly string[] = ['development', 'staging', 'production']
 
 export function parseScope(search: Record<string, unknown>): ScopeSearch {

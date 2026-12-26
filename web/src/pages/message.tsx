@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
 import { useQueries, useQuery } from '@tanstack/react-query'
 import { getRouteApi, Link } from '@tanstack/react-router'
+import { MessageActions } from '@/components/message-actions'
 import { ErrorState, PageHeader, RowsSkeleton } from '@/components/page'
 import { StateLabel } from '@/components/state'
 import { api } from '@/lib/api'
@@ -72,6 +73,7 @@ export function MessageDetail() {
       <PageHeader
         title={<>{m.recipients[0]?.address}{m.recipient_count > 1 && ` and ${m.recipient_count - 1} more`}</>}
         description={<span className="flex flex-wrap items-center gap-x-3"><StateLabel state={m.state} /><span>from {m.sender || 'the null sender'}</span></span>}
+        actions={<MessageActions message={m} account={attempts.data?.items.findLast((a) => a.outcome === 'unknown')?.account_name} />}
       />
       <div className="lg:grid lg:grid-cols-[minmax(0,1fr)_22rem]">
         <div className="lg:border-r">

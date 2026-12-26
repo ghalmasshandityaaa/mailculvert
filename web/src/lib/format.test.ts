@@ -14,6 +14,7 @@ test('sizes switch units at binary boundaries', () => {
   expect(formatBytes(1023)).toBe('1023 B')
   expect(formatBytes(1024)).toBe('1.0 KiB')
   expect(formatBytes(5 * 1024 ** 2)).toBe('5.0 MiB')
+  expect(formatBytes(2 * 1024 ** 3)).toBe('2.0 GiB')
 })
 
 test('ages point backwards for the past and forwards for schedules', () => {

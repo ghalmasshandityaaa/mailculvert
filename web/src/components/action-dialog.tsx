@@ -15,6 +15,8 @@ type Props<T> = {
   confirm: string
   destructive?: boolean
   size?: 'sm' | 'default'
+  /** For long forms. */
+  wide?: boolean
   /** Asks for the reason that goes into the audit trail. */
   reason?: boolean
   children?: ReactNode
@@ -23,7 +25,7 @@ type Props<T> = {
 }
 
 /** Every change an operator makes: what will happen, the reason, and what did happen. */
-export function ActionDialog<T>({ trigger, about, title, description, confirm, destructive, size = 'sm', reason, children, run, done }: Props<T>) {
+export function ActionDialog<T>({ trigger, about, title, description, confirm, destructive, size = 'sm', wide, reason, children, run, done }: Props<T>) {
   const [open, setOpen] = useState(false)
   const client = useQueryClient()
   const action = useMutation({
@@ -44,7 +46,7 @@ export function ActionDialog<T>({ trigger, about, title, description, confirm, d
       <DialogTrigger render={<Button variant="outline" size={size} />}>
         {trigger}{about && <span className="sr-only"> {about}</span>}
       </DialogTrigger>
-      <DialogContent className="max-h-[90dvh] overflow-y-auto">
+      <DialogContent className={wide ? 'max-h-[90dvh] overflow-y-auto sm:max-w-xl' : 'max-h-[90dvh] overflow-y-auto'}>
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription>{description}</DialogDescription>

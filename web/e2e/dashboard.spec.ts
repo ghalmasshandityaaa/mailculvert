@@ -1,11 +1,19 @@
 import AxeBuilder from '@axe-core/playwright'
-import { expect, test, type Page } from '@playwright/test'
-import { mockApi, unknownMessage, type Options } from './fixtures'
+import { expect, test } from '@playwright/test'
+import { mockApi, unknownMessage } from './fixtures'
+import { checkViews } from './views'
 
-const sizes = { phone: [390, 844], tablet: [820, 1180], desktop: [1440, 900] } as const
-const views: { name: string; path: string; ready: (page: Page) => Promise<void>; options?: Options }[] = [
+checkViews([
   { name: 'admin', path: '/', options: { setup: 'needs_admin', signedIn: false }, ready: (p) => expect(p.getByLabel('Setup code')).toBeVisible() },
-  { name: 'sign-in', path: '/', options: { signedIn: false }, ready: (p) => expect(p.getByLabel('Email')).toBeVisible() },
+  { name: 'sign-in', path: '/', options: { signedIn: false }, ready: (p) => expect(p.getByRole('button', { name: 'Continue with Example SSO' })).toBeVisible() },
+  { name: 'invitation', path: '/invitation#mc_invite_example', options: { signedIn: false }, ready: (p) => expect(p.getByRole('button', { name: 'Create my account' })).toBeVisible() },
+  { name: 'recovery', path: '/recovery', options: { signedIn: false }, ready: (p) => expect(p.getByLabel('Recovery code')).toBeVisible() },
+  { name: 'account', path: '/account', ready: (p) => expect(p.getByText('Firefox on Linux')).toBeVisible() },
+  { name: 'members', path: '/members', ready: (p) => expect(p.getByText('Budi Santoso').first()).toBeVisible() },
+  { name: 'roles', path: '/members?view=roles', ready: (p) => expect(p.getByText('Support').first()).toBeVisible() },
+  { name: 'programs', path: '/members?view=programs', ready: (p) => expect(p.getByText('Deployment').first()).toBeVisible() },
+  { name: 'data', path: '/data', options: { restored: true }, ready: (p) => expect(p.getByText('42 messages were not finished')).toBeVisible() },
+  { name: 'settings', path: '/settings', ready: (p) => expect(p.getByText('https://sso.example.com/realms/main')).toBeVisible() },
   { name: 'setup', path: '/setup', options: { setup: 'needs_account', accounts: [] }, ready: (p) => expect(p.getByLabel('Host', { exact: true })).toBeVisible() },
   { name: 'messages', path: '/messages', ready: (p) => expect(p.getByRole('row').nth(3)).toBeVisible() },
   { name: 'messages-empty', path: '/messages', options: { messages: 'none', setup: 'needs_account' }, ready: (p) => expect(p.getByText('No messages yet')).toBeVisible() },
@@ -19,27 +27,7 @@ const views: { name: string; path: string; ready: (page: Page) => Promise<void>;
   { name: 'quotas', path: '/quotas', ready: (p) => expect(p.getByText('9,200 left of 50,000')).toBeVisible() },
   { name: 'suppressions', path: '/suppressions', ready: (p) => expect(p.getByText('j***@example.net').first()).toBeVisible() },
   { name: 'credentials', path: '/credentials', ready: (p) => expect(p.getByText('Shop backend').first()).toBeVisible() },
-]
-
-for (const [size, [width, height]] of Object.entries(sizes)) {
-  for (const theme of ['light', 'dark'] as const) {
-    for (const view of views) {
-      test(`${view.name} ${size} ${theme}`, async ({ page }) => {
-        await page.setViewportSize({ width, height })
-        await page.emulateMedia({ colorScheme: theme, reducedMotion: 'reduce' })
-        await mockApi(page, view.options)
-        await page.goto(view.path)
-        await view.ready(page)
-        await page.evaluate(() => document.fonts.ready)
-        await page.screenshot({ path: `node_modules/.tmp/shots/${view.name}-${size}-${theme}.png` })
-        const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
-        expect(overflow, 'horizontal overflow').toBeLessThanOrEqual(0)
-        const { violations } = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa']).analyze()
-        expect(violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target).join(' | ')}`)).toEqual([])
-      })
-    }
-  }
-}
+])
 
 test('messages can be opened, filtered and searched with the keyboard alone', async ({ page }) => {
   await mockApi(page)
@@ -97,7 +85,7 @@ test('an action that needs a recent sign-in asks for the password and then conti
   await page.getByLabel('Name', { exact: true }).fill('Shop')
   await page.getByLabel('May send as').fill('@example.com')
   await page.getByRole('button', { name: 'Create credential' }).click()
-  const prompt = page.getByRole('dialog', { name: 'Confirm your password' })
+  const prompt = page.getByRole('dialog', { name: 'Confirm that it is you' })
   await prompt.getByLabel('Password').fill('wrong')
   await page.keyboard.press('Enter')
   await expect(prompt.getByText('The password is wrong.')).toBeVisible()
@@ -169,4 +157,81 @@ test('a policy is edited, tried unsaved, and shows what the server refuses', asy
   const { violations } = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa']).analyze()
   expect(violations.map((v) => `${v.id}: ${v.nodes.map((n) => `${n.html} ${n.failureSummary}`).join(' | ')}`)).toEqual([])
   await page.screenshot({ path: 'node_modules/.tmp/shots/routing-edit.png', fullPage: true })
+})
+
+test('a required second factor leads to its setup and then shows the recovery codes once', async ({ page }) => {
+  await mockApi(page, { secondFactor: 'enroll' })
+  await page.goto('/messages')
+  await expect(page).toHaveURL(/\/account/)
+  await expect(page.getByText('Your administrator requires a second factor.')).toBeVisible()
+  await page.getByRole('button', { name: 'Set up authenticator app' }).click()
+  await expect(page.getByRole('img', { name: /QR code/ })).toBeVisible()
+  await expect(page.getByText('JBSWY3DPEHPK3PXP')).toBeVisible()
+  await page.getByLabel('Code', { exact: true }).fill('123456')
+  await page.getByRole('button', { name: 'Turn on' }).click()
+  const codes = page.getByRole('dialog', { name: 'Save your recovery codes' })
+  await expect(codes.getByRole('listitem')).toHaveCount(10)
+  await codes.getByRole('button', { name: 'I have saved them' }).click()
+  await expect(codes).toBeHidden()
+})
+
+test('a session that still needs its second factor shows nothing else', async ({ page }) => {
+  await mockApi(page, { secondFactor: 'verify' })
+  await page.goto('/messages')
+  await expect(page.getByRole('heading', { name: 'Confirm your second factor' })).toBeVisible()
+  await expect(page.getByRole('navigation')).toHaveCount(0)
+})
+
+test('an invitation shows its link once', async ({ page }) => {
+  await mockApi(page)
+  await page.goto('/members')
+  await page.getByRole('button', { name: 'Invite' }).click()
+  await page.getByLabel('Email').fill('new@example.com')
+  await page.getByLabel('Applies to').selectOption('environment')
+  const request = page.waitForRequest((r) => r.method() === 'POST' && r.url().endsWith('/invitations'))
+  await page.getByRole('button', { name: 'Create invitation' }).click()
+  expect((await request).postDataJSON()).toMatchObject({ email: 'new@example.com', role: 'viewer', environment: 'production', grant_expires_at: null })
+  await expect(page.getByText('https://mail.example.com/invitation#mc_invite_example')).toBeVisible()
+})
+
+test('a refused return from a provider says so and leads back', async ({ page }) => {
+  await mockApi(page, { signedIn: false })
+  const request = page.waitForRequest((r) => r.url().endsWith('/session/oidc/complete'))
+  await page.goto('/sign-in/oidc/idp_example?state=s&code=c&iss=https%3A%2F%2Fsso.example.com')
+  expect((await request).postDataJSON()).toEqual({ identity_provider_id: 'idp_example', state: 's', code: 'c', iss: 'https://sso.example.com' })
+  await expect(page.getByText('This sign-in was not accepted.')).toBeVisible()
+  await page.getByRole('link', { name: 'Back to sign in' }).click()
+  await expect(page.getByLabel('Email')).toBeVisible()
+})
+
+test('every identity provider shows its own redirect address', async ({ page }) => {
+  await mockApi(page)
+  await page.goto('/settings')
+  await page.getByRole('button', { name: 'Edit Example SSO' }).click()
+  await expect(page.getByRole('dialog')).toContainText(/\/sign-in\/oidc\/idp_/)
+})
+
+test('after a restore nothing is sent without accepting the duplicate risk', async ({ page }) => {
+  await mockApi(page, { restored: true })
+  await page.goto('/data')
+  await page.getByRole('button', { name: 'Send them' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Reason').fill('Host lost its disk')
+  await dialog.getByRole('button', { name: 'Send them' }).click()
+  await expect(dialog).toBeVisible()
+  await dialog.getByLabel(/may get a message twice/).check()
+  const request = page.waitForRequest((r) => r.url().endsWith('/restoration/decide'))
+  await dialog.getByRole('button', { name: 'Send them' }).click()
+  expect((await request).postDataJSON()).toEqual({ decision: 'release', acknowledge_duplicate_risk: true, reason: 'Host lost its disk' })
+  await expect(page.getByText('42 messages released')).toBeVisible()
+})
+
+test('the switch to another database says how long mail pauses and that there is no way back', async ({ page }) => {
+  await mockApi(page)
+  await page.goto('/data')
+  await page.getByRole('button', { name: 'Switch over' }).click()
+  await expect(page.getByRole('dialog')).toContainText('about 7.4 s')
+  await expect(page.getByRole('dialog')).toContainText('going back means moving everything again')
+  await page.getByRole('dialog').getByRole('button', { name: 'Switch over' }).click()
+  await expect(page.getByText('The switch begins as soon as the copy is ready')).toBeVisible()
 })

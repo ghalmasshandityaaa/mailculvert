@@ -1,13 +1,12 @@
 import { useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Check, Minus, X } from 'lucide-react'
 import { ErrorState, Field, FormError, RowsSkeleton } from '@/components/page'
 import { NativeSelect } from '@/components/native-select'
+import { TestSteps } from '@/components/test-steps'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { api } from '@/lib/api'
-import { formatDuration } from '@/lib/format'
 import { providersQuery, useCan } from '@/lib/queries'
 import type { Account, AccountTest, ProviderField } from '@/lib/types'
 
@@ -118,8 +117,6 @@ export function AccountForm({ onCreated }: { onCreated: (account: Account) => vo
   )
 }
 
-const stepIcons = { passed: Check, failed: X, skipped: Minus }
-
 export function AccountTestPanel({ account, onEnabled }: { account: Account; onEnabled: () => void }) {
   const client = useQueryClient()
   const test = useMutation({
@@ -137,21 +134,7 @@ export function AccountTestPanel({ account, onEnabled }: { account: Account; onE
     <div className="space-y-4">
       <p className="text-sm text-muted-foreground">This checks the connection, TLS and sign-in for {account.name}. It sends no mail.</p>
       {test.data && (
-        <ol className="divide-y rounded-md border text-sm" aria-label="Test results">
-          {test.data.steps.map((step) => {
-            const Icon = stepIcons[step.status]
-            return (
-              <li key={step.name} className="flex gap-3 px-3 py-2">
-                <Icon aria-hidden className={step.status === 'failed' ? 'mt-0.5 size-4 text-destructive' : step.status === 'passed' ? 'mt-0.5 size-4 text-success' : 'mt-0.5 size-4 text-muted-foreground'} />
-                <div className="min-w-0 flex-1">
-                  <span className="font-medium">{step.name}</span> <span className="text-muted-foreground">{step.status}</span>
-                  <p className="break-words text-muted-foreground">{step.detail}</p>
-                </div>
-                <span className="text-xs text-muted-foreground tabular-nums">{formatDuration(step.duration_ms)}</span>
-              </li>
-            )
-          })}
-        </ol>
+        <TestSteps steps={test.data.steps} />
       )}
       <FormError error={test.error ?? enable.error} />
       <div className="flex gap-2">

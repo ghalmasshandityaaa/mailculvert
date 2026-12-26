@@ -1,9 +1,15 @@
-import type { Page } from '@playwright/test'
-import type { Account, Attempt, Credential, Message, MessageSummary, Period, PolicyDocument, SetupState, TimelineEvent } from '../src/lib/types'
+import type { Page, Route } from '@playwright/test'
+import { analytics } from './fixtures-analytics'
+import { operating } from './fixtures-operating'
+import { sources } from './fixtures-sources'
+import type { Account, Attempt, Credential, Member, Message, MessageSummary, Period, PolicyDocument, SetupState, TimelineEvent } from '../src/lib/types'
+
+/** The body for a call that this part of the dashboard owns, or undefined. `call` is like `GET /overview`. */
+export type Answer = (call: string, url: URL, route: Route) => unknown
 
 const now = Date.now()
-const at = (secondsAgo: number) => new Date(now - secondsAgo * 1000).toISOString()
-const id = (prefix: string, n: number) => `${prefix}_${String(n).padStart(26, '0')}`
+export const at = (secondsAgo: number) => new Date(now - secondsAgo * 1000).toISOString()
+export const id = (prefix: string, n: number) => `${prefix}_${String(n).padStart(26, '0')}`
 
 const states = ['delivered', 'provider_accepted', 'deferred', 'unknown', 'bounced', 'queued', 'dead', 'partial', 'sending', 'suppressed']
 const summary = (n: number): MessageSummary => ({
@@ -34,13 +40,15 @@ const attempt = (ordinal: number, outcome: string, account: number, name: string
 })
 const event = (n: number, kind: string, text: string): TimelineEvent => ({ id: id('evt', n), at: at(300 - n * 20), kind, recipient_id: null, attempt_id: null, summary: text, detail: {} })
 const account = (n: number, name: string, state: Account['state'], extra: Partial<Account> = {}): Account => ({
-  id: id('acc', n), workspace_id: null, provider: 'smtp', name, state, health: 'healthy', breaker: 'closed', settings: {}, secrets_set: [], senders: [{ pattern: '@example.com', verified_at: at(9000) }],
-  max_concurrency: 5, cost: null, capture_only: false, version: 1, blocked_reasons: [], ...extra,
+  id: id('acc', n), workspace_id: null, provider: 'smtp', name, state, health: 'healthy', breaker: 'closed', settings: {}, secrets_set: [], senders: [{ pattern: '@example.com', verified_at: at(9000), workspace_ids: [id('wsp', 1)] }],
+  max_concurrency: 5, cost: null, capture_only: false, version: 1, blocked_reasons: [], events: { supported: false, configured: false, last_event_at: null }, details_hidden: false, ...extra,
 })
 
 const depth = (cls: string, state: string, jobs: number, age: number, paused = false) => ({ project_id: id('prj', 1), environment: 'production', class: cls, state, paused, jobs, oldest_at: at(age), oldest_age_seconds: age })
 const limit = (n: number, kind: string, owner: string, cap: number, remaining: number, period: Period, exhausted_at: string | null = null, is_shared = false) => ({ id: id('lim', n), owner: { kind, id: owner }, purpose: 'cap', unit: 'recipients', cap, period, version: 1, is_shared, consumed: is_shared ? null : cap - remaining, reserved: is_shared ? null : 0, remaining, next_reset_at: at(-20000), exhausted_at })
-const credential = (n: number, name: string, revoked_at: string | null): Credential => ({ id: id('key', n), project_id: id('prj', 1), environment: 'production', kind: n % 2 ? 'smtp' : 'api', name, created_at: at(900000), expires_at: null, revoked_at })
+const member = (n: number, name: string, role: string, scope: Record<string, string>): Member => ({ id: id('usr', n), email: `${name.split(' ')[0]?.toLowerCase()}@example.com`, display_name: name, disabled: false, second_factor: n === 1, created_at: at(9_000_000), last_sign_in_at: at(3000 * n),
+  grants: [{ id: id('grn', n), principal_id: id('usr', n), role, role_name: role, permissions: [], scope, expires_at: null, identity_provider_id: null, granted_by: id('usr', 1), created_at: at(9_000_000) }] })
+const credential = (n: number, name: string, revoked_at: string | null): Credential => ({ id: id('key', n), project_id: id('prj', 1), environment: 'production', kind: n % 2 ? 'smtp' : 'api', name, created_at: at(900000), expires_at: null, previous_expires_at: null, revoked_at })
 const policy: PolicyDocument = {
   rules: [{ name: 'One-time codes', when: { class: 'otp' }, action: { use_pool: id('pol', 1) } }, { name: 'Weekend', when: { any: [{ class: 'marketing' }, { recipient_domain: 'example.org' }] }, action: 'deny' }],
   default: { use_pool: id('pol', 2) },
@@ -51,10 +59,10 @@ const policy: PolicyDocument = {
   limits: { max_attempts: 8, max_elapsed_seconds: 86_400, cooldown_seconds: 60 },
 }
 
-export type Options = { setup?: SetupState; signedIn?: boolean; accounts?: Account[]; messages?: 'many' | 'none' | 'denied' | 'down' }
+export type Options = { setup?: SetupState; signedIn?: boolean; accounts?: Account[]; messages?: 'many' | 'none' | 'denied' | 'down'; secondFactor?: 'enroll' | 'verify' | null; restored?: boolean }
 
 /** Answers every API call from fixtures. Unknown calls fail loudly, so the UI cannot depend on an undocumented route. */
-export async function mockApi(page: Page, { setup = 'complete', signedIn = true, accounts, messages = 'many' }: Options = {}) {
+export async function mockApi(page: Page, { setup = 'complete', signedIn = true, accounts, messages = 'many', secondFactor = null, restored = false }: Options = {}) {
   const list = (items: unknown[], next_cursor: string | null = null) => ({ json: { items, next_cursor } })
   const problem = (status: number, code: string, detail: string) => ({ status, contentType: 'application/problem+json', json: { status, code, detail, request_id: id('req', 1) } })
   // A fulfilled route always ends, which EventSource treats as a lost connection.
@@ -79,9 +87,36 @@ export async function mockApi(page: Page, { setup = 'complete', signedIn = true,
     if (call === 'GET /setup') return route.fulfill({ json: { state: setup } })
     if (call === 'GET /session') {
       if (!signedIn) return route.fulfill(problem(401, 'authentication_required', 'Sign in to continue.'))
-      return route.fulfill({ json: { user: { id: id('usr', 1), email: 'ops@example.com', display_name: 'Ada Operator' }, csrf_token: 'test', verified_at: at(10),
-        grants: [{ role: 'super_admin', scope: {}, permissions: ['message.read', 'provider.manage', 'settings.manage', 'queue.control', 'message.replay', 'message.resolve_unknown', 'route.manage', 'quota.manage', 'credential.manage'], expires_at: null }] } })
+      return route.fulfill({ json: { user: { id: id('usr', 1), email: 'ops@example.com', display_name: 'Ada Operator' }, csrf_token: 'test', verified_at: at(10), second_factor: secondFactor,
+        grants: [{ role: 'super_admin', scope: {}, permissions: ['message.read', 'provider.manage', 'settings.manage', 'queue.control', 'message.replay', 'message.resolve_unknown', 'route.manage', 'quota.manage', 'credential.manage', 'provider.read', 'route.read', 'quota.read', 'member.manage', 'role.manage', 'storage.manage', 'backup.manage', 'key.manage', 'metrics.read', 'audit.read', 'export.create', 'alert.manage', 'incident.acknowledge', 'source.manage', 'message.read_sensitive', 'message.send'], expires_at: null }] } })
     }
+    if (call === 'GET /session/options') return route.fulfill({ json: { password: true, passkeys: true, identity_providers: [{ id: id('idp', 1), name: 'Example SSO' }] } })
+    if (call === 'POST /session/oidc') return route.fulfill({ json: { authorization_url: '/recovery?from=provider' } })
+    if (call === 'POST /session/oidc/complete') return route.fulfill(problem(401, 'authentication_failed', 'This sign-in was not accepted.'))
+    if (call === 'POST /invitations/accept') return route.fulfill(problem(409, 'conflict', 'This address already has an account. Sign in, then open the link again.'))
+    if (call === 'POST /recovery') return route.fulfill(problem(401, 'authentication_failed', 'The code is wrong or no longer valid.'))
+    if (call === 'GET /session/factors') return route.fulfill({ json: { password: true, totp: false, passkeys: [], recovery_codes_left: 0 } })
+    if (call === 'POST /session/totp') return route.fulfill({ json: { challenge: 'c', secret: 'JBSWY3DPEHPK3PXP', url: 'otpauth://totp/Mailculvert:ops@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Mailculvert' } })
+    if (call === 'POST /session/totp/confirm') return route.fulfill({ json: { recovery_codes: Array.from({ length: 10 }, (_, i) => `abcd-${i}efg-hjkm`) } })
+    if (call === 'GET /session/identities') return route.fulfill(list([]))
+    if (call === 'GET /sessions') return route.fulfill(list([{ id: id('ses', 1), current: true, created_at: at(500), last_seen_at: at(1), expires_at: at(-9000), source: '203.0.113.7', user_agent: 'Firefox on Linux' }, { id: id('ses', 2), current: false, created_at: at(50000), last_seen_at: at(4000), expires_at: at(-9000), source: '198.51.100.20', user_agent: '' }]))
+    if (call === 'GET /session/history') return route.fulfill(list([{ id: id('evt', 1), at: at(500), method: 'password', succeeded: true, source: '203.0.113.7' }, { id: id('evt', 2), at: at(900), method: 'password', succeeded: false, source: '192.0.2.99' }]))
+    if (call === 'GET /members') return route.fulfill(list([member(1, 'Ada Operator', 'super_admin', {}), member(2, 'Budi Santoso', 'developer', { workspace_id: id('wsp', 1), project_id: id('prj', 1), environment: 'staging' })]))
+    if (call === `GET /members/${id('usr', 2)}/permissions`) return route.fulfill(list([{ permission: 'message.read', grant_id: id('grn', 2) }]))
+    if (call === 'GET /roles') return route.fulfill(list([{ id: id('rol', 1), workspace_id: id('wsp', 1), name: 'Support', permissions: ['message.read', 'message.replay'], version: 2 }]))
+    if (call === 'GET /invitations') return route.fulfill(list([]))
+    if (call === 'POST /invitations') return route.fulfill({ status: 201, json: { invitation: { id: id('inv', 1), email: 'new@example.com', role: 'viewer', scope: {}, grant_expires_at: null, invited_by: id('usr', 1), created_at: at(0), expires_at: at(-600000) }, link: 'https://mail.example.com/invitation#mc_invite_example' } })
+    if (call === 'GET /service-accounts') return route.fulfill(list([{ id: id('sva', 1), workspace_id: id('wsp', 1), name: 'Deployment', disabled: false, created_at: at(90000), grants: [], tokens: [{ id: id('tok', 1), name: 'CI', allowed_networks: [], created_at: at(9000), expires_at: at(-900000), revoked_at: null, last_used_at: null }] }]))
+    if (call === 'GET /storage') return route.fulfill({ json: { active: 'sqlite', is_configured: true, moves: [{ id: id('mov', 1), state: 'ready', source: 'sqlite', target: 'postgres at db.internal', started_by: id('usr', 1), started_at: at(900), switch_requested_at: null, switched_at: null, finished_at: null, source_deleted_at: null, rows_total: 91000, rows_done: 91000, expected_pause_ms: 7400, pause_started_at: null, pause_ms: null, problem: 'still_sending', verified: null, bodies_missing: null }] } })
+    if (call === `POST /storage/moves/${id('mov', 1)}/switch`) return route.fulfill({ status: 202 })
+    if (call === 'GET /backups') return route.fulfill({ json: { directory: '/data/backups', every_hours: 24, keep: 7, version: 2, last_done_at: at(200000), failed: 'target_full', overdue: true, backups: [
+      { id: id('bak', 2), cause: 'schedule', state: 'failed', started_at: at(9000), finished_at: at(8990), file: null, bytes: null, messages: null, bodies_missing: null, key_version: null, problem: 'target_full' },
+      { id: id('bak', 1), cause: 'schedule', state: 'done', started_at: at(200000), finished_at: at(199900), file: '/data/backups/mailculvert-20261223.mcb', bytes: 48_000_000, messages: 91000, bodies_missing: 0, key_version: 1, problem: null }] } })
+    if (call === 'GET /restoration') return restored ? route.fulfill({ json: { backup_at: at(90000), restored_at: at(500), paused: 40, paused_before: 0, held: 2, quotas_marked_at: null, decided_at: null } }) : route.fulfill(problem(404, 'not_found', 'This installation was never restored.'))
+    if (call === 'POST /restoration/decide') return route.fulfill({ json: { messages: 42 } })
+    if (call === 'GET /keys') return route.fulfill({ json: { versions: [{ version: 2, state: 'active', values: 91000, backups: 0, in_use_by: 1 }, { version: 1, state: 'available', values: 0, backups: 1, in_use_by: 0 }], counted_at: at(60), remaining: 0, unreadable: 0 } })
+    if (call === 'GET /security') return route.fulfill({ json: { require_second_factor: false, password_sign_in: true, version: 3 } })
+    if (call === 'GET /identity-providers') return route.fulfill(list([{ id: id('idp', 1), name: 'Example SSO', issuer: 'https://sso.example.com/realms/main', client_id: 'mailculvert', client_secret_set: true, groups_claim: 'groups', domains: [], rules: [], satisfies_second_factor: false, allow_internal_destination: false, enabled: true, version: 1 }]))
     if (call === 'POST /session/verify') {
       verified = route.request().postDataJSON().password === 'correct horse battery'
       return route.fulfill(verified ? { status: 204 } : problem(401, 'authentication_failed', 'The password is wrong.'))
@@ -89,7 +124,7 @@ export async function mockApi(page: Page, { setup = 'complete', signedIn = true,
     if (call === 'POST /credentials') {
       if (!verified) return route.fulfill(problem(403, 'verification_required', 'Confirm your password to continue.'))
       return route.fulfill({ status: 201, json: { username: 'mc_smtp_abc', secret: 'shown-once', smtp_endpoint: { host: 'mail.example.com', starttls_port: 2525, tls_port: 4650 },
-        credential: { id: id('key', 1), project_id: id('prj', 1), environment: 'production', kind: 'smtp', name: 'Shop', created_at: at(1), expires_at: null, revoked_at: null } } })
+        credential: { id: id('key', 1), project_id: id('prj', 1), environment: 'production', kind: 'smtp', name: 'Shop', created_at: at(1), expires_at: null, previous_expires_at: null, revoked_at: null } } })
     }
     if (call === 'POST /session') return route.fulfill(problem(401, 'authentication_failed', 'The email or password is wrong.'))
     if (call === 'GET /projects') return route.fulfill(list([{ id: id('prj', 1), workspace_id: id('wsp', 1), name: 'Storefront', environments: ['development', 'staging', 'production'] }]))
@@ -102,7 +137,7 @@ export async function mockApi(page: Page, { setup = 'complete', signedIn = true,
         { name: 'password', label: 'Password', kind: 'text', required: false, secret: true, options: [] }] }]))
     if (call === 'GET /accounts') return route.fulfill(list(accounts ?? [
       account(1, 'Primary SES', 'enabled'), account(2, 'Brevo backup', 'enabled', { health: 'degraded', blocked_reasons: ['breaker_open'] }),
-      account(3, 'Resend', 'draft'), account(4, 'Mailpit', 'tested', { capture_only: true })]))
+      account(3, 'Resend', 'draft', { provider: 'resend', events: { supported: true, configured: false, last_event_at: null } }), account(4, 'Mailpit', 'tested', { capture_only: true })]))
     if (call === 'GET /messages') {
       if (messages === 'denied') return route.fulfill(problem(403, 'permission_denied', 'You need permission to read messages in this project.'))
       if (messages === 'down') return route.abort('connectionrefused')
@@ -146,6 +181,10 @@ export async function mockApi(page: Page, { setup = 'complete', signedIn = true,
     if (call === 'GET /suppressions') return route.fulfill(list([['j***@example.net', 'hard_bounce', null], ['m***@example.org', 'complaint', id('prj', 1)]].map(([address, reason, project_id], i) => ({ id: id('sup', i), workspace_id: id('wsp', 1), project_id, address, reason, created_at: at(80000), expires_at: null, sensitive: false }))))
     if (call === 'POST /suppressions/import') return route.fulfill({ json: { added: 1, already_present: 1, invalid: [2] } })
     if (call === 'GET /credentials') return route.fulfill(list([credential(1, 'Shop backend', null), credential(2, 'Old worker', at(4000))]))
+    for (const answer of [analytics, sources, operating]) {
+      const json = answer(call, url, route)
+      if (json !== undefined) return route.fulfill({ json })
+    }
     throw new Error(`no fixture for ${call}`)
   })
 }

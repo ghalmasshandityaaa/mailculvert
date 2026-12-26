@@ -3,6 +3,7 @@ import { RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ApiError } from '@/lib/api'
+import { formatDateTime } from '@/lib/format'
 
 export function PageHeader({ title, description, actions }: { title: ReactNode; description?: ReactNode; actions?: ReactNode }) {
   return (
@@ -40,6 +41,17 @@ export function ErrorState({ error, retry }: { error: unknown; retry?: () => voi
           <RefreshCw aria-hidden /> Try again
         </Button>
       )}
+    </div>
+  )
+}
+
+/** Data from before a refresh that failed. */
+export function StaleNotice({ query }: { query: { isRefetchError: boolean; dataUpdatedAt: number; refetch: () => unknown } }) {
+  if (!query.isRefetchError) return null
+  return (
+    <div role="status" className="flex flex-wrap items-center justify-between gap-2 border-b bg-warning/10 px-4 py-1.5 text-sm md:px-6">
+      <span>This could not be refreshed. What you see is from {formatDateTime(new Date(query.dataUpdatedAt).toISOString())}.</span>
+      <Button variant="outline" size="sm" onClick={() => void query.refetch()}>Try again</Button>
     </div>
   )
 }

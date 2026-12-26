@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { AccountForm, AccountTestPanel } from '@/components/account-form'
+import { AccountManage } from '@/components/account-manage'
 import { EmptyState, ErrorState, PageHeader, RowsSkeleton } from '@/components/page'
 import { StateLabel } from '@/components/state'
 import { Button } from '@/components/ui/button'
@@ -17,8 +18,10 @@ export function Accounts() {
   const accounts = useQuery(accountsQuery)
   const canManage = useCan('provider.manage')
   const [open, setOpen] = useState(false)
-  const [testing, setTesting] = useState<Account>()
-  const add = canManage && <Button onClick={() => { setTesting(undefined); setOpen(true) }}>Add account</Button>
+  const [testingId, setTestingId] = useState<string>()
+  // From the list, so that it shows the state after each change.
+  const testing = accounts.data?.items.find((a) => a.id === testingId)
+  const add = canManage && <Button onClick={() => { setTestingId(undefined); setOpen(true) }}>Add account</Button>
   return (
     <>
       <PageHeader title="Sending accounts" actions={accounts.data?.items.length ? add : undefined} />
@@ -35,7 +38,7 @@ export function Accounts() {
               <div className="order-last col-span-2 flex flex-wrap gap-x-4 md:order-none md:col-span-1"><StateLabel state={account.state} /><span className="md:hidden"><Health account={account} /></span></div>
               <div className="hidden md:block"><Health account={account} /></div>
               <div className="order-last col-span-2 text-muted-foreground empty:hidden md:order-none md:col-span-1 md:empty:block">{account.blocked_reasons.length > 0 && `Not usable: ${account.blocked_reasons.map(humanize).join(', ').toLowerCase()}`}</div>
-              <div className="text-right">{canManage && <Button variant="outline" size="sm" onClick={() => { setTesting(account); setOpen(true) }}>Test<span className="sr-only"> {account.name}</span></Button>}</div>
+              <div className="text-right">{canManage && <Button variant="outline" size="sm" onClick={() => { setTestingId(account.id); setOpen(true) }}>Manage<span className="sr-only"> {account.name}</span></Button>}</div>
             </li>
           ))}
         </ul>
@@ -43,10 +46,10 @@ export function Accounts() {
       <Sheet open={open} onOpenChange={setOpen}>
         <SheetContent className="overflow-y-auto sm:max-w-md">
           <SheetHeader>
-            <SheetTitle>{testing ? 'Test connection' : 'Add a sending account'}</SheetTitle>
-            <SheetDescription>{testing ? testing.name : 'It stays a draft until a connection test passes.'}</SheetDescription>
+            <SheetTitle>{testing ? testing.name : 'Add a sending account'}</SheetTitle>
+            <SheetDescription>{testing ? `${humanize(testing.provider)}, ${testing.state}` : 'It stays a draft until a connection test passes.'}</SheetDescription>
           </SheetHeader>
-          <div className="px-4 pb-6">{testing ? <AccountTestPanel account={testing} onEnabled={() => setOpen(false)} /> : <AccountForm onCreated={setTesting} />}</div>
+          <div className="px-4 pb-6">{testing ? <><AccountTestPanel key={testing.id} account={testing} onEnabled={() => setOpen(false)} /><AccountManage account={testing} /></> : <AccountForm onCreated={(account) => setTestingId(account.id)} />}</div>
         </SheetContent>
       </Sheet>
     </>
