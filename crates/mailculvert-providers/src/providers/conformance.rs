@@ -155,6 +155,9 @@ pub async fn unsigned_receive(kind: &str, settings: Value, body: &str) -> Vec<We
 pub struct Logs {
     text: Arc<Mutex<Vec<u8>>>,
     _guard: tracing::subscriber::DefaultGuard,
+    // With a single subscriber, tracing asks the thread that first reaches an event whether anybody
+    // listens, and remembers the answer for all. A second one makes it ask the subscribers instead.
+    _second: tracing::Dispatch,
 }
 
 #[derive(Clone)]
@@ -184,10 +187,14 @@ impl Logs {
             .with_max_level(tracing::Level::TRACE)
             .with_writer(Sink(Arc::clone(&text)))
             .finish();
-        Self {
+        let logs = Self {
             text,
             _guard: tracing::subscriber::set_default(subscriber),
-        }
+            _second: tracing::Dispatch::new(tracing_subscriber::registry()),
+        };
+        tracing::trace!("the log is captured");
+        assert!(logs.text().contains("the log is captured"));
+        logs
     }
 
     pub fn text(&self) -> String {

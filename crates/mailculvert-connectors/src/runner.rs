@@ -268,6 +268,11 @@ impl Runner {
             failures += 1;
             tracing::warn!(event = "source.failed", source = %self.record.id, %error);
             self.enter(SourceState::Failing, Some(error.to_string()));
+            if matches!(error, SourceError::Final(_)) {
+                self.until_not(Wish::Run, desired).await;
+                failures = 0;
+                continue;
+            }
             tokio::select! {
                 () = tokio::time::sleep(self.shared.backoff(failures)) => {}
                 () = self.until_not(Wish::Run, desired) => {}

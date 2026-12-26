@@ -345,7 +345,7 @@ A change is one of these; all are made or none, and only the result counts:
 
 `source` is `{ kind, name, settings, secrets, senders, null_sender, classes, max_size, max_recipients, concurrency, prefetch, rate_per_second, allow_internal_destination }`. A host in the own network and a kind that reads a local file need `settings.manage` and a recent verification.
 
-`prefetch` is an upper limit: the gateway takes fewer messages at once when large ones could fill its memory. A message above twice `max_size` and 1 MiB is refused with `message_too_large` before it is read. Two sources of one workspace cannot read the same place, which is 422 `same_place`.
+`prefetch` is an upper limit: the gateway takes fewer messages at once when large ones could fill its memory. A message above twice `max_size` and 1 MiB is refused with `message_too_large` before it is read. Two sources of one workspace cannot read the same place, which is 422 `same_place`. A workspace can have 50 sources; one more is 422 `too_many_sources`.
 
 In `secrets`, of a source and of an alert channel, a text sets the secret of that name and `null` removes the stored one. A stored one that is not named stays while the settings do. When the settings change, each stored one must be named, or the answer is 422 with its path and the code `secret_required`: a password never follows a source to another server, and none is dropped in silence.
 

@@ -318,6 +318,9 @@ async fn secrets_and_addresses_stay_out_of_logs_and_notices() {
         .with_writer(move || writer.clone())
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
+    // With a single subscriber, tracing asks the thread that first reaches an event whether anybody
+    // listens, and remembers the answer for all. A second one makes it ask the subscribers instead.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
     let contact = Target::Contact {
         channel: channel_id(2),
         address: "ops@example.net".parse().unwrap(),

@@ -16,9 +16,10 @@
 //! **Loss:** QoS 0 messages are gone while nobody is connected. Those that the gateway drops because
 //! [`BUFFER`] wait, or holds when it stops, are counted.
 //!
-//! **Size:** an MQTT 5 broker silently drops what is larger than the limit that a client announces, and with
-//! 3.1.1 a smaller limit of the library would end the connection at each redelivery. So every packet is taken,
-//! and [`Pump`] reads no further while too much waits.
+//! **Size:** packets are taken up to the largest message of the gateway, so that one that is too large only for
+//! the source is refused with a reason. An MQTT 5 broker hears of the limit and drops larger ones without a
+//! word. With 3.1.1 it sends them, again after each connection, so the source stops and says why. [`Pump`]
+//! reads no further while too much waits.
 //!
 //! **Retained** messages are old news that a broker repeats at each subscription. They are not mail.
 //!
@@ -57,7 +58,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     connectors::{Shared, step},
     inbox::{Inbox, Load, Sender},
-    message::ENVELOPE_ATTRIBUTE,
+    message::{ENVELOPE_ATTRIBUTE, max_source_size},
     runner::lock,
     settings::{Server, Settings, TLS_FAILED},
     source::{Arrival, Client, Outcome, Payload, Receipt, Refusal, Session, SourceError},
@@ -69,7 +70,9 @@ const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// QoS 0 messages that wait for the runner. The broker does not hold back, so more are dropped.
 const BUFFER: usize = 1024;
 /// The largest packet of the protocol.
-const MAX_PACKET: usize = 268_435_455;
+const MAX_PACKET: u32 = 268_435_455;
+/// For the topic and the properties, next to the message. Each has up to 64 KiB.
+const HEADER_ROOM: u64 = 256 * 1024;
 /// The longest time without a look at the connection, which must be kept alive.
 const PUMP_PAUSE: Duration = Duration::from_secs(5);
 const KEY_PROPERTY: &str = "mailculvert-idempotency-key";
@@ -91,6 +94,8 @@ struct Mqtt {
     /// Bytes that may wait for the runner.
     share: u64,
     limit: u64,
+    /// The largest packet that is taken.
+    max_packet: u32,
     egress: Egress,
     entropy: Arc<dyn Entropy>,
 }
@@ -123,6 +128,7 @@ pub(crate) fn client(source: &StoredSource, shared: &Shared) -> Outcome<Box<dyn 
             "This is a topic without wildcards that the source does not read.",
         ));
     }
+    let max_packet = max_source_size(shared.config.max_size).saturating_add(HEADER_ROOM);
     Ok(Box::new(Mqtt {
         server: settings.server()?,
         username: settings.text("username")?,
@@ -137,9 +143,10 @@ pub(crate) fn client(source: &StoredSource, shared: &Shared) -> Outcome<Box<dyn 
         },
         refuses_keyless: settings.text("without_key")? != "accept",
         dead_letters: dead_letters.map(Arc::from),
-        prefetch: u16::try_from(shared.at_once(&source.record)).unwrap_or(u16::MAX),
+        prefetch: u16::try_from(shared.at_once_of(&source.record, max_packet)).unwrap_or(u16::MAX),
         share: shared.share(),
         limit: shared.limit(&source.record),
+        max_packet: u32::try_from(max_packet).map_or(MAX_PACKET, |size| size.min(MAX_PACKET)),
         egress: shared.egress.clone(),
         entropy: Arc::clone(&shared.entropy),
     }))
@@ -295,7 +302,8 @@ impl Mqtt {
                 options.set_session_store(NothingKept);
             }
             // After the other properties: setting those puts the limit of 10 KiB back.
-            options.set_incoming_packet_size_limit(v5::IncomingPacketSizeLimit::Unlimited);
+            let limit = v5::IncomingPacketSizeLimit::Bytes(self.max_packet);
+            options.set_incoming_packet_size_limit(limit);
             if let Some(tls) = tls {
                 options.set_transport(Transport::tls_with_config(tls));
             }
@@ -308,7 +316,7 @@ impl Mqtt {
             options.set_keep_alive(KEEP_ALIVE_SECONDS);
             options.set_credentials(user, password);
             options.set_ack_mode(v4::AckMode::Manual);
-            options.set_max_packet_size(MAX_PACKET, MAX_PACKET);
+            options.set_max_packet_size(self.max_packet as usize, MAX_PACKET as usize);
             options.set_clean_session(!keeps_session);
             if let Some(tls) = tls {
                 options.set_transport(Transport4::tls_with_config(tls));
@@ -386,6 +394,10 @@ const REFUSED: SourceError =
     SourceError::Failed("the MQTT broker refused the sign-in or the client ID");
 const TAKEN_OVER: SourceError =
     SourceError::Failed("another client connected with the same client ID");
+const TOO_LARGE: SourceError = SourceError::Final(
+    "the broker sends a message that is larger than the gateway takes, and would send it again after each \
+     connection; remove it from the session at the broker, then pause and resume the source",
+);
 const NO_CONNECTION: SourceError =
     SourceError::Failed("the connection to the MQTT broker was lost or could not be made");
 
@@ -406,6 +418,9 @@ fn problem_v5(error: &v5::ConnectionError) -> SourceError {
             reason_code: v5::DisconnectReasonCode::SessionTakenOver,
             ..
         }) => TAKEN_OVER,
+        v5::ConnectionError::MqttState(v5::StateError::Deserialization(
+            v5::mqttbytes::Error::PayloadSizeLimitExceeded { .. },
+        )) => TOO_LARGE,
         _ => NO_CONNECTION,
     }
 }
@@ -414,6 +429,9 @@ fn problem_v4(error: &v4::ConnectionError) -> SourceError {
     match error {
         v4::ConnectionError::ConnectionRefused(_) => REFUSED,
         v4::ConnectionError::Tls(_) => SourceError::Failed(TLS_FAILED),
+        v4::ConnectionError::MqttState(v4::StateError::Deserialization(
+            v4::mqttbytes::Error::PayloadSizeLimitExceeded(_),
+        )) => TOO_LARGE,
         v4::ConnectionError::Io(error) => problem_io(error),
         _ => NO_CONNECTION,
     }

@@ -122,6 +122,24 @@ fn a_source_stays_in_its_project_and_alone_at_its_place() {
     assert_eq!(edited.unwrap().sources[0].version, 2);
 }
 
+#[test]
+fn a_workspace_has_a_limited_number_of_sources() {
+    let put = |n, tenant_number| {
+        let tenant = tenant(tenant_number);
+        SetOrder::Put(Box::new(SourceRecord {
+            tenant,
+            ..record(n, true)
+        }))
+    };
+    let full = set(true, true, (1..=50).map(|n| record(n, true)).collect());
+    let refused = full.apply(vec![put(51, 1), put(52, 1)]);
+    assert_eq!(refused, Err(SetRefusal::TooMany(vec![id(51), id(52)])));
+    assert!(full.apply(vec![put(51, 2)]).is_ok(), "another workspace");
+    assert!(full.apply(vec![put(50, 1)]).is_ok(), "an edit");
+    let swapped = full.apply(vec![put(51, 1), SetOrder::Remove(id(1))]);
+    assert!(swapped.is_ok(), "only the result counts");
+}
+
 fn order() -> impl Strategy<Value = SetOrder> {
     let source = 1..5_u8;
     prop_oneof![

@@ -18,13 +18,21 @@ pub async fn race(site: &Site, accounts: &[AccountId], limit: LimitId) {
         .unwrap();
     assert!(matches!(prepared, Prepared::Ready { .. }));
 
-    // One after another: a thousand at once would only wait for a connection.
-    let mut jobs = Vec::new();
-    for _ in 0..1000 {
-        jobs.push(site.submit_leased(1).await);
+    // Eight at a time: a thousand at once would only wait for a connection.
+    let mut submissions = JoinSet::new();
+    for _ in 0..8 {
+        let site = site.clone();
+        submissions.spawn(async move {
+            let mut jobs = Vec::with_capacity(125);
+            for _ in 0..125 {
+                jobs.push(site.submit_leased(1).await);
+            }
+            jobs
+        });
     }
+    let jobs = submissions.join_all().await.into_iter().flatten();
     let mut attempts = JoinSet::new();
-    for (i, job) in jobs.into_iter().enumerate() {
+    for (i, job) in jobs.enumerate() {
         let (site, account) = (site.clone(), accounts[i % accounts.len()]);
         attempts.spawn(async move {
             let prepared = site
