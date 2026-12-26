@@ -43,6 +43,10 @@ FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872
 COPY --from=build --chown=65532:65532 /out/volumes/ /
 COPY --from=build /out/usr/local/bin/mailculvert /usr/local/bin/mailculvert
 COPY LICENSE THIRD-PARTY-NOTICES.md /usr/share/doc/mailculvert/
+# The rest of the file system may be read-only, and SQLite stops when it cannot make a temporary file.
+ENV SQLITE_TMPDIR=/data
+# Large bodies go back to the system once they are sent. Without it the process keeps several hundred megabytes.
+ENV MALLOC_MMAP_THRESHOLD_=131072
 USER 65532:65532
 VOLUME ["/data", "/keys"]
 EXPOSE 8080 2525 4650

@@ -30,8 +30,8 @@ pub trait Entropy: Send + Sync + 'static {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    #[error("storage is unavailable")]
-    Unavailable(#[source] Box<dyn Error + Send + Sync>),
+    #[error("storage is unavailable: {0}")]
+    Unavailable(Box<dyn Error + Send + Sync>),
     #[error("the disk reserve is reached")]
     Full,
     /// This instance is attached to a database that has been replaced.

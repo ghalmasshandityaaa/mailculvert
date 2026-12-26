@@ -25,3 +25,15 @@ jobs:
       # Lets a test mount small file systems of its own.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo nextest run -p mailculvert --test faults --run-ignored all --locked -j 1
+
+  # The image as it is released: read-only, without a temporary directory, with more mail than it can send at once.
+  load:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: grafana/setup-k6-action@c47136d33d365efbeb9ae7266908b5dcf98cdece # v1.3.0
+      - run: docker build --tag mailculvert:local .
+      - run: deploy/check-image-install.sh mailculvert:local
+      - run: bench/load.py mailculvert:local --check

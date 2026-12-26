@@ -7,7 +7,7 @@
 
 Every message goes to a Mailpit container. At the end, what was accepted is compared with what arrived.
 """
-import argparse, json, os, pathlib, smtplib, ssl, subprocess, sys, tempfile, threading, time, urllib.request
+import argparse, json, os, pathlib, signal, smtplib, ssl, subprocess, sys, tempfile, threading, time, urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 URL, PIT, SMTP = "http://127.0.0.1:18080", "http://127.0.0.1:18026", 12525
@@ -15,10 +15,12 @@ PROJECT = "mailculvert-load"
 # Generous on purpose: they catch a change of kind, not the noise of a shared runner.
 BUDGETS = {"p95_ms": 500, "peak_mib": 512, "idle_growth_mib": 64}
 
+signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
 args = argparse.ArgumentParser()
 args.add_argument("image")
 args.add_argument("--duration", default="30s")
 args.add_argument("--soak")
+args.add_argument("--only", action="append", help="a word of the loads to run, such as attachment; can be repeated")
 args.add_argument("--check", action="store_true")
 args.add_argument("--cpus", default="")
 args = args.parse_args()
@@ -76,7 +78,7 @@ def settled(expected):
     """Seconds until everything accepted has arrived."""
     began = time.monotonic()
     while (now := captured()) < expected:
-        if time.monotonic() - began > 900:
+        if time.monotonic() - began > 180:
             sys.exit(f"LOST: {expected} accepted, {now} arrived")
         time.sleep(0.5)
     time.sleep(3)
@@ -176,6 +178,8 @@ try:
         ("REST, 50 recipients", 1, lambda: rest("many", args.duration, 8)),
         ("REST, 5 MiB attachment", 1, lambda: rest("large", args.duration, 4)),
     ]
+    if args.only:
+        runs = [run for word in args.only for run in runs if word in run[0]]
     print("| Load | Accepted | Per second | Median ms | p95 ms | p99 ms | Longest ms | Peak MiB | All arrived after s |")
     print("|---|---|---|---|---|---|---|---|---|", flush=True)
     for name, copies, run in runs:
