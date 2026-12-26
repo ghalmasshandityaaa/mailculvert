@@ -9,4 +9,4 @@ regexes = ['mc_api_0123456789abcdef_0123456789abcdefghjkmnpqrstvwxyz']
 [[allowlists]]
 description = "Made-up provider keys in tests, and the idempotency key of the example in the dashboard"
 regexTarget = "match"
-regexes = ['Canary123', 'order-1042-receipt']
+regexes = ['Canary123', 'order-1042-receipt', 'whsec_c2VjcmV0LXNlY3JldC1zZWNyZXQtc2VjcmV0']

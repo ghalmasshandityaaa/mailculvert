@@ -324,7 +324,9 @@ pub async fn a_reading_corrects_both_ways_and_a_failed_one_nothing(backend: &Bac
     assert!(waits[1] > Duration::from_secs(20 * 60), "{waits:?}");
     assert!(waits[2] > Duration::from_secs(19 * 3600), "{waits:?}");
     assert_eq!(desk.used(id).await.elsewhere, 99);
-    assert_eq!(desk.job(blocked).await, JobState::Deferred);
+    // It may just be looked at again, and must go back to waiting.
+    desk.until(blocked, |state| state == JobState::Deferred)
+        .await;
 
     // Less than we counted: only what others had used comes back, and what waits goes on at once.
     let due = desk.reading(id).await.next_at.unwrap();

@@ -420,7 +420,11 @@ async fn envelope_and_refusal_without_a_dead_letter_subject(source: &JetStream) 
         assert!(quarantined[0].position.is_some());
     }
     assert_eq!(world.health().loss, None);
-    assert_eq!(world.health().lag.unwrap_or(0), 0);
+    // Measured from time to time.
+    until("nothing waits any more", async || {
+        world.health().lag.unwrap_or(0) == 0
+    })
+    .await;
     world.stop().await;
 }
 
