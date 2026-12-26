@@ -209,9 +209,9 @@ pub async fn sign_out(
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct ProjectQuery {
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     limit: Option<u32>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     cursor: Option<String>,
 }
 

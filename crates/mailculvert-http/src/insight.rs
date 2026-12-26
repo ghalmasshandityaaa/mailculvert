@@ -154,9 +154,9 @@ pub struct AuditQuery {
     action: Option<String>,
     /// A complete identifier.
     resource: Option<String>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     limit: Option<u32>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     cursor: Option<String>,
 }
 
@@ -318,9 +318,9 @@ pub struct LogQuery {
     level: Option<String>,
     /// A complete name, or its beginning up to a dot, such as `account`.
     event: Option<String>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     limit: Option<u32>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     cursor: Option<String>,
 }
 

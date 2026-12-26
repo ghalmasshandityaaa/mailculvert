@@ -27,11 +27,11 @@ pub struct SuppressionQuery {
     /// A complete address.
     address: Option<String>,
     /// Shows complete addresses where the caller holds `message.read_sensitive`. Audited.
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing_if = "crate::page::always")]
     reveal: bool,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     limit: Option<u32>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     cursor: Option<String>,
 }
 

@@ -1,4 +1,5 @@
 import type { Page, Route } from '@playwright/test'
+import document from '../openapi.json' with { type: 'json' }
 import { analytics } from './fixtures-analytics'
 import { gaps } from './fixtures-gaps'
 import { operating } from './fixtures-operating'
@@ -65,6 +66,18 @@ const policy: PolicyDocument = {
 
 export type Options = { setup?: SetupState; signedIn?: boolean; accounts?: Account[]; messages?: 'many' | 'none' | 'denied' | 'down'; secondFactor?: 'enroll' | 'verify' | null; restored?: boolean; several?: boolean; /** Answers before the fixtures do. */ first?: Answer }
 
+const operations = Object.entries(document.paths as Record<string, Record<string, { parameters?: { name: string; in: string }[] }>>)
+  .map(([path, methods]) => ({ pattern: new RegExp(`^${path.replace(/\{[^}]+\}/g, '[^/]+')}$`), literal: !path.includes('{'), methods }))
+  .sort((a, b) => Number(b.literal) - Number(a.literal))
+
+/** The gateway refuses query parameters that it does not know, so this does too. */
+function checkQuery(method: string, url: URL) {
+  const known = operations.find((o) => o.pattern.test(url.pathname) && o.methods[method.toLowerCase()])?.methods[method.toLowerCase()]
+  if (!known) throw new Error(`the API has no ${method} ${url.pathname}`)
+  const names = known.parameters?.filter((p) => p.in === 'query').map((p) => p.name) ?? []
+  for (const name of url.searchParams.keys()) if (!names.includes(name)) throw new Error(`${method} ${url.pathname} has no parameter ${name}`)
+}
+
 /** Answers every API call from fixtures. Unknown calls fail loudly, so the UI cannot depend on an undocumented route. */
 export async function mockApi(page: Page, { setup = 'complete', signedIn = true, accounts, messages = 'many', secondFactor = null, restored = false, several = false, first }: Options = {}) {
   const list = (items: unknown[], next_cursor: string | null = null) => ({ json: { items, next_cursor } })
@@ -88,6 +101,7 @@ export async function mockApi(page: Page, { setup = 'complete', signedIn = true,
     const url = new URL(route.request().url())
     const path = url.pathname.replace('/api/v1', '')
     const call = `${route.request().method()} ${path}`
+    checkQuery(route.request().method(), url)
     const own = first?.(call, url, route)
     if (own !== undefined) return route.fulfill({ json: own })
     const tenant = several ? severalWorkspaces(call, url, route) : undefined
