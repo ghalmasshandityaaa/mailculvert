@@ -1,5 +1,5 @@
 import { formatBytes } from './format'
-import type { Period, QuotaLimit } from './types'
+import type { Account, Period, ProviderManifest, QuotaGroup, QuotaLimit } from './types'
 
 export const periodNames: Record<Period['kind'], string> = {
   second: 'per second', minute: 'per minute', hour: 'per hour', rolling_24_hours: 'in any 24 hours',
@@ -12,3 +12,19 @@ export function describePeriod(period: Period): string {
   return 'zone' in period ? `${periodNames[period.kind]}, ${period.zone} time` : periodNames[period.kind]
 }
 export const describeLimit = (l: QuotaLimit) => `${amount(l, l.cap)} ${l.unit === 'bytes' ? '' : `${l.unit} `}${describePeriod(l.period)}`
+
+/** A limit that the provider counts too, so that others can use it up. */
+export const isCountedByProvider = ({ owner }: Pick<QuotaLimit, 'owner'>) => ['account', 'provider', 'quota_group'].includes(owner.kind)
+
+/** The provider that the gateway can ask how much of the limit is used. That works only over HTTP. */
+export function askableProvider({ owner }: Pick<QuotaLimit, 'owner'>, accounts: Account[], groups: QuotaGroup[], providers: ProviderManifest[]): ProviderManifest | undefined {
+  const members = owner.kind === 'account' ? [owner.id] : owner.kind === 'quota_group' ? groups.find((g) => g.id === owner.id)?.account_ids ?? [] : []
+  const account = accounts.find((a) => members.includes(a.id) && a.settings.transport === 'http')
+  return providers.find((p) => p.kind === account?.provider && p.usage)
+}
+
+/** What the form for a limit adds to its change. What is left out stays. */
+export const readProviderFields = (form: FormData, limit: QuotaLimit, provider?: ProviderManifest) => ({
+  ...(isCountedByProvider(limit) && { kept_free: Number(form.get('kept_free')) }),
+  ...(provider && { follows_provider: form.has('follows_provider') }),
+})

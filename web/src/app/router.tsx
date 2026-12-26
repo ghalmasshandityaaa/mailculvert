@@ -18,9 +18,10 @@ import { Logs } from '@/pages/logs'
 import { MessageDetail } from '@/pages/message'
 import { Messages } from '@/pages/messages'
 import { Overview } from '@/pages/overview'
+import { PersonalData } from '@/pages/personal-data'
 import { Queue } from '@/pages/queue'
 import { Routing } from '@/pages/routing'
-import { Settings } from '@/pages/settings'
+import { Settings } from '@/pages/gateway-settings'
 import { Setup } from '@/pages/setup'
 import { Invited, ProviderReturn, Recovery } from '@/pages/sign-in'
 import { Suppressions } from '@/pages/suppressions'
@@ -53,7 +54,8 @@ const queue = createRoute({
   validateSearch: (search: Record<string, unknown>): { view?: (typeof queueViews)[number] } => ({ view: queueViews.find((v) => v === search.view) }),
 })
 const routing = createRoute({ getParentRoute: () => root, path: '/routing', component: Routing })
-const limits = createRoute({ getParentRoute: () => root, path: '/quotas', component: Limits })
+const limits = createRoute({ getParentRoute: () => root, path: '/quotas', component: Limits, validateSearch: (search: Record<string, unknown>): { view?: string } => ({ view: text(search.view) }) })
+const personalData = createRoute({ getParentRoute: () => root, path: '/personal-data', component: PersonalData })
 const suppressions = createRoute({ getParentRoute: () => root, path: '/suppressions', component: Suppressions })
 const credentials = createRoute({ getParentRoute: () => root, path: '/credentials', component: Credentials })
 const invitation = createRoute({ getParentRoute: () => root, path: '/invitation', component: Invited })
@@ -66,7 +68,12 @@ const members = createRoute({
   component: Members,
   validateSearch: (search: Record<string, unknown>): { view?: string } => ({ view: text(search.view) }),
 })
-const settings = createRoute({ getParentRoute: () => root, path: '/settings', component: Settings })
+const settings = createRoute({
+  getParentRoute: () => root,
+  path: '/settings',
+  component: Settings,
+  validateSearch: (search: Record<string, unknown>): { view?: string } => ({ view: text(search.view) }),
+})
 const data = createRoute({ getParentRoute: () => root, path: '/data', component: Data })
 // These pages keep their own filters in the address, so a copied link opens the same view.
 const anyText = (search: Record<string, unknown>): Record<string, string | undefined> => Object.fromEntries(Object.entries(search).map(([key, value]) => [key, value === undefined ? undefined : String(value)]))
@@ -79,7 +86,7 @@ const logs = createRoute({ getParentRoute: () => root, path: '/logs', component:
 const domains = createRoute({ getParentRoute: () => root, path: '/domains', component: Domains })
 const developers = createRoute({ getParentRoute: () => root, path: '/developers', component: Developers })
 const workspaces = createRoute({ getParentRoute: () => root, path: '/workspaces', component: Workspaces })
-const routes = root.addChildren([workspaces, developers, overview, analytics, inputs, incidents, audit, logs, domains, data, settings, invitation, recovery, providerReturn, account, members, index, setup, messages, message, queue, accounts, routing, limits, suppressions, credentials])
+const routes = root.addChildren([personalData, workspaces, developers, overview, analytics, inputs, incidents, audit, logs, domains, data, settings, invitation, recovery, providerReturn, account, members, index, setup, messages, message, queue, accounts, routing, limits, suppressions, credentials])
 
 export const router = createRouter({ routeTree: routes })
 

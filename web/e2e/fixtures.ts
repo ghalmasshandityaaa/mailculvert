@@ -1,6 +1,8 @@
 import type { Page, Route } from '@playwright/test'
 import { analytics } from './fixtures-analytics'
 import { operating } from './fixtures-operating'
+import { privacy } from './fixtures-privacy'
+import { settings } from './fixtures-settings'
 import { sources } from './fixtures-sources'
 import { severalWorkspaces, tenancy } from './fixtures-tenancy'
 import type { Account, Attempt, Credential, Member, Message, MessageSummary, Period, PolicyDocument, SetupState, TimelineEvent } from '../src/lib/types'
@@ -60,10 +62,10 @@ const policy: PolicyDocument = {
   limits: { max_attempts: 8, max_elapsed_seconds: 86_400, cooldown_seconds: 60 },
 }
 
-export type Options = { setup?: SetupState; signedIn?: boolean; accounts?: Account[]; messages?: 'many' | 'none' | 'denied' | 'down'; secondFactor?: 'enroll' | 'verify' | null; restored?: boolean; several?: boolean }
+export type Options = { setup?: SetupState; signedIn?: boolean; accounts?: Account[]; messages?: 'many' | 'none' | 'denied' | 'down'; secondFactor?: 'enroll' | 'verify' | null; restored?: boolean; several?: boolean; /** Answers before the fixtures do. */ first?: Answer }
 
 /** Answers every API call from fixtures. Unknown calls fail loudly, so the UI cannot depend on an undocumented route. */
-export async function mockApi(page: Page, { setup = 'complete', signedIn = true, accounts, messages = 'many', secondFactor = null, restored = false, several = false }: Options = {}) {
+export async function mockApi(page: Page, { setup = 'complete', signedIn = true, accounts, messages = 'many', secondFactor = null, restored = false, several = false, first }: Options = {}) {
   const list = (items: unknown[], next_cursor: string | null = null) => ({ json: { items, next_cursor } })
   const problem = (status: number, code: string, detail: string) => ({ status, contentType: 'application/problem+json', json: { status, code, detail, request_id: id('req', 1) } })
   // A fulfilled route always ends, which EventSource treats as a lost connection.
@@ -85,13 +87,15 @@ export async function mockApi(page: Page, { setup = 'complete', signedIn = true,
     const url = new URL(route.request().url())
     const path = url.pathname.replace('/api/v1', '')
     const call = `${route.request().method()} ${path}`
+    const own = first?.(call, url, route)
+    if (own !== undefined) return route.fulfill({ json: own })
     const tenant = several ? severalWorkspaces(call, url, route) : undefined
     if (tenant !== undefined) return route.fulfill({ json: tenant })
     if (call === 'GET /setup') return route.fulfill({ json: { state: setup } })
     if (call === 'GET /session') {
       if (!signedIn) return route.fulfill(problem(401, 'authentication_required', 'Sign in to continue.'))
       return route.fulfill({ json: { user: { id: id('usr', 1), email: 'ops@example.com', display_name: 'Ada Operator' }, csrf_token: 'test', verified_at: at(10), second_factor: secondFactor,
-        grants: [{ role: 'super_admin', scope: {}, permissions: ['message.read', 'provider.manage', 'settings.manage', 'queue.control', 'message.replay', 'message.resolve_unknown', 'route.manage', 'quota.manage', 'credential.manage', 'provider.read', 'route.read', 'quota.read', 'member.manage', 'role.manage', 'project.manage', 'storage.manage', 'backup.manage', 'key.manage', 'metrics.read', 'audit.read', 'export.create', 'alert.manage', 'incident.acknowledge', 'source.manage', 'message.read_sensitive', 'message.send'], expires_at: null }] } })
+        grants: [{ role: 'super_admin', scope: {}, permissions: ['message.read', 'provider.manage', 'settings.manage', 'queue.control', 'message.replay', 'message.resolve_unknown', 'route.manage', 'quota.manage', 'credential.manage', 'provider.read', 'route.read', 'quota.read', 'member.manage', 'role.manage', 'project.manage', 'storage.manage', 'backup.manage', 'key.manage', 'metrics.read', 'audit.read', 'export.create', 'alert.manage', 'incident.acknowledge', 'source.manage', 'message.read_sensitive', 'message.send', 'personal_data.manage'], expires_at: null }] } })
     }
     if (call === 'GET /session/options') return route.fulfill({ json: { password: true, passkeys: true, identity_providers: [{ id: id('idp', 1), name: 'Example SSO' }] } })
     if (call === 'POST /session/oidc') return route.fulfill({ json: { authorization_url: '/recovery?from=provider' } })
@@ -184,7 +188,7 @@ export async function mockApi(page: Page, { setup = 'complete', signedIn = true,
     if (call === 'GET /suppressions') return route.fulfill(list([['j***@example.net', 'hard_bounce', null], ['m***@example.org', 'complaint', id('prj', 1)]].map(([address, reason, project_id], i) => ({ id: id('sup', i), workspace_id: id('wsp', 1), project_id, address, reason, created_at: at(80000), expires_at: null, sensitive: false }))))
     if (call === 'POST /suppressions/import') return route.fulfill({ json: { added: 1, already_present: 1, invalid: [2] } })
     if (call === 'GET /credentials') return route.fulfill(list([credential(1, 'Shop backend', null), credential(2, 'Old worker', at(4000))]))
-    for (const answer of [analytics, sources, operating, tenancy]) {
+    for (const answer of [analytics, sources, operating, tenancy, settings, privacy]) {
       const json = answer(call, url, route)
       if (json !== undefined) return route.fulfill({ json })
     }

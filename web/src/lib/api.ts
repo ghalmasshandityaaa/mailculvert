@@ -31,10 +31,10 @@ export function handleVerification(prompt: () => Promise<boolean>) {
   }
 }
 
-type Options = { method?: string; body?: unknown; ifMatch?: number; signal?: AbortSignal }
+type Options = { method?: string; body?: unknown; ifMatch?: number; signal?: AbortSignal; /** The answer is a file, returned as a Blob. */ blob?: boolean }
 
 export async function api<T>(path: string, options: Options = {}): Promise<T> {
-  const { method = 'GET', body, ifMatch, signal } = options
+  const { method = 'GET', body, ifMatch, signal, blob } = options
   const headers: Record<string, string> = { Accept: 'application/json' }
   if (method !== 'GET') headers['X-CSRF-Token'] = csrfToken
   if (body !== undefined) headers['Content-Type'] = 'application/json'
@@ -55,6 +55,10 @@ export async function api<T>(path: string, options: Options = {}): Promise<T> {
   }
 
   if (response.status === 204) return undefined as T
+  if (response.ok && blob) {
+    // The connection breaks off when the gateway cannot finish the file.
+    return response.blob().catch(() => { throw new ApiError(0, 'incomplete', 'The connection ended before the file was complete, so nothing was saved. Try again.', null) }) as Promise<T>
+  }
   const payload: unknown = await response.json().catch(() => null)
   if (response.ok) return payload as T
 

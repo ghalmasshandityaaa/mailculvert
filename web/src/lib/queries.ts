@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { queryOptions, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { all, api, query, setCsrfToken } from './api'
+import { showTimesIn } from './format'
 import type { Account, Page, Project, ProviderManifest, QuotaGroup, Session, SetupState, Workspace } from './types'
 
 export const sessionQuery = queryOptions({
@@ -8,6 +9,7 @@ export const sessionQuery = queryOptions({
   queryFn: async () => {
     const session = await api<Session>('/session')
     setCsrfToken(session.csrf_token)
+    showTimesIn(session.time_zone)
     return session
   },
   retry: false,

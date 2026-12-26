@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { ActionDialog } from '@/components/action-dialog'
 import { NativeSelect } from '@/components/native-select'
-import { ErrorState, Field, PageHeader, RowsSkeleton } from '@/components/page'
+import { ErrorState, Field, RowsSkeleton } from '@/components/page'
 import { StateLabel } from '@/components/state'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
@@ -59,7 +59,7 @@ function ProviderDialog({ provider }: { provider?: IdentityProvider }) {
   )
 }
 
-function SignInSettings() {
+export function SignInSettings() {
   const security = useQuery({ queryKey: ['security'], queryFn: () => api<Security>('/security') })
   const providers = useQuery({ queryKey: ['identity-providers'], queryFn: () => api<Page<IdentityProvider>>('/identity-providers') })
   if (security.isPending) return <RowsSkeleton rows={4} />
@@ -87,15 +87,6 @@ function SignInSettings() {
           ))}
         </ul>
       </SettingsSection>
-    </>
-  )
-}
-
-export function Settings() {
-  return (
-    <>
-      <PageHeader title="Settings" />
-      <SignInSettings />
     </>
   )
 }

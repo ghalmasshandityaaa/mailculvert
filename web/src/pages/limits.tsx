@@ -1,19 +1,24 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { getRouteApi } from '@tanstack/react-router'
 import { ActionDialog } from '@/components/action-dialog'
 import { CheckField, FormDialog, FormField, FormGroup } from '@/components/change-dialog'
 import { DataList, PagedList, type Column } from '@/components/data-list'
 import { LimitUse } from '@/components/limit-use'
 import { NativeSelect } from '@/components/native-select'
 import { EmptyState, ErrorState, Field, PageHeader, RowsSkeleton, StaleNotice } from '@/components/page'
+import { EnterUsage, ProviderFields, ProviderUsage } from '@/components/provider-usage'
 import { Input } from '@/components/ui/input'
+import { ViewLinks } from '@/components/view-links'
 import { all, api } from '@/lib/api'
 import { formatAge, formatDateTime, humanize } from '@/lib/format'
-import { describeLimit, periodNames } from '@/lib/limits'
+import { askableProvider, describeLimit, isCountedByProvider, periodNames, readProviderFields } from '@/lib/limits'
 import { accountsQuery, projectsQuery, providersQuery, quotaGroupsQuery, useMay, usePaged, workspacesQuery } from '@/lib/queries'
 import { useScope } from '@/lib/scope'
-import type { Account, Period, QuotaGroup, QuotaLimit } from '@/lib/types'
+import { AddBudget, Budgets } from '@/pages/budgets'
+import type { Account, Period, ProviderManifest, QuotaGroup, QuotaLimit } from '@/lib/types'
 
+const route = getRouteApi('/quotas')
 const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
 const placeOf = (account: Account): Record<string, string> => (account.workspace_id ? { workspace_id: account.workspace_id } : {})
 
@@ -21,11 +26,11 @@ function PeriodFields({ initial }: { initial?: Period }) {
   const [kind, setKind] = useState<Period['kind']>(initial?.kind ?? 'day')
   return (
     <>
-      <Field id="period" label="Period">
-        <NativeSelect id="period" name="period" value={kind} onChange={(e) => setKind(e.target.value as Period['kind'])}>
+      <FormField name="period" label="Period">
+        {(c) => <NativeSelect {...c} value={kind} onChange={(e) => setKind(e.target.value as Period['kind'])}>
           {(['second', 'minute', 'hour', 'day', 'week', 'month', 'rolling_24_hours', 'sliding'] as const).map((k) => <option key={k} value={k}>{humanize(periodNames[k])}</option>)}
-        </NativeSelect>
-      </Field>
+        </NativeSelect>}
+      </FormField>
       {(kind === 'day' || kind === 'week' || kind === 'month') && (
         <div className="grid grid-cols-2 gap-3">
           <Field id="zone" label="Time zone"><Input id="zone" name="zone" required defaultValue={initial && 'zone' in initial ? initial.zone : zone} /></Field>
@@ -70,14 +75,16 @@ function AddLimit({ owners, about }: { owners: [string, string][]; about?: strin
   )
 }
 
-function LimitActions({ limit: l, about }: { limit: QuotaLimit; about: string }) {
+function LimitActions({ limit: l, about, provider }: { limit: QuotaLimit; about: string; provider?: ProviderManifest }) {
   return (
-    <span className="inline-flex gap-1">
-      <ActionDialog trigger="Edit" about={about} title="Change this limit" confirm="Save" description="A lower limit applies at once. What has been used stays counted."
-        run={(form) => api(`/limits/${l.id}`, { method: 'PUT', ifMatch: l.version, body: { cap: Number(form.get('cap')), period: readPeriod(form) } })} done={() => 'Limit changed'}>
-        <Field id="cap" label={`Amount (${l.unit})`}><Input id="cap" name="cap" type="number" min={0} required defaultValue={l.cap} /></Field>
+    <span className="inline-flex flex-wrap gap-1 @4xl:justify-end">
+      {isCountedByProvider(l) && <EnterUsage limit={l} about={`of the ${about}`} />}
+      <FormDialog trigger="Edit" about={about} title="Change this limit" confirm="Save" version={l.version} description="A lower limit applies at once. What has been used stays counted."
+        run={(form) => api(`/limits/${l.id}`, { method: 'PUT', ifMatch: l.version, body: { cap: Number(form.get('cap')), period: readPeriod(form), ...readProviderFields(form, l, provider) } })} done={() => 'Limit changed'}>
+        <FormField name="cap" label={`Amount (${l.unit})`}>{(c) => <Input {...c} type="number" min={1} required defaultValue={l.cap} />}</FormField>
         <PeriodFields initial={l.period} />
-      </ActionDialog>
+        <ProviderFields limit={l} provider={provider} />
+      </FormDialog>
       <ActionDialog trigger="Delete" about={about} title="Delete this limit" confirm="Delete" destructive description="Nothing holds back mail on this limit any more, and its history is removed."
         run={() => api(`/limits/${l.id}`, { method: 'DELETE', ifMatch: l.version })} done={() => 'Limit deleted'} />
     </span>
@@ -120,6 +127,7 @@ function GroupDialog({ group, groups, accounts }: { group?: QuotaGroup; groups: 
 function Groups({ accounts }: { accounts: Account[] }) {
   const canManage = useMay('quota.manage')({})
   const groups = useQuery(quotaGroupsQuery)
+  const providers = useQuery(providersQuery).data?.items ?? []
   // The list above has only the limits of one project.
   const limits = useQuery({ queryKey: ['limits', 'all'], queryFn: () => all<QuotaLimit>('/limits') })
   if (groups.isPending || limits.isPending) return <RowsSkeleton rows={3} />
@@ -133,7 +141,10 @@ function Groups({ accounts }: { accounts: Account[] }) {
     { name: 'Shared limits', width: 'minmax(0,1.8fr)', cell: (g) => {
       const own = limits.data.items.filter((l) => l.owner.kind === 'quota_group' && l.owner.id === g.id)
       if (own.length === 0) return <span className="text-warning">No limit yet, so it holds nothing back</span>
-      return <ul className="space-y-2">{own.map((l) => <li key={l.id} className="flex flex-wrap items-center gap-x-4 gap-y-1"><div className="min-w-48 flex-1"><span className="text-xs text-muted-foreground">{describeLimit(l)}</span><LimitUse limit={l} /></div>{canManage && <LimitActions limit={l} about={`limit of ${g.name}`} />}</li>)}</ul>
+      return <ul className="space-y-2">{own.map((l) => {
+        const provider = askableProvider(l, accounts, items, providers)
+        return <li key={l.id} className="flex flex-wrap items-center gap-x-4 gap-y-1"><div className="min-w-48 flex-1"><span className="text-xs text-muted-foreground">{describeLimit(l)}</span><LimitUse limit={l} /><ProviderUsage limit={l} provider={provider} canChange={canManage} /></div>{canManage && <LimitActions limit={l} about={`limit of ${g.name}`} provider={provider} />}</li>
+      })}</ul>
     } },
     { name: 'Actions', width: '14rem', align: 'end', cell: (g) => canManage && (
       <span className="inline-flex flex-wrap gap-1">
@@ -155,7 +166,9 @@ function Groups({ accounts }: { accounts: Account[] }) {
   )
 }
 
-export function Limits() {
+const Views = ({ current }: { current: string }) => <ViewLinks label="Quota views" to="/quotas" current={current} views={[['limits', 'Limits'], ['budgets', 'Budgets']]} />
+
+function LimitList() {
   const { projectId, environment } = useScope()
   const accounts = useQuery(accountsQuery).data?.items ?? []
   const projects = useQuery(projectsQuery).data?.items ?? []
@@ -163,6 +176,7 @@ export function Limits() {
   const manages = useMay('quota.manage')
   const seesGroups = useMay('quota.read')({})
   const groups = useQuery({ ...quotaGroupsQuery, enabled: seesGroups }).data?.items ?? []
+  const providers = useQuery({ ...providersQuery, enabled: accounts.length > 0 }).data?.items ?? []
   const project = projects.find((p) => p.id === projectId)
   const list = usePaged<QuotaLimit>('limits', '/limits', { project_id: projectId, environment }, projectId !== undefined)
   const workspaceName = (id: string) => (workspaces.length > 1 ? workspaces.find((w) => w.id === id)?.name : undefined)
@@ -190,16 +204,29 @@ export function Limits() {
   const columns: Column<QuotaLimit>[] = [
     { name: 'Applies to', width: 'minmax(0,1fr)', cell: (l) => <><span className="font-medium">{ownerName(l)}</span><span className="block text-xs text-muted-foreground">{humanize(l.owner.kind)}{l.purpose === 'free_allowance' && ', free allowance only'}</span></> },
     { name: 'Limit', width: 'minmax(0,1fr)', cell: (l) => describeLimit(l) },
-    { name: 'Use', width: 'minmax(0,1.3fr)', cell: (l) => <LimitUse limit={l} /> },
+    { name: 'Use', width: 'minmax(0,1.3fr)', cell: (l) => <><LimitUse limit={l} /><ProviderUsage limit={l} provider={askableProvider(l, accounts, groups, providers)} canChange={mayChange(l)} /></> },
     { name: 'Resets', width: '8rem', cell: (l) => <time dateTime={l.next_reset_at} title={formatDateTime(l.next_reset_at)}>{formatAge(l.next_reset_at)}</time> },
     { name: 'Runs out', width: '9rem', cell: (l) => (l.exhausted_at ? <span className="text-warning">Estimated {formatAge(l.exhausted_at)}</span> : l.is_shared ? 'Shared with others' : 'Not expected') },
-    { name: 'Actions', width: '10rem', align: 'end', cell: (l) => mayChange(l) && <LimitActions limit={l} about={`limit of ${ownerName(l)}`} /> },
+    { name: 'Actions', width: '15rem', align: 'end', cell: (l) => mayChange(l) && <LimitActions limit={l} about={`limit of ${ownerName(l)}`} provider={askableProvider(l, accounts, groups, providers)} /> },
   ]
   return (
     <>
       <PageHeader title="Quotas" actions={add} />
+      <Views current="limits" />
       <PagedList query={list} label="Quotas" columns={columns} rowKey={(l) => l.id} empty={{ title: 'No limits', text: 'Add the daily or monthly allowance of your providers, so that the gateway changes to another account before one is refused.', action: add }} />
       {seesGroups && <Groups accounts={accounts} />}
+    </>
+  )
+}
+
+export function Limits() {
+  const { view } = route.useSearch()
+  if (view !== 'budgets') return <LimitList />
+  return (
+    <>
+      <PageHeader title="Quotas" actions={<AddBudget />} />
+      <Views current="budgets" />
+      <Budgets />
     </>
   )
 }

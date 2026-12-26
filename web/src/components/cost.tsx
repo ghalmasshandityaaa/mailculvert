@@ -4,10 +4,10 @@ import { MetricsError } from '@/components/metrics-error'
 import { NativeSelect } from '@/components/native-select'
 import { Field, RowsSkeleton, StaleNotice } from '@/components/page'
 import { api, query } from '@/lib/api'
-import { humanize } from '@/lib/format'
+import { formatMoney, humanize } from '@/lib/format'
 import { useAccounts, useNames } from '@/lib/names'
 import { formatIn } from '@/lib/period'
-import type { CostEstimate, Money } from '@/lib/types'
+import type { CostEstimate } from '@/lib/types'
 
 const doubts: Record<string, string> = {
   unpriced: 'Some mail went through accounts without a price that you can see. It is not in the sum.',
@@ -15,11 +15,6 @@ const doubts: Record<string, string> = {
   price_changed: 'A price is newer than the start of the period, or its age is not known. Today’s price is used for all of it.',
   price_list: 'A price comes from a price list and was not entered by a person.',
   unknown_outcomes: 'For some attempts nobody knows whether the provider took the mail. They count as charged.',
-}
-
-function formatMoney({ micros, currency }: Money): string {
-  const amount = micros / 1_000_000
-  return new Intl.NumberFormat(undefined, { style: 'currency', currency, maximumFractionDigits: Math.abs(amount) < 1 ? 6 : 2 }).format(amount)
 }
 
 type Props = {

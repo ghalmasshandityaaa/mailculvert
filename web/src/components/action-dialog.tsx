@@ -20,19 +20,22 @@ type Props<T> = {
   /** Asks for the reason that goes into the audit trail. */
   reason?: boolean
   children?: ReactNode
+  /** While it is given, it runs instead of the change, and the dialog stays open. */
+  prepare?: (form: FormData) => Promise<void>
   run: (form: FormData) => Promise<T>
   done: (result: T) => string
 }
 
 /** Every change an operator makes: what will happen, the reason, and what did happen. */
-export function ActionDialog<T>({ trigger, about, title, description, confirm, destructive, size = 'sm', wide, reason, children, run, done }: Props<T>) {
+export function ActionDialog<T>({ trigger, about, title, description, confirm, destructive, size = 'sm', wide, reason, children, prepare, run, done }: Props<T>) {
   const [open, setOpen] = useState(false)
   const client = useQueryClient()
   const action = useMutation({
-    mutationFn: run,
-    onSuccess: async (result) => {
+    mutationFn: async (form: FormData) => (prepare ? void (await prepare(form)) : { result: await run(form) }),
+    onSuccess: async (changed) => {
+      if (!changed) return
       setOpen(false)
-      toast.success(done(result))
+      toast.success(done(changed.result))
       await client.invalidateQueries()
     },
   })
