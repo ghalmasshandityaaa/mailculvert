@@ -36,9 +36,9 @@ pub struct LimitQuery {
     /// Only together with `project_id`.
     #[param(value_type = Option<code::Environment>)]
     environment: Option<Environment>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     pub limit: Option<u32>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     cursor: Option<String>,
 }
 
@@ -62,9 +62,9 @@ impl LimitQuery {
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct HistoryQuery {
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     limit: Option<u32>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     cursor: Option<String>,
 }
 

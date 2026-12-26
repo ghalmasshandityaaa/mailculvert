@@ -33,9 +33,9 @@ use crate::{
 #[into_params(parameter_in = Query)]
 pub struct AccountQuery {
     workspace_id: Option<String>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     limit: Option<u32>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     cursor: Option<String>,
 }
 

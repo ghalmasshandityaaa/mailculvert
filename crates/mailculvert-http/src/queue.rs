@@ -51,9 +51,9 @@ pub struct JobQuery {
     state: Option<JobState>,
     #[param(value_type = Option<code::MessageClass>)]
     class: Option<MessageClass>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     limit: Option<u32>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     cursor: Option<String>,
 }
 
@@ -266,9 +266,9 @@ pub struct UnknownQuery {
     /// Only together with `project_id`.
     #[param(value_type = Option<code::Environment>)]
     environment: Option<Environment>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     limit: Option<u32>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     cursor: Option<String>,
 }
 
@@ -374,9 +374,9 @@ pub struct DeadLetterQuery {
     /// Ended before this time.
     to: Option<String>,
     /// Not for a replay, which takes as many as one request allows.
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     limit: Option<u32>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     cursor: Option<String>,
 }
 

@@ -68,11 +68,11 @@ pub struct MessageQuery {
     /// A complete recipient address.
     recipient: Option<String>,
     /// Shows complete addresses where the caller holds `message.read_sensitive`. Audited.
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing_if = "crate::page::always")]
     reveal: bool,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     limit: Option<u32>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     cursor: Option<String>,
 }
 
@@ -92,9 +92,9 @@ pub struct TimelineQuery {
     /// Also lists internal steps, which say nothing that another entry does not.
     #[serde(default)]
     bookkeeping: bool,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     limit: Option<u32>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     cursor: Option<String>,
 }
 

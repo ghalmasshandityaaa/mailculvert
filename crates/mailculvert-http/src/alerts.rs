@@ -379,9 +379,9 @@ pub struct IncidentQuery {
     /// Left out for incidents of every severity.
     #[param(value_type = Option<schema::Severity>)]
     severity: Option<Severity>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     limit: Option<u32>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     cursor: Option<String>,
 }
 

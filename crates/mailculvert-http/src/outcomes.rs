@@ -35,9 +35,9 @@ pub struct TargetQuery {
     /// Only together with `project_id`.
     #[param(value_type = Option<code::Environment>)]
     environment: Option<Environment>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     limit: Option<u32>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     cursor: Option<String>,
 }
 

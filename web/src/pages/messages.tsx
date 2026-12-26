@@ -21,7 +21,9 @@ const states = ['queued', 'sending', 'deferred', 'provider_accepted', 'delivered
 const columns = 'grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 md:grid-cols-[11rem_minmax(0,1.4fr)_minmax(0,1fr)_7rem_8rem]'
 
 export function Messages() {
-  const search = route.useSearch()
+  // The address also names the project and environment, which are not filters.
+  const address = route.useSearch()
+  const search: MessageFilters = Object.fromEntries(messageFilters.map((name) => [name, address[name]]))
   const navigate = route.useNavigate()
   const { projectId, environment } = useScope()
   // A complete address stays out of the browser's address bar and history.

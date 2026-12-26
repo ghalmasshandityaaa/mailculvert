@@ -31,9 +31,9 @@ pub struct PlaceQuery {
     /// Only together with `project_id`.
     #[param(value_type = Option<code::Environment>)]
     environment: Option<Environment>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     limit: Option<u32>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     cursor: Option<String>,
 }
 
@@ -232,9 +232,9 @@ pub async fn remove_grant(
 #[into_params(parameter_in = Query)]
 pub struct RoleQuery {
     workspace_id: Option<String>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     limit: Option<u32>,
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing_if = "crate::page::always")]
     cursor: Option<String>,
 }
 
