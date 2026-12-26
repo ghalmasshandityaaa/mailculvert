@@ -7,7 +7,11 @@ mod support;
 
 use std::{
     fs,
-    sync::{Arc, atomic::Ordering},
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -21,6 +25,10 @@ use testcontainers::{
     GenericImage, ImageExt,
     core::{IntoContainerPort, WaitFor},
     runners::AsyncRunner,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
 };
 use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
 
@@ -117,6 +125,130 @@ async fn the_first_message_arrives_unchanged_and_survives_a_restart() {
     assert!(reply.starts_with("451"), "{reply}");
     assert_eq!(api.list("/api/v1/messages?state=dead").await.len(), 1);
 
+    assert!(gateway.terminate().await.0.success());
+    installation.assert_no_secret_was_logged();
+}
+
+/// A server that takes the whole message and hangs up instead of answering. Counts the messages.
+async fn silent_server() -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let taken = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&taken);
+    tokio::spawn(async move {
+        loop {
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            let counted = Arc::clone(&counted);
+            tokio::spawn(async move {
+                stream.write_all(b"220 test\r\n").await?;
+                let (mut line, mut reads_body) = (String::new(), false);
+                while stream.read_line(&mut line).await? > 0 {
+                    if reads_body && line == ".\r\n" {
+                        counted.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    if !reads_body {
+                        reads_body = line.starts_with("DATA");
+                        let reply = match reads_body {
+                            true => "354 go on\r\n",
+                            false if line.starts_with("EHLO") => "250-test\r\n250 8BITMIME\r\n",
+                            false => "250 ok\r\n",
+                        };
+                        stream.write_all(reply.as_bytes()).await?;
+                    }
+                    line.clear();
+                }
+                std::io::Result::Ok(())
+            });
+        }
+    });
+    (address, taken)
+}
+
+/// Whether the provider has the message is unknown. It is held, also when another account could send it and
+/// after a crash, until a person decides.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_answer_is_never_sent_again_by_itself() {
+    let mailpit = Mailpit::start().await;
+    let mut installation = Installation::new("lost-answer");
+    let gateway = installation.start().await;
+    let (mut api, login) = set_up(&mut installation, &gateway, &mailpit).await;
+    let state = |state: &str| json!({ "state": state, "acknowledge_last_account": true });
+    let accounts = api.get("/api/v1/accounts").await;
+    let healthy_id = accounts["items"][0]["id"].clone();
+    let healthy = format!("/api/v1/accounts/{}", healthy_id.as_str().unwrap());
+    api.post(&format!("{healthy}/state"), state("disabled"), 200)
+        .await;
+    let (silent, taken) = silent_server().await;
+    let account = json!({
+        "provider": "mailpit", "name": "Silent", "workspace_id": null, "secrets": {},
+        "settings": { "host": "127.0.0.1", "port": silent.port() },
+        "senders": ["@example.com"], "max_concurrency": 10, "allow_internal_destination": true,
+    });
+    let account = api.post("/api/v1/accounts", account, 201).await;
+    // Both can send the message, so that only the rule holds it back.
+    let policy = api.get("/api/v1/policies").await["items"][0].clone();
+    let version = format!(
+        "/api/v1/policies/{}/versions/{}",
+        policy["id"].as_str().unwrap(),
+        policy["active_version"]
+    );
+    let mut document = api.get(&version).await["document"].clone();
+    document["pools"][0]["members"] =
+        json!([{ "target": account["id"] }, { "target": healthy_id }]);
+    let policy =
+        json!({ "workspace_id": policy["workspace_id"], "name": "Both", "document": document });
+    let policy = api.post("/api/v1/policies", policy, 201).await;
+    let project = api.get("/api/v1/projects").await["items"][0]["id"].clone();
+    let bind = format!("/api/v1/policies/{}/bind", policy["id"].as_str().unwrap());
+    let place = json!({ "project_id": project, "environment": "development" });
+    api.post(&bind, place, 200).await;
+    let account = format!("/api/v1/accounts/{}", account["id"].as_str().unwrap());
+    let report = api.post(&format!("{account}/test"), Value::Null, 200).await;
+    assert_eq!(report["ok"], true, "{report}");
+    api.post(&format!("{account}/state"), state("enabled"), 200)
+        .await;
+
+    let certificate = installation.certificate();
+    let mut smtp = Smtp::start_tls(gateway.smtp, &certificate).await.unwrap();
+    smtp.sign_in(&login).await.unwrap();
+    let reply = smtp.send(&message("lost")).await.unwrap();
+    let id = reply.split_whitespace().last().unwrap();
+    let path = format!("/api/v1/messages/{id}");
+    eventually("the message is held", async || {
+        (api.get(&path).await["state"] == "unknown").then_some(())
+    })
+    .await;
+
+    api.post(&format!("{healthy}/test"), Value::Null, 200).await;
+    api.post(&format!("{healthy}/state"), state("enabled"), 200)
+        .await;
+    gateway.kill().await;
+    let gateway = installation.start().await;
+    let mut api = Api::new(&gateway, api.session.clone());
+    // Another message shows that the gateway sends, and that this one is passed over.
+    api.post(&format!("{account}/state"), state("disabled"), 200)
+        .await;
+    let mut smtp = Smtp::start_tls(gateway.smtp, &certificate).await.unwrap();
+    smtp.sign_in(&login).await.unwrap();
+    smtp.send(&message("next")).await.unwrap();
+    eventually("the next message", async || {
+        mailpit.messages().await.contains_key("next").then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(api.get(&path).await["state"], "unknown");
+    assert_eq!(taken.load(Ordering::Relaxed), 1);
+    assert!(!mailpit.messages().await.contains_key("lost"));
+
+    let resolve = format!("{path}/resolve");
+    let risk = |known: bool| json!({ "resolution": "resend", "acknowledge_duplicate_risk": known, "reason": "They never got it" });
+    api.post(&resolve, risk(false), 422).await;
+    api.post(&resolve, risk(true), 200).await;
+    eventually("the message that was sent again", async || {
+        (mailpit.messages().await.get("lost")?.len() == 1).then_some(())
+    })
+    .await;
     assert!(gateway.terminate().await.0.success());
     installation.assert_no_secret_was_logged();
 }

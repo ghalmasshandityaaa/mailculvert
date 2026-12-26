@@ -20,6 +20,10 @@ finish() {
 }
 trap 'finish || true' EXIT
 say() { printf '\n== %s\n' "$*"; }
+expect() { # what, wanted, found
+  [ "$2" = "$3" ] || { echo "FAILED: $1: wanted $2, found $3" >&2; exit 1; }
+  echo "$1"
+}
 healthy() { # container
   for _ in $(seq 60); do
     [ "$(docker inspect --format '{{.State.Health.Status}}' "$1")" = healthy ] && return
@@ -41,23 +45,24 @@ cd "$work" && ls -A
 docker compose up -d --quiet-pull --wait
 curl -fsS "http://127.0.0.1:18080/readyz"; echo
 code=$(docker compose exec -T mailculvert mailculvert setup-code)
-[ -n "$code" ] && echo "a setup code was made"
+expect "a setup code was made" mc_ "${code:0:3}"
 origin=http://127.0.0.1:18080
 made=$(curl -sS -o answer.json -w '%{http_code}' "$origin/api/v1/setup/admin" -H "origin: $origin" -H 'content-type: application/json' \
   -d "{\"code\":\"$code\",\"email\":\"admin@example.com\",\"display_name\":\"Admin\",\"password\":\"correct horse battery\"}")
-[ "$made" = 201 ] && echo "the first administrator exists"
+expect "the first administrator exists" 201 "$made"
 again=$(curl -sS -o /dev/null -w '%{http_code}' "$origin/api/v1/setup/admin" -H "origin: $origin" -H 'content-type: application/json' \
   -d "{\"code\":\"$code\",\"email\":\"other@example.com\",\"display_name\":\"Other\",\"password\":\"correct horse battery\"}")
-[ "$again" != 201 ] && echo "the code does not work twice: $again"
+expect "the code does not work twice" 409 "$again"
 
 say "The installation survives a new container"
 docker compose up -d --force-recreate --wait --quiet-pull 2>/dev/null
 signed=$(curl -sS -o /dev/null -w '%{http_code}' "$origin/api/v1/session" -H "origin: $origin" -H 'content-type: application/json' \
   -d '{"email":"admin@example.com","password":"correct horse battery"}')
-[ "$signed" = 200 ] && echo "the administrator signs in"
+expect "the administrator signs in" 200 "$signed"
 docker compose exec -T mailculvert mailculvert backup create | tail -1
 id=$(docker compose ps -q mailculvert)
-docker inspect "$id" --format 'user {{.Config.User}}, read-only {{.HostConfig.ReadonlyRootfs}}, dropped {{.HostConfig.CapDrop}}'
+expect "without root, writable files and capabilities" "65532:65532 true [ALL]" \
+  "$(docker inspect "$id" --format '{{.Config.User}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}}')"
 docker compose down --volumes --timeout 45 2>/dev/null
 
 say "docker run, as the README says"
@@ -65,8 +70,8 @@ docker run -d --name mailculvert-check-run --stop-timeout 45 --read-only --cap-d
   --security-opt no-new-privileges:true --ulimit core=0 -p 127.0.0.1:18080:8080 \
   -v mailculvert_check_data:/data -v mailculvert_check_keys:/keys "$image" >/dev/null
 healthy mailculvert-check-run
-docker exec mailculvert-check-run mailculvert version
+expect "the version is that of the source" "$version" "$(docker exec mailculvert-check-run mailculvert version)"
 docker stop mailculvert-check-run >/dev/null
-echo "stopped with code $(docker inspect --format '{{.State.ExitCode}}' mailculvert-check-run)"
+expect "it stops cleanly" 0 "$(docker inspect --format '{{.State.ExitCode}}' mailculvert-check-run)"
 
 say "Everything passed"

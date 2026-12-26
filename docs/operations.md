@@ -141,7 +141,7 @@ Addresses, ports, directories, database URLs, certificates and the log level sta
 1. Export the configuration in staging. The file has the settings, provider accounts without secrets, routing policies and limits.
 2. Create the workspaces, projects and credentials in production with the same names.
 3. Import the file there. The preview names everything that would be created or changed, and everything that is wrong. The import does all of it or nothing.
-4. Give the new accounts their secrets, test and enable them, and choose the policy of each project with `POST /api/v1/policies/{id}/bind` ([API](api-contract.md#operations)). Sources, alerts, members and suppressions are set up in each installation.
+4. Give the new accounts their secrets, test and enable them, and choose the policy of each project under **Routing**, or with `POST /api/v1/policies/{id}/bind` ([API](api-contract.md#operations)). Sources, alerts, members and suppressions are set up in each installation.
 
 ## What you can lose, and how long it takes
 
