@@ -5,3 +5,8 @@ useDefault = true
 description = "Made-up token that freezes the token format in a test of mailculvert-crypto"
 regexTarget = "match"
 regexes = ['mc_api_0123456789abcdef_0123456789abcdefghjkmnpqrstvwxyz']
+
+[[allowlists]]
+description = "Made-up provider keys in tests, and the idempotency key of the example in the dashboard"
+regexTarget = "match"
+regexes = ['Canary123', 'order-1042-receipt']
