@@ -20,13 +20,13 @@ use mailculvert_app::{
     identity::{Session, Visit},
 };
 use mailculvert_crypto::Secret;
-use mailculvert_domain::{error::ErrorCode, id::SessionId};
+use mailculvert_domain::{error::ErrorCode, id::SessionId, permission::Grant};
 use serde_json::json;
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 
 use crate::{
     App,
-    access::{SignedIn, session_cookie},
+    access::{Member, session_cookie},
     edge::Arrival,
     problem::{Failure, Problem},
 };
@@ -80,6 +80,8 @@ impl Drop for Slot {
 struct Live {
     app: App,
     session: Session,
+    /// Those in force when the stream began.
+    grants: Vec<Grant>,
     cookie: Secret<String>,
     visit: Visit,
     changes: Subscription,
@@ -94,6 +96,9 @@ fn event(change: &Change) -> Event {
         Subject::Message(id) => ("message.changed", json!({ "id": id })),
         Subject::Queue => ("queue.changed", json!({})),
         Subject::Account(id) => ("account.changed", json!({ "id": id })),
+        Subject::Log => ("log.changed", json!({})),
+        Subject::Inputs => ("inputs.changed", json!({})),
+        Subject::Incident { id, .. } => ("incident.changed", json!({ "id": id })),
     };
     named(name, &data.to_string())
 }
@@ -103,15 +108,23 @@ fn named(name: &str, data: &str) -> Event {
 }
 
 impl Live {
-    /// Loads session and grants again. Any failure ends the stream; the browser comes back if it may.
-    async fn is_still_allowed(&mut self) -> bool {
+    /// Loads session and grants again. When the session has ended, or its rights are not those that the
+    /// stream began with, the stream ends too. The browser comes back if it may, and starts over.
+    async fn is_still_allowed(&self) -> bool {
         let identity = &self.app.identity;
-        match identity.recheck(self.cookie.expose(), &self.visit).await {
-            Ok(session) => {
-                self.session = session;
-                true
+        let current = identity.recheck(self.cookie.expose(), &self.visit).await;
+        current.is_ok_and(|current| current.caller.grants().eq(&self.grants))
+    }
+
+    /// The moment at which the first of the grants ends.
+    fn first_expiry(&self) -> impl Future<Output = ()> + use<> {
+        let end = self.session.caller.next_expiry();
+        let left = end.map(|end| end.since(self.app.clock.now()));
+        async move {
+            match left {
+                Some(left) => tokio::time::sleep(left).await,
+                None => std::future::pending().await,
             }
-            Err(_) => false,
         }
     }
 
@@ -120,6 +133,7 @@ impl Live {
             return Some(first);
         }
         loop {
+            let first_expiry = self.first_expiry();
             tokio::select! {
                 biased;
                 () = self.app.stopping.cancelled() => return None,
@@ -128,6 +142,7 @@ impl Live {
                         return None;
                     }
                 }
+                () = first_expiry => return None,
                 signal = self.changes.next() => match signal {
                     None => return Some(named("resync", "{}")),
                     Some(Signal::SessionEnded(id)) => {
@@ -135,9 +150,17 @@ impl Live {
                             return None;
                         }
                     }
+                    Some(Signal::AccessChanged) => {
+                        if !self.is_still_allowed().await {
+                            return None;
+                        }
+                    }
                     Some(Signal::Change(change)) => {
                         // The time counts now, not when the stream was opened: a grant may have expired.
                         let caller = self.session.caller.at(self.app.clock.now());
+                        if !caller.grants().eq(&self.grants) {
+                            return None;
+                        }
                         if change.is_visible_to(&caller) {
                             return Some(event(&change));
                         }
@@ -163,7 +186,7 @@ fn run(live: Live) -> impl Stream<Item = Result<Event, Infallible>> {
         (status = 429, body = Problem), (status = 503, body = Problem)))]
 pub async fn events(
     State(app): State<App>,
-    SignedIn(session): SignedIn,
+    Member(session): Member,
     arrival: Arrival,
     headers: HeaderMap,
 ) -> Result<Response, Failure> {
@@ -180,6 +203,7 @@ pub async fn events(
     };
     let live = Live {
         cookie: Secret::new(cookie.to_owned()),
+        grants: session.caller.grants().cloned().collect(),
         visit: arrival.visit(&headers),
         changes: app.admin.changes().subscribe(),
         recheck,

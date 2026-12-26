@@ -11,7 +11,9 @@ use std::{
 use futures_util::FutureExt;
 use mailculvert_app::{
     ports::StoreError,
-    sources::{Quarantined, SourceHealth, SourceRecord, SourceState, StoredSource},
+    sources::{
+        Quarantined, SourceForm, SourceHealth, SourceLoss, SourceRecord, SourceState, StoredSource,
+    },
     submit::{Envelope, SubmitError, Submitted},
 };
 use mailculvert_domain::{
@@ -31,7 +33,7 @@ use crate::{
     connectors::{Shared, client},
     intake,
     message::{Content, Message},
-    source::{Arrival, Outcome, Payload, Receipt, Refusal, Session, SourceError},
+    source::{Arrival, Outcome, Payload, Receipt, Refusal, Session, SourceError, check_size},
 };
 
 /// After this many deliveries, a message that this gateway fails on for no known reason is refused.
@@ -42,6 +44,8 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const LAG_TIMEOUT: Duration = Duration::from_secs(10);
 const LAG_INTERVAL: Duration = Duration::from_secs(15);
+/// For a source that reports a loss although its settings did not promise one.
+const LOSS: &str = "messages were lost at the source before the gateway could take them";
 /// A rate limit lets through at once what it held back for no longer than this.
 const BURST: Duration = Duration::from_millis(50);
 
@@ -67,6 +71,7 @@ impl Gauge {
             refused: 0,
             retried: 0,
             last_accepted_at: None,
+            loss: None,
         }))
     }
 
@@ -180,7 +185,15 @@ async fn next<T>(future: &mut Option<impl Future<Output = T> + Unpin>) -> T {
 
 impl Runner {
     pub fn new(shared: Arc<Shared>, record: SourceRecord, gauge: Arc<Gauge>) -> Self {
-        gauge.change(|health| health.version = record.version);
+        let form = SourceForm::find(&record.kind);
+        let warning = form.and_then(|form| form.loss_warning(&record.settings));
+        gauge.change(|health| {
+            health.version = record.version;
+            let counted = health.loss.map_or(0, |loss| loss.counted);
+            if warning.is_some() || counted == 0 {
+                health.loss = warning.map(|warning| SourceLoss { warning, counted });
+            }
+        });
         Self {
             shared,
             working: Semaphore::new(record.concurrency as usize),
@@ -194,6 +207,21 @@ impl Runner {
 
     fn enter(&self, state: SourceState, problem: Option<String>) {
         self.gauge.enter(state, problem, self.shared.clock.now());
+    }
+
+    fn count_lost(&self, session: &dyn Session, last: bool) {
+        let lost = session.lost(last);
+        if lost == 0 {
+            return;
+        }
+        tracing::warn!(event = "source.messages_lost", source = %self.record.id, lost);
+        self.gauge.change(|health| {
+            let none = SourceLoss {
+                warning: LOSS,
+                counted: 0,
+            };
+            health.loss.get_or_insert(none).counted += lost;
+        });
     }
 
     fn wish(&self, desired: Option<&SourceRecord>) -> Wish {
@@ -295,6 +323,8 @@ impl Runner {
         let prefetch = self.record.prefetch as usize;
         let mut handlers = JoinSet::new();
         let mut waiting = self.waiting.subscribe();
+        let memory = &self.shared.memory;
+        let mut held = memory.watch();
         let mut lag = tokio::time::interval(LAG_INTERVAL);
         let mut receiving = None;
         // Runs next to the receiving, which may hold the connection that this needs.
@@ -302,8 +332,12 @@ impl Runner {
         let result = loop {
             let free = prefetch.saturating_sub(handlers.len());
             let is_waiting = *waiting.borrow_and_update() > 0;
-            if receiving.is_none() && free > 0 && !is_waiting {
-                receiving = Some(session.receive(free, stop));
+            // A source that holds nothing may always take a message, so that no other one can stop it.
+            let has_room = handlers.is_empty()
+                || memory.has_room(*held.borrow_and_update(), self.shared.limit(&self.record));
+            if receiving.is_none() && free > 0 && !is_waiting && has_room {
+                let count = free.min(self.shared.at_once(&self.record));
+                receiving = Some(session.receive(count, stop));
             }
             let in_flight = u32::try_from(handlers.len()).unwrap_or(u32::MAX);
             self.gauge.change(|health| health.in_flight = in_flight);
@@ -320,13 +354,21 @@ impl Runner {
                     receiving = None;
                     match received {
                         Ok(arrivals) => for arrival in arrivals {
-                            handlers.spawn(Arc::clone(self).handle(arrival, stop.clone()));
+                            let held = memory.hold(arrival.size);
+                            let handled = Arc::clone(self).handle(arrival, stop.clone());
+                            handlers.spawn(async move {
+                                let _held = held;
+                                handled.await
+                            });
                         },
                         Err(error) => break Err(error),
                     }
+                    self.count_lost(session, false);
                 }
                 _ = waiting.changed() => {}
+                _ = held.changed(), if !has_room => {}
                 _ = lag.tick(), if measuring.is_none() => {
+                    self.count_lost(session, false);
                     measuring = Some(Box::pin(tokio::time::timeout(LAG_TIMEOUT, session.lag())));
                 }
                 known = next(&mut measuring) => {
@@ -347,6 +389,7 @@ impl Runner {
             }
         }
         while handlers.join_next().await.is_some() {}
+        self.count_lost(session, true);
         self.gauge.change(|health| health.in_flight = 0);
         result
     }
@@ -404,6 +447,7 @@ impl Runner {
                 let taken = if keeps_refused {
                     receipt.refuse(refusal).await?
                 } else {
+                    receipt.refusing(refusal);
                     receipt.accept().await?;
                     true
                 };
@@ -523,10 +567,14 @@ impl Runner {
         message: Result<Payload, Refusal>,
         stop: &CancellationToken,
     ) -> Result<bool, Trouble> {
+        // First, because a connector does not look for an identity in a message that is too large.
+        let message = message.map_err(Trouble::Refused)?;
+        let size = message.body.len() + message.envelope.as_ref().map_or(0, Vec::len);
+        check_size(size, self.shared.limit(&self.record)).map_err(Trouble::Refused)?;
         let position = position
             .as_ref()
             .map_err(|refusal| Trouble::Refused(*refusal))?;
-        let message = message.and_then(Message::parse).map_err(Trouble::Refused)?;
+        let message = Message::parse(message).map_err(Trouble::Refused)?;
         let envelope = self.envelope(&message);
         let trace = self.trace(&envelope);
         let config = &self.shared.config;
@@ -537,10 +585,10 @@ impl Runner {
             submitter.max_recipients = submitter.max_recipients.min(config.max_recipients);
             let content = match &message.content {
                 Content::Structured(parts) => intake::Content::Structured(parts.structured()),
-                Content::Mime { body, message_id } => intake::Content::Mime {
+                Content::Mime { body, scan } => intake::Content::Mime {
                     trace: &trace,
                     body,
-                    message_id: message_id.clone(),
+                    scan: scan.clone(),
                 },
             };
             let submitted = self
@@ -614,6 +662,7 @@ impl Runner {
             request_id: RequestId::new(self.shared.clock.now(), self.shared.random()),
             external_request_id: None,
             smtp_session_id: None,
+            client: None,
             sender: message.sender.clone(),
             recipients: message.recipients.clone(),
             class: message.class.unwrap_or(usual),

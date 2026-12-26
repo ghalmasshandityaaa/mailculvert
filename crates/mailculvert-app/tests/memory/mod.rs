@@ -3,7 +3,7 @@
 #![allow(dead_code, reason = "each test file uses a part of it")]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard,
@@ -20,7 +20,7 @@ use mailculvert_crypto::{Keyring, NoEncryptedData, PasswordError, Secret, Verdic
 use mailculvert_domain::{
     id::*,
     permission::{BuiltinRole, Grant, Principal, Role, Scope},
-    routing::{AccountKind, Cost},
+    routing::{AccountIdentity, AccountKind, Cost},
     state::{AccountLifecycle, AccountState, BreakerState},
     submission::{Environment, TenantScope},
     time::Timestamp,
@@ -155,6 +155,7 @@ impl MemoryAdmin {
             display_name: email.to_owned(),
             password_hash: Some(format!("plain:{password}")),
             disabled: false,
+            second_factor: false,
         });
         let principal = Principal::User(id);
         let grant = Grant::new(principal, Role::Builtin(role), scope, expires_at);
@@ -166,6 +167,9 @@ impl MemoryAdmin {
             id: tenant.project,
             workspace: tenant.workspace,
             name: name.to_owned(),
+            environments: Environment::ALL.to_vec(),
+            archived_at: None,
+            version: 1,
         };
         self.rows().projects.insert(tenant.project, project);
     }
@@ -217,15 +221,16 @@ impl IdentityStore for MemoryAdmin {
         })
     }
 
-    fn attempt_setup_code(
-        &self,
+    fn attempt_setup_code<'a>(
+        &'a self,
+        id: &'a str,
         now: Timestamp,
         max_attempts: u32,
-    ) -> BoxFuture<'_, Result<Option<SetupCode>, StoreError>> {
+    ) -> BoxFuture<'a, Result<Option<SetupCode>, StoreError>> {
         transaction!(self, |rows| {
             Ok(match &mut rows.code {
                 Some((code, attempts, false))
-                    if now < code.expires_at && *attempts < max_attempts =>
+                    if code.id == id && now < code.expires_at && *attempts < max_attempts =>
                 {
                     *attempts += 1;
                     Some(SetupCode {
@@ -258,13 +263,17 @@ impl IdentityStore for MemoryAdmin {
                 id: new.user.id,
                 email: new.user.email,
                 display_name: new.user.display_name.as_str().to_owned(),
-                password_hash: Some(new.user.password_hash),
+                password_hash: new.user.password_hash,
                 disabled: false,
+                second_factor: false,
             });
             let project = Project {
                 id: new.project.0,
                 workspace: new.workspace.0,
                 name: new.project.1.as_str().to_owned(),
+                environments: Environment::ALL.to_vec(),
+                archived_at: None,
+                version: 1,
             };
             rows.projects.insert(project.id, project);
             rows.add_session(new.session);
@@ -277,10 +286,23 @@ impl IdentityStore for MemoryAdmin {
     fn user_by_email<'a>(
         &'a self,
         email: &'a str,
-    ) -> BoxFuture<'a, Result<Option<UserRecord>, StoreError>> {
+    ) -> BoxFuture<'a, Result<Option<LoginRecord>, StoreError>> {
         transaction!(self, |rows| {
-            Ok(rows.users.iter().find(|user| user.email == email).cloned())
+            let user = rows.users.iter().find(|user| user.email == email).cloned();
+            Ok(user.map(|user| LoginRecord {
+                user,
+                totp: None,
+                password_sign_in: true,
+            }))
         })
+    }
+
+    /// Nobody has a second factor here. The tests of mailculvert-store cover them.
+    fn passkey<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<Option<(LoginRecord, StoredPasskey)>, StoreError>> {
+        Box::pin(async { Ok(None) })
     }
 
     fn create_session(
@@ -288,9 +310,10 @@ impl IdentityStore for MemoryAdmin {
         session: NewSession,
         replaces: Option<SessionId>,
         rehashed: Option<String>,
+        _: Option<FactorUse>,
         login: LoginEvent,
         audit: AuditEntry,
-    ) -> BoxFuture<'_, Result<(), StoreError>> {
+    ) -> BoxFuture<'_, Result<bool, StoreError>> {
         transaction!(self, |rows| {
             let now = session.created_at;
             if let Some(old) = replaces.and_then(|id| rows.sessions.get_mut(&id)) {
@@ -303,7 +326,7 @@ impl IdentityStore for MemoryAdmin {
             rows.add_session(session);
             rows.logins.push(login);
             rows.audit.push(audit);
-            Ok(())
+            Ok(true)
         })
     }
 
@@ -329,6 +352,8 @@ impl IdentityStore for MemoryAdmin {
                     verified_at: row.verified_at,
                     expires_at: row.new.expires_at,
                     revoked_at: row.revoked_at,
+                    second_factor: row.new.second_factor,
+                    required: SecondFactorRule::default(),
                     grants: grants.cloned().collect(),
                 }
             }))
@@ -349,14 +374,15 @@ impl IdentityStore for MemoryAdmin {
     fn mark_verified(
         &self,
         id: SessionId,
+        _: Option<FactorUse>,
         login: LoginEvent,
         audit: AuditEntry,
-    ) -> BoxFuture<'_, Result<(), StoreError>> {
+    ) -> BoxFuture<'_, Result<bool, StoreError>> {
         transaction!(self, |rows| {
             rows.sessions.get_mut(&id).unwrap().verified_at = login.at;
             rows.logins.push(login);
             rows.audit.push(audit);
-            Ok(())
+            Ok(true)
         })
     }
 
@@ -429,6 +455,24 @@ impl AdminStore for MemoryAdmin {
         })
     }
 
+    fn available_accounts<'a>(
+        &'a self,
+        scopes: &'a [Scope],
+        after: Option<AccountId>,
+        limit: u32,
+    ) -> Reading<'a, Vec<Account>> {
+        transaction!(self, |rows| {
+            let is_shared = |account: &Account| {
+                account.workspace.is_none() && scopes.iter().any(|s| *s != Scope::Instance)
+            };
+            let visible = rows.accounts.values().filter(|account| {
+                after.is_none_or(|after| account.id > after)
+                    && (inside(scopes, account.scope()) || is_shared(account))
+            });
+            Ok(visible.take(limit as usize).cloned().collect())
+        })
+    }
+
     fn account<'a>(&'a self, scopes: &'a [Scope], id: AccountId) -> Reading<'a, Option<Account>> {
         transaction!(self, |rows| {
             let account = rows.accounts.get(&id).cloned();
@@ -458,7 +502,17 @@ impl AdminStore for MemoryAdmin {
                 return Err(ChangeError::NotFound);
             }
             let secrets_set = new.secrets.iter().map(|(name, _)| (*name).to_owned());
-            let senders = new.senders.into_iter();
+            // Like the store: a sender belongs to the only workspace, or to nobody yet.
+            let ids: BTreeSet<_> = rows.projects.values().map(|p| p.workspace).collect();
+            let ids = if ids.len() == 1 { ids } else { BTreeSet::new() };
+            let users = new.workspace.is_none().then_some(ids);
+            let senders = new.senders.into_iter().map(|sender| {
+                let own = AccountIdentity {
+                    pattern: sender.pattern,
+                    workspaces: users.clone(),
+                };
+                (own, sender.verified_at)
+            });
             let account = Account {
                 id: new.id,
                 workspace: new.workspace,
@@ -469,10 +523,11 @@ impl AdminStore for MemoryAdmin {
                 breaker: BreakerState::Closed,
                 settings: new.settings,
                 secrets_set: secrets_set.collect(),
-                senders: senders.map(|s| (s.pattern, s.verified_at)).collect(),
+                senders: senders.collect(),
                 max_concurrency: new.max_concurrency,
                 cost: None,
                 version: 1,
+                last_event_at: None,
             };
             rows.accounts.insert(new.id, account);
             rows.audit.push(audit);
@@ -613,6 +668,26 @@ impl AdminStore for MemoryAdmin {
             }
             rows.audit.push(audit);
             Ok(())
+        })
+    }
+
+    fn rotate_credential(
+        &self,
+        scope: Scope,
+        id: CredentialId,
+        secret: NewSecret,
+        audit: AuditEntry,
+    ) -> Changing<'_, Credential> {
+        transaction!(self, |rows| {
+            let found = rows.credentials.get_mut(&id);
+            let found = found.filter(|(credential, _)| scope.contains(credential.scope()));
+            let (credential, verifier) = found.ok_or(ChangeError::NotFound)?;
+            credential.lookup = secret.lookup;
+            credential.previous_expires_at = Some(secret.previous_expires_at);
+            *verifier = secret.verifier.to_vec();
+            let changed = credential.clone();
+            rows.audit.push(audit);
+            Ok(changed)
         })
     }
 

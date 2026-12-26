@@ -50,6 +50,11 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
+pub(crate) fn body_in(root: &Path, id: PayloadId) -> PathBuf {
+    let name = id.to_string();
+    root.join(&name[name.len() - 2..]).join(name)
+}
+
 impl Directories {
     /// Creates every directory up front, so that no body can depend on a directory entry that is not durable yet.
     pub(crate) fn open(root: &Path) -> io::Result<Self> {
@@ -95,8 +100,7 @@ impl Directories {
     }
 
     pub(crate) fn body(&self, id: PayloadId) -> PathBuf {
-        let name = id.to_string();
-        self.root.join(&name[name.len() - 2..]).join(name)
+        body_in(&self.root, id)
     }
 
     pub(crate) fn remove(&self, id: PayloadId) -> io::Result<()> {

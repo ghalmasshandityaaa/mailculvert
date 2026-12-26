@@ -2,9 +2,10 @@
 //! lies outside the caller's scopes does not exist.
 
 use mailculvert_app::{
-    admin::{ALLOW_INTERNAL, ChangeError, SecretSettings},
+    admin::{ALLOW_INTERNAL, ChangeError, SecretChanges, SecretSettings, sort_secrets},
     identity::{Actor, AuditEntry, Caller, FieldError, RECENT, Refusal, Right, right},
     operate::Reason,
+    sources::StoredSecrets,
 };
 use mailculvert_crypto::Secret;
 use mailculvert_domain::{
@@ -57,8 +58,8 @@ pub struct ChannelDraft {
     pub kind: ChannelKind,
     pub name: String,
     pub settings: Map<String, Value>,
-    /// May be left out while the settings stay as they are.
-    pub secrets: Vec<(String, Secret<String>)>,
+    /// A stored one that is not named stays while the settings do.
+    pub secrets: SecretChanges,
     pub allow_internal_destination: bool,
 }
 
@@ -335,6 +336,7 @@ impl Alerts {
         }
         let mut next = old.clone();
         let mut secrets = Vec::new();
+        let mut removed = Vec::new();
         let mut audited = Vec::with_capacity(changes.len());
         for (index, change) in changes.into_iter().enumerate() {
             // Whoever changes something must be allowed to where it is and where it goes.
@@ -376,11 +378,22 @@ impl Alerts {
                     manage(scope)?;
                     let before = next.channel(id).cloned();
                     before.as_ref().map_or(Ok(()), |old| manage(old.scope))?;
-                    let (channel, new) = check_channel(id, scope, draft, caller, before.as_ref())
-                        .map_err(|refusal| match refusal {
-                        Refusal::Invalid(errors) => at(index, errors),
-                        other => other,
-                    })?;
+                    // They are stored and checked together, so a new one needs those that stay.
+                    let mut stored = Vec::new();
+                    if before.is_some() && !draft.secrets.is_empty() {
+                        let all = within(self.store.channel_secrets(version)).await?;
+                        let mut all = all.ok_or(Refusal::Stale)?.into_iter();
+                        let own = all.find(|(other, _)| *other == id);
+                        stored = own.map_or(stored, |(_, own)| own);
+                    }
+                    let before_and_secrets = before.as_ref().map(|old| (old, stored));
+                    let (channel, new) =
+                        check_channel(id, scope, draft, caller, before_and_secrets).map_err(
+                            |refusal| match refusal {
+                                Refusal::Invalid(errors) => at(index, errors),
+                                other => other,
+                            },
+                        )?;
                     if let Some(new) = new {
                         secrets.push((id, new));
                     }
@@ -399,6 +412,7 @@ impl Alerts {
                     manage(old.scope)?;
                     next.channels.retain(|channel| channel.id != id);
                     secrets.retain(|(other, _)| *other != id);
+                    removed.push(id);
                     Audited::put(
                         ("alert.channel.save", "alert.channel.remove"),
                         old.scope,
@@ -444,6 +458,19 @@ impl Alerts {
                     )
                 }
             });
+        }
+        // Those of the same scope, which the caller manages.
+        let uses_removed = |rule: &&Rule| {
+            let mut targets = rule.notify.iter().chain(&rule.escalate_to);
+            targets.any(|target| {
+                let used = target.channel();
+                used.is_some_and(|id| removed.contains(&id) && next.channel(id).is_none())
+            })
+        };
+        let users = next.rules.iter().filter(uses_removed);
+        let users: Vec<_> = users.map(|rule| rule.name.as_str().to_owned()).collect();
+        if !users.is_empty() {
+            return Err(Refusal::ChannelInUse(users));
         }
         let is_wrong = |rule: &&Rule| !check_targets(rule, &next);
         if next.rules.iter().any(|rule| is_wrong(&rule)) {
@@ -701,14 +728,16 @@ fn visible(mut configuration: Configuration, caller: &Caller) -> Configuration {
     configuration
 }
 
-/// The checked channel, and its new secrets unless it keeps the ones it has.
+/// The checked channel, and its new secrets unless it keeps the ones it has. `old` comes with its secrets, as far
+/// as the draft changes one.
 fn check_channel(
     id: AlertChannelId,
     scope: Scope,
     draft: ChannelDraft,
     caller: &Caller,
-    old: Option<&Channel>,
+    old: Option<(&Channel, StoredSecrets)>,
 ) -> Result<(Channel, Option<SecretSettings>), Refusal> {
+    let (old, stored) = old.map_or((None, Vec::new()), |(old, stored)| (Some(old), stored));
     if draft.allow_internal_destination {
         caller.authorize(right::SettingsManage, Scope::Instance)?;
         caller.verified_within(RECENT)?;
@@ -746,20 +775,37 @@ fn check_channel(
         settings,
         secrets_set,
     };
-    // A stored password must not follow the channel to another server.
-    if let Some(old) = old.filter(|old| draft.secrets.is_empty() && old.settings == settings) {
+    let is_same = old.is_some_and(|old| old.settings == settings);
+    if let Some(old) = old.filter(|_| is_same && draft.secrets.is_empty()) {
         return Ok((channel(settings, old.secrets_set.clone()), None));
     }
     let fields = ChannelForm::find(draft.kind).map_or(&[][..], |form| form.fields);
-    let kept: SecretSettings = draft
-        .secrets
+    let known = |name: &str| fields.iter().find(|f| f.secret && f.name == name);
+    let names = old.map_or(&[][..], |old| &old.secrets_set);
+    let is_known = |name: &str| known(name).is_some();
+    let sorted = sort_secrets(draft.secrets, names, is_same, is_known);
+    let mut given = sorted.new;
+    let stays = |(name, _): &(String, _)| sorted.kept.contains(name);
+    given.extend(stored.into_iter().filter(stays));
+    let kept: SecretSettings = given
         .iter()
         .filter_map(|(name, secret)| {
-            let field = fields.iter().find(|f| f.secret && f.name == name)?;
-            Some((field.name, Secret::new(secret.expose().clone())))
+            Some((known(name)?.name, Secret::new(secret.expose().clone())))
         })
         .collect();
-    let parsed = Settings::parse(draft.kind, &settings, draft.secrets).map_err(Refusal::Invalid)?;
+    let mut errors = sorted.errors;
+    let parsed = match Settings::parse(draft.kind, &settings, given) {
+        Ok(parsed) if errors.is_empty() => parsed,
+        wrong => {
+            // One answer for each field, and the one about a stored secret says more.
+            for error in wrong.err().unwrap_or_default() {
+                if !errors.iter().any(|known| known.path == error.path) {
+                    errors.push(error);
+                }
+            }
+            return Err(Refusal::Invalid(errors));
+        }
+    };
     let is_outside = |tenant| !scope.contains(Scope::Environment(tenant));
     if parsed.tenant().is_some_and(is_outside) {
         return Err(invalid(

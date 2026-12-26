@@ -211,7 +211,7 @@ type Ordered = Result<axum::Json<views::OrderResult>, Failure>;
 
 async fn order(
     app: &App,
-    session: &mailculvert_app::identity::Session,
+    session: &crate::access::Authenticated,
     id: MessageId,
     order: OperatorOrder,
 ) -> Ordered {

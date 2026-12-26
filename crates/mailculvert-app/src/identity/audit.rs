@@ -39,6 +39,28 @@ pub struct AuditEntry {
 }
 
 impl AuditEntry {
+    /// For a command that somebody runs on the server.
+    pub fn console(
+        entropy: &dyn Entropy,
+        at: Timestamp,
+        action: &'static str,
+        resource: String,
+        after: Option<Value>,
+    ) -> Self {
+        Self {
+            id: AuditId::new(at, random(entropy)),
+            at,
+            actor: Actor::Console,
+            scope: Scope::Instance,
+            action,
+            resource,
+            before: None,
+            after,
+            source: None,
+            request: None,
+        }
+    }
+
     pub(crate) fn by(
         caller: &Caller,
         entropy: &dyn Entropy,

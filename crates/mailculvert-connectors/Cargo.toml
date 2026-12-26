@@ -8,10 +8,18 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["outbox", "rabbitmq"]
+default = ["jetstream", "kafka", "mqtt", "nats", "outbox", "rabbitmq", "redis", "sqs", "webhook"]
 # One per client library.
+kafka = ["dep:krafka"]
 outbox = ["dep:sqlx"]
 rabbitmq = ["dep:lapin", "dep:rustls"]
+# JetStream connects as NATS Core does.
+jetstream = ["nats"]
+mqtt = ["dep:bytes", "dep:rumqttc-v4", "dep:rumqttc-v5", "dep:rustls", "dep:rustls-platform-verifier"]
+nats = ["dep:async-nats", "dep:rustls", "dep:rustls-platform-verifier"]
+webhook = ["dep:aws-lc-rs"]
+redis = ["dep:redis", "dep:rustls", "dep:rustls-platform-verifier", "dep:tokio-rustls"]
+sqs = ["dep:bytes", "dep:rustls", "dep:url", "dep:zeroize"]
 # Runs the guarantee kit against real servers. Needs Docker.
 containers = []
 
@@ -21,25 +29,38 @@ mailculvert-crypto.workspace = true
 mailculvert-domain.workspace = true
 mailculvert-providers.workspace = true
 mailculvert-smtp.workspace = true
+async-nats = { workspace = true, optional = true }
+aws-lc-rs = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
 futures-util.workspace = true
 jiff.workspace = true
+krafka = { workspace = true, optional = true }
 lapin = { workspace = true, optional = true }
+redis = { workspace = true, optional = true }
+rumqttc-v4 = { workspace = true, optional = true }
+rumqttc-v5 = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
+rustls-platform-verifier = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["mysql", "postgres"], optional = true }
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls = { workspace = true, optional = true }
 tokio-util.workspace = true
 tracing.workspace = true
+url = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 mailculvert-spool.workspace = true
 mailculvert-store.workspace = true
 mailculvert-testkit.workspace = true
 aws-lc-rs.workspace = true
+krafka.workspace = true
 lapin.workspace = true
 rcgen.workspace = true
+redis.workspace = true
 sqlx = { workspace = true, features = ["mysql", "postgres"] }
 testcontainers.workspace = true
 testcontainers-modules.workspace = true
@@ -49,7 +70,7 @@ tracing-subscriber.workspace = true
 [[test]]
 name = "guarantees"
 path = "tests/guarantees/main.rs"
-required-features = ["outbox", "rabbitmq"]
+required-features = ["jetstream", "kafka", "mqtt", "nats", "outbox", "rabbitmq", "redis", "sqs", "webhook"]
 
 [lints]
 workspace = true

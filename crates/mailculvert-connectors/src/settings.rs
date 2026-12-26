@@ -1,7 +1,5 @@
 //! Typed access to the settings of a source, and the way to its server.
 
-use std::net::SocketAddr;
-
 use mailculvert_app::{
     admin::ALLOW_INTERNAL,
     sources::{SourceForm, StoredSource},
@@ -77,7 +75,7 @@ pub(crate) struct Server {
     pub host: String,
     pub port: u16,
     pub encrypted: bool,
-    allows_internal: bool,
+    pub allows_internal: bool,
     /// PEM, trusted besides the public ones.
     pub authorities: Option<String>,
 }
@@ -94,18 +92,61 @@ impl Server {
         }
     }
 
+    /// Trusts the public authorities and those of the settings, with the one crypto provider.
+    #[cfg(any(feature = "nats", feature = "mqtt", feature = "redis"))]
+    pub fn tls_config(&self) -> Outcome<std::sync::Arc<rustls::ClientConfig>> {
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
+
+        let invalid = || SourceError::Settings {
+            field: "certificate_authorities",
+            problem: "This is not a list of valid certificates.",
+        };
+        let pem = self.authorities.as_deref().unwrap_or_default();
+        let authorities = CertificateDer::pem_slice_iter(pem.as_bytes()).collect::<Result<_, _>>();
+        let authorities: Vec<_> = authorities.map_err(|_| invalid())?;
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier = rustls_platform_verifier::Verifier::new_with_extra_roots(
+            authorities,
+            std::sync::Arc::clone(&provider),
+        );
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|_| SourceError::Failed("TLS cannot be set up"))?
+            .dangerous()
+            // Only "dangerous" to the builder: this verifier checks the chain and the name.
+            .with_custom_certificate_verifier(std::sync::Arc::new(verifier.map_err(|_| invalid())?))
+            .with_no_client_auth();
+        Ok(std::sync::Arc::new(config))
+    }
+
     /// Resolves the host and applies the egress policy. The clients open their own sockets, so they get only
     /// these addresses and never look the name up again. Call it before every connection.
-    pub async fn check(&self, egress: &Egress) -> Outcome<Vec<SocketAddr>> {
-        let to = Destination {
+    #[cfg(any(
+        feature = "kafka",
+        feature = "mqtt",
+        feature = "nats",
+        feature = "outbox",
+        feature = "rabbitmq",
+        feature = "sqs"
+    ))]
+    pub async fn check(&self, egress: &Egress) -> Outcome<Vec<std::net::SocketAddr>> {
+        Ok(self.policy(egress)?.check(self.destination()).await?)
+    }
+
+    pub fn destination(&self) -> Destination<'_> {
+        Destination {
             host: &self.host,
             port: self.port,
             internal_only: !self.encrypted,
-        };
+        }
+    }
+
+    /// The policy, with this server allowed if an administrator has approved an internal one.
+    pub fn policy(&self, egress: &Egress) -> Outcome<Egress> {
         Ok(if self.allows_internal {
-            egress.allowing(&self.host, self.port)?.check(to).await?
+            egress.allowing(&self.host, self.port)?
         } else {
-            egress.check(to).await?
+            egress.clone()
         })
     }
 }

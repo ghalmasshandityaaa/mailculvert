@@ -3,6 +3,7 @@
 //! Everything here is synchronous except [`PasswordHasher`]. [`Keyring`] methods that change the key directory block
 //! on `fsync`; call them outside the async executor.
 
+mod archive;
 mod body;
 mod envelope;
 mod hash;
@@ -12,6 +13,7 @@ mod secret;
 #[cfg(test)]
 mod testing;
 
+pub use archive::{ARCHIVE_CHUNK, ARCHIVE_FRAME, ARCHIVE_HEADER, ArchiveOpener, ArchiveSealer};
 pub use body::{BODY_CHUNK, BodyContext, BodyOpener, BodySealer, SealedBody, ciphertext_len};
 pub use envelope::{FieldContext, Tenant, key_version_of};
 pub use hash::{AuditMac, IssuedToken, ParsedToken, TokenKind};

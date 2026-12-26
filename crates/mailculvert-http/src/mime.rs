@@ -2,7 +2,7 @@
 
 use jiff::tz::TimeZone;
 use mailculvert_app::{
-    header::{HeaderFault, HeaderScanner, LineCheck},
+    header::{HeaderFault, HeaderScanner, LineCheck, Scan},
     submit::Envelope,
 };
 use mailculvert_domain::error::ErrorCode;
@@ -32,8 +32,7 @@ impl MimeCheck {
         self.headers.push(chunk).map_err(refuse)
     }
 
-    /// The `Message-ID` of the message, if it has a usable one.
-    pub fn finish(self) -> Result<Option<String>, Failure> {
+    pub fn finish(self) -> Result<Scan, Failure> {
         self.lines.finish().map_err(refuse)?;
         self.headers.finish().map_err(refuse)
     }

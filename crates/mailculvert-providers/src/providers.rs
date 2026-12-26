@@ -2,7 +2,7 @@
 //! kind are in `mailculvert_app::admin::PROVIDERS`; docs/provider-guide.md says how to add one.
 
 mod api;
-mod aws;
+pub mod aws;
 mod brevo;
 #[cfg(test)]
 mod conformance;
@@ -26,15 +26,16 @@ mod vendor;
 mod webhook;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     num::{NonZeroU32, NonZeroUsize},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError, Weak},
 };
 
 use mailculvert_app::{
     ports::{BoxFuture, Clock, StoreError, Transport, TransportKind},
-    runtime::{Manifest, Providers},
+    runtime::{Manifest, Providers, Trial},
 };
+use mailculvert_crypto::Secret;
 use mailculvert_domain::{
     error::{DomainError, ErrorCode},
     id::AccountId,
@@ -47,9 +48,8 @@ use serde_json::{Map, Value};
 use tokio::sync::OnceCell;
 use zeroize::Zeroizing;
 
-pub use webhook::{
-    BounceClass, EventKind, Events, MAX_WEBHOOK_BODY, WebhookCall, WebhookEvent, WebhookRefusal,
-};
+pub use mailculvert_app::events::{BounceClass, EventKind, WebhookEvent};
+pub use webhook::{Events, MAX_WEBHOOK_BODY, WebhookCall, WebhookRefusal};
 
 use crate::{egress::Egress, http::HttpClient};
 use sns::Sns;
@@ -121,6 +121,10 @@ const fn invalid(field: &'static str, problem: &'static str) -> InvalidSettings 
     InvalidSettings { field, problem }
 }
 
+/// The token caches in use, by account and version. Two caches of one account would each replace its
+/// refresh token, and leave the other one with a token that the provider no longer takes.
+type Tokens = Arc<Mutex<HashMap<(AccountId, i64), Weak<oauth::TokenCache>>>>;
+
 /// What a transport needs besides its own settings.
 struct Context {
     account: (AccountId, i64),
@@ -129,6 +133,7 @@ struct Context {
     egress: Egress,
     hello: DomainName,
     clock: Arc<dyn Clock>,
+    tokens: Tokens,
     /// Trusted besides the system's. Empty but in tests.
     authorities: Vec<CertificateDer<'static>>,
 }
@@ -152,13 +157,15 @@ impl Context {
             },
         };
         let clock = Arc::clone(&self.clock);
-        Ok(oauth::TokenCache::new(
-            self.http_client()?,
-            clock,
-            endpoint,
-            grant,
-            origin,
-        ))
+        let client = self.http_client()?;
+        let mut tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(shared) = tokens.get(&self.account).and_then(Weak::upgrade) {
+            return Ok(shared);
+        }
+        tokens.retain(|_, cache| cache.strong_count() > 0);
+        let cache = oauth::TokenCache::new(client, clock, endpoint, grant, origin);
+        tokens.insert(self.account, Arc::downgrade(&cache));
+        Ok(cache)
     }
 
     /// Reads the certificate authorities from disk.
@@ -194,6 +201,7 @@ fn cautious() -> Manifest {
             failed: Charge::Free,
         },
         idempotency: None,
+        reports_delivery: false,
         capture_only: false,
     }
 }
@@ -206,6 +214,7 @@ pub struct ProviderRegistry {
     clock: Arc<dyn Clock>,
     manifests: BTreeMap<(&'static str, TransportKind), Manifest>,
     sns: OnceCell<Sns>,
+    tokens: Tokens,
     authorities: Vec<CertificateDer<'static>>,
 }
 
@@ -224,7 +233,10 @@ impl ProviderRegistry {
         let both = [TransportKind::Http, TransportKind::Smtp];
         let manifests = KINDS.iter().flat_map(|kind| {
             both.into_iter().filter_map(|transport| {
-                (kind.manifest)(transport).map(|manifest| ((kind.code, transport), manifest))
+                let mut manifest = (kind.manifest)(transport)?;
+                // Every provider that calls a webhook reports deliveries there.
+                manifest.reports_delivery = !matches!(kind.webhook, Webhook::None);
+                Some(((kind.code, transport), manifest))
             })
         });
         Self {
@@ -234,6 +246,7 @@ impl ProviderRegistry {
             clock,
             manifests: manifests.collect(),
             sns: OnceCell::new(),
+            tokens: Tokens::default(),
             authorities: Vec::new(),
         }
     }
@@ -246,6 +259,7 @@ impl ProviderRegistry {
             egress: self.egress.clone(),
             hello: self.hello.clone(),
             clock: Arc::clone(&self.clock),
+            tokens: Arc::clone(&self.tokens),
             authorities: self.authorities.clone(),
         }
     }
@@ -299,6 +313,56 @@ impl ProviderRegistry {
     }
 }
 
+/// Settings that are not stored yet, for the time of their test.
+struct TrialAccount {
+    account: StoredAccount,
+    fresh: BTreeSet<String>,
+    replaced: Arc<Mutex<BTreeMap<String, Secret<String>>>>,
+    stored: Arc<dyn AccountSource>,
+}
+
+impl AccountSource for TrialAccount {
+    fn load(
+        &self,
+        _: AccountId,
+        _: i64,
+    ) -> BoxFuture<'_, Result<Option<StoredAccount>, StoreError>> {
+        Box::pin(async { Ok(Some(self.account.clone())) })
+    }
+
+    /// A token that is in use already is replaced where it is stored: the provider takes the old one no
+    /// longer, whatever becomes of the new settings.
+    // shortcut: the transport in use keeps the old token in memory until it is built again. No provider so far
+    // replaces refresh tokens; share the token cache when one does.
+    fn save_secret(
+        &self,
+        update: SecretUpdate,
+        value: Zeroizing<String>,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        if !self.fresh.contains(update.field) {
+            return self.stored.save_secret(update, value);
+        }
+        let mut replaced = self.replaced.lock().unwrap_or_else(PoisonError::into_inner);
+        replaced.insert(update.field.to_owned(), Secret::new((*value).clone()));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+async fn build(
+    account: AccountId,
+    stored: StoredAccount,
+    context: Context,
+) -> Result<Arc<dyn Transport>, DomainError> {
+    let kind = find(&stored.provider).ok_or(ErrorCode::ValidationFailed)?;
+    // Reads the certificate authorities from disk.
+    let build = tokio::task::spawn_blocking(move || connect(kind, stored, &context));
+    let built = build.await.map_err(|_| ErrorCode::Internal)?;
+    built.map_err(|problem| {
+        tracing::warn!(event = "account.settings_invalid", %account, %problem);
+        ErrorCode::ValidationFailed.into()
+    })
+}
+
 impl Providers for ProviderRegistry {
     fn manifest(&self, provider: &Provider, transport: TransportKind) -> Option<&Manifest> {
         let kind = find(provider)?;
@@ -313,15 +377,42 @@ impl Providers for ProviderRegistry {
         Box::pin(async move {
             let stored = self.accounts.load(account, version).await?;
             let stored = stored.ok_or(ErrorCode::Conflict)?;
-            let kind = find(&stored.provider).ok_or(ErrorCode::ValidationFailed)?;
             let context = self.context((account, version), stored.max_connections);
-            // Reads the certificate authorities from disk.
-            let build = tokio::task::spawn_blocking(move || connect(kind, stored, &context));
-            let built = build.await.map_err(|_| ErrorCode::Internal)?;
-            built.map_err(|problem| {
-                tracing::warn!(event = "account.settings_invalid", %account, %problem);
-                ErrorCode::ValidationFailed.into()
-            })
+            build(account, stored, context).await
+        })
+    }
+
+    fn trial(
+        &self,
+        account: AccountId,
+        version: i64,
+        trial: Trial,
+    ) -> BoxFuture<'_, Result<Arc<dyn Transport>, DomainError>> {
+        Box::pin(async move {
+            let connections = usize::try_from(trial.max_concurrency).ok();
+            let connections = connections.and_then(NonZeroUsize::new);
+            let secrets = trial.secrets.iter();
+            let candidate = StoredAccount {
+                provider: trial.provider,
+                settings: trial.settings,
+                secrets: secrets
+                    .map(|(name, secret)| (name.clone(), Zeroizing::new(secret.expose().clone())))
+                    .collect(),
+                max_connections: connections.ok_or(ErrorCode::ValidationFailed)?,
+            };
+            let source = TrialAccount {
+                account: candidate.clone(),
+                fresh: trial.fresh,
+                replaced: trial.replaced,
+                stored: Arc::clone(&self.accounts),
+            };
+            let context = Context {
+                accounts: Arc::new(source),
+                // Not those of the account in use, which has another sign-in.
+                tokens: Tokens::default(),
+                ..self.context((account, version), candidate.max_connections)
+            };
+            build(account, candidate, context).await
         })
     }
 }

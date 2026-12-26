@@ -227,11 +227,16 @@ impl Desk {
             request_id: new_id!(RequestId),
             sender: EnvelopeSender::Mailbox("app@sender.example".parse().unwrap()),
             expires_at,
+            // In a network of the credential.
+            client: Some([192, 0, 2, 1].into()),
             ..fixture::envelope(class, to).unwrap()
         };
         let mut draft = self.worker.submit(submitter, envelope, b"").await?;
         draft.write(b"Subject: canary\r\n\r\nHello\r\n").await?;
-        match draft.finish(None).await? {
+        match draft
+            .finish(fixture::scan("app@sender.example").unwrap())
+            .await?
+        {
             Submitted::Created { message, .. } => Ok(message),
             other => panic!("not created: {other:?}"),
         }
@@ -1197,6 +1202,24 @@ pub async fn a_policy_is_checked_for_every_environment_it_serves(backend: &Backe
     assert_eq!(hidden.unwrap_err(), ErrorCode::NotFound.into());
 }
 
+/// Seen by the real dispatcher: what the provider can do and what the account is set up for.
+pub async fn only_an_account_with_a_webhook_reports_deliveries(backend: &Backend) {
+    let desk = desk(backend).await;
+    desk.start();
+    let mut reported = Vec::new();
+    for secrets in [r#"["password"]"#, r#"["password","webhook_secret"]"#] {
+        let sql = "UPDATE accounts SET secret_names = ? WHERE id = ?";
+        exec(&desk.store, sql, &args![secrets, desk.account]).await;
+        let message = desk.send(&["ann@example.net"]).await;
+        desk.until(message, |job| job.is_terminal()).await;
+        let mut tx = desk.store.db.read().await.unwrap();
+        let sql = "SELECT reports_delivery FROM attempts WHERE message_id = ?";
+        let row = tx.row(sql, &args![message]).await.unwrap().unwrap();
+        reported.push(row.flag("reports_delivery").unwrap());
+    }
+    assert_eq!(reported, [false, true]);
+}
+
 pub async fn a_simulation_changes_no_byte_of_the_database(backend: &Backend) {
     let desk = desk(backend).await;
     let cheap = add_account(&desk.store, Some(tenant().workspace), None).await;
@@ -1236,6 +1259,7 @@ pub async fn a_simulation_changes_no_byte_of_the_database(backend: &Backend) {
     let hypothetical = || {
         SimulationMessage::New(Hypothetical {
             sender: "app@sender.example".to_owned(),
+            from: None,
             recipients: vec!["ann@example.net".to_owned()],
             class: MessageClass::Transactional,
             size: 1000,
@@ -1437,6 +1461,8 @@ pub async fn a_shared_limit_shows_only_to_whom_it_applies(backend: &Backend) {
     let desk = desk(backend).await;
     let shared = add_account(&desk.store, None, None).await;
     let closed = add_account(&desk.store, None, None).await;
+    let chosen = "UPDATE accounts SET shared_with_all = 0 WHERE id = ?";
+    exec(&desk.store, chosen, &args![closed]).await;
     let access = "INSERT INTO account_access (account_id, workspace_id) VALUES (?, ?)";
     exec(
         &desk.store,

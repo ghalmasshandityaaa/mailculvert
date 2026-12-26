@@ -6,7 +6,7 @@ use mailculvert_domain::{
     error::ErrorCode,
     id::{AccountId, EventId, MessageId},
     permission::{Principal, Scope},
-    routing::AccountKind,
+    routing::{AccountKind, may_send_as},
     state::AccountState,
     submission::{EmailAddress, EnvelopeSender, Environment, MessageClass, Origin},
     time::Timestamp,
@@ -112,9 +112,10 @@ impl Administration {
         draft: TestDraft,
     ) -> Result<(Submitter, Envelope), Refusal> {
         let caller = proof.caller();
-        let (Scope::Environment(tenant), Principal::User(user)) =
-            (proof.scope(), caller.principal())
-        else {
+        let Principal::User(user) = caller.principal() else {
+            return Err(Refusal::Blocked("Only a member can send a test message."));
+        };
+        let Scope::Environment(tenant) = proof.scope() else {
             return Err(ErrorCode::ValidationFailed.into());
         };
         let account = self
@@ -146,11 +147,12 @@ impl Administration {
         }
         let senders = account.senders.iter();
         let senders = senders.filter(|(_, verified)| verified.is_some());
-        let senders: Vec<_> = senders.map(|(pattern, _)| pattern.clone()).collect();
+        let mut senders: Vec<_> = senders.map(|(own, _)| own.clone()).collect();
+        senders.retain(|own| own.serves(tenant.workspace));
         let sender = from.map(EnvelopeSender::Mailbox);
         match &sender {
             Err(_) => errors.push(invalid("from")),
-            Ok(sender) if !senders.iter().any(|pattern| pattern.matches(sender)) => {
+            Ok(sender) if !may_send_as(&senders, tenant.workspace, sender, &[]) => {
                 errors.push(FieldError::new(
                     "from",
                     "sender_not_authorized",
@@ -178,7 +180,7 @@ impl Administration {
                 user,
                 account: account.id,
             },
-            senders,
+            senders: senders.into_iter().map(|own| own.pattern).collect(),
             null_sender: false,
             classes: BTreeSet::from([MessageClass::Transactional]),
             max_size: MAX_TEST_SIZE,
@@ -188,6 +190,7 @@ impl Administration {
             request_id: caller.request(),
             external_request_id: None,
             smtp_session_id: None,
+            client: None,
             sender,
             recipients: vec![to],
             class: MessageClass::Transactional,

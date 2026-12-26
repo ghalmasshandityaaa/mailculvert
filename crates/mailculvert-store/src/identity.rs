@@ -2,14 +2,16 @@
 
 use mailculvert_app::{
     identity::{
-        AuditEntry, FirstAdministratorRows, IdentityStore, LoginEvent, NewSession, NewSetupCode,
-        SessionRecord, SetupCode, UserRecord,
+        AuditEntry, FactorUse, FirstAdministratorRows, IdentityStore, LoginEvent, LoginRecord,
+        NewSession, NewSetupCode, NewUser, SecondFactorRule, SessionRecord, SetupCode,
+        StoredPasskey, UsedChallenge, UserRecord,
     },
     ports::{BoxFuture, StoreError},
 };
+use mailculvert_crypto::{FieldContext, Tenant};
 use mailculvert_domain::{
-    id::SessionId,
-    permission::{BuiltinRole, CustomRole, Grant, Principal, Role, Scope, ScopeColumns},
+    id::{SessionId, UserId},
+    permission::{BuiltinRole, Principal},
     time::Timestamp,
 };
 
@@ -18,7 +20,9 @@ use crate::{
     audit::audited,
     db::{End, transact},
     dialect::{Row, Tx, args},
+    directory::grants_of,
     error::Fault,
+    hex,
 };
 
 type Answer<'a, T> = BoxFuture<'a, Result<T, StoreError>>;
@@ -30,40 +34,84 @@ fn user(row: &Row) -> Result<UserRecord, Fault> {
         display_name: row.text("display_name")?.to_owned(),
         password_hash: row.opt_text("password_hash")?.map(str::to_owned),
         disabled: row.opt_int("disabled_at")?.is_some(),
+        second_factor: row.flag("second_factor")?,
     })
 }
 
-fn grant(row: &Row, principal: Principal) -> Result<Grant, Fault> {
-    let damaged = Fault::corrupt("role_grants");
-    let role = match row.text("role")?.parse::<BuiltinRole>() {
-        Ok(role) => Role::Builtin(role),
-        Err(_) => {
-            let role = CustomRole::new(
-                row.opt_parse("role_workspace_id")?,
-                row.text("role_name")?.to_owned(),
-                row.json("permissions")?,
-            );
-            Role::Custom(role.map_err(|_| Fault::corrupt("custom_roles"))?)
-        }
-    };
-    let scope = Scope::try_from(ScopeColumns {
-        workspace: row.opt_parse("workspace_id")?,
-        project: row.opt_parse("project_id")?,
-        environment: row.opt_parse("environment")?,
-        resource: row.opt_parse("resource_id")?,
-    });
-    let Ok(scope) = scope else {
-        return Err(damaged);
-    };
-    Grant::new(principal, role, scope, row.opt_time("expires_at")?).map_err(|_| damaged)
+/// The columns that [`login`] reads, but for the settings.
+pub(crate) const USER: &str = "u.id AS user_id, u.email, u.display_name, u.password_hash, u.disabled_at,
+   CAST(CASE WHEN u.totp_secret_enc IS NOT NULL OR EXISTS (SELECT 1 FROM passkeys k WHERE k.user_id = u.id)
+     THEN 1 ELSE 0 END AS {INT}) AS second_factor";
+
+pub(crate) const fn totp_place<'a>(user: &'a UserId) -> FieldContext<'a> {
+    FieldContext {
+        table: "users",
+        column: "totp_secret_enc",
+        row: user,
+        tenant: Tenant::Instance,
+    }
 }
 
-async fn insert_session(tx: &mut Tx, session: &NewSession) -> Result<(), Fault> {
+/// Records that a challenge was answered. False when it was before. The transaction holds the lock of
+/// the audit chain, so nobody else answers it meanwhile.
+pub(crate) async fn use_challenge(tx: &mut Tx, used: &UsedChallenge) -> Result<bool, Fault> {
+    let known = "SELECT id FROM used_challenges WHERE id = ?";
+    if tx.row(known, &args![&used.id]).await?.is_some() {
+        return Ok(false);
+    }
+    let record = "INSERT INTO used_challenges (id, expires_at) VALUES (?, ?)";
+    tx.execute(record, &args![&used.id, used.expires_at])
+        .await?;
+    Ok(true)
+}
+
+/// False when the factor was used before, or is no factor of this user.
+async fn use_factor(
+    tx: &mut Tx,
+    user: UserId,
+    factor: &FactorUse,
+    now: Timestamp,
+) -> Result<bool, Fault> {
+    let changed = match factor {
+        FactorUse::Totp { step } => {
+            tx.execute(
+                "UPDATE users SET totp_last_step = ? WHERE id = ? AND totp_secret_enc IS NOT NULL
+                   AND (totp_last_step IS NULL OR totp_last_step < ?)",
+                &args![*step, user, *step],
+            )
+            .await?
+        }
+        FactorUse::RecoveryCode { verifier } => {
+            tx.execute(
+                "UPDATE recovery_codes SET used_at = ? WHERE user_id = ? AND verifier = ? AND used_at IS NULL",
+                &args![now, user, hex(verifier)],
+            )
+            .await?
+        }
+        FactorUse::Passkey {
+            challenge,
+            id,
+            document,
+        } => {
+            if !use_challenge(tx, challenge).await? {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE passkeys SET document = ?, last_used_at = ? WHERE id = ? AND user_id = ?",
+                &args![document, now, *id, user],
+            )
+            .await?
+        }
+    };
+    Ok(changed == 1)
+}
+
+pub(crate) async fn insert_session(tx: &mut Tx, session: &NewSession) -> Result<(), Fault> {
     let now = session.created_at;
     tx.execute(
         "INSERT INTO sessions (id, user_id, verifier, csrf_verifier, created_at, last_seen_at, verified_at,
-           expires_at, source_ip, user_agent)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+           expires_at, second_factor, source_ip, user_agent)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         &args![
             session.id,
             session.user,
@@ -73,6 +121,7 @@ async fn insert_session(tx: &mut Tx, session: &NewSession) -> Result<(), Fault> 
             now,
             now,
             session.expires_at,
+            session.second_factor,
             session.source.to_string(),
             &session.user_agent,
         ],
@@ -81,7 +130,7 @@ async fn insert_session(tx: &mut Tx, session: &NewSession) -> Result<(), Fault> 
     Ok(())
 }
 
-async fn insert_login(tx: &mut Tx, login: &LoginEvent) -> Result<(), Fault> {
+pub(crate) async fn insert_login(tx: &mut Tx, login: &LoginEvent) -> Result<(), Fault> {
     tx.execute(
         "INSERT INTO login_events (id, user_id, at, method, succeeded, source_ip) VALUES (?, ?, ?, ?, ?, ?)",
         &args![
@@ -91,6 +140,21 @@ async fn insert_login(tx: &mut Tx, login: &LoginEvent) -> Result<(), Fault> {
             login.method,
             login.succeeded,
             login.source.to_string()
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn insert_user(tx: &mut Tx, user: &NewUser, now: Timestamp) -> Result<(), Fault> {
+    tx.execute(
+        "INSERT INTO users (id, email, display_name, password_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+        &args![
+            user.id,
+            &user.email,
+            user.display_name.as_str(),
+            user.password_hash.as_deref(),
+            now
         ],
     )
     .await?;
@@ -109,31 +173,47 @@ async fn update_session(
         _ => Ok(()),
     }
 }
-const REVOKE: &str = "UPDATE sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?";
+pub(crate) const REVOKE: &str =
+    "UPDATE sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?";
 
 impl Store {
+    /// Needs [`USER`], `totp_secret_enc` and `password_sign_in`.
+    fn login_record(&self, row: &Row) -> Result<LoginRecord, Fault> {
+        let user = user(row)?;
+        let totp = row.opt_bytes("totp_secret_enc")?;
+        let totp = totp.map(|sealed| self.keyring.open_field(&totp_place(&user.id), sealed));
+        Ok(LoginRecord {
+            totp: totp.transpose()?,
+            password_sign_in: row.flag("password_sign_in")?,
+            user,
+        })
+    }
+
     async fn load_session(&self, id: SessionId) -> Result<Option<SessionRecord>, Fault> {
         let mut tx = self.db.read().await?;
-        let row = tx
-            .row(
-                "SELECT s.user_id, u.email, u.display_name, u.password_hash, u.disabled_at, s.verifier,
-                   s.csrf_verifier, s.last_seen_at, s.verified_at, s.expires_at, s.revoked_at
-                 FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?",
-                &args![id],
-            )
-            .await?;
-        let Some(row) = row else { return Ok(None) };
+        let sql = format!(
+            "SELECT {USER}, s.verifier, s.csrf_verifier, s.last_seen_at, s.verified_at, s.expires_at,
+               s.revoked_at, s.second_factor AS shown_factor
+             FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?"
+        );
+        let Some(row) = tx.row(sql, &args![id]).await? else {
+            return Ok(None);
+        };
         let user = user(&row)?;
-        let principal = Principal::User(user.id);
-        let grants = tx
-            .rows(
-                "SELECT g.role, g.workspace_id, g.project_id, g.environment, g.resource_id, g.expires_at,
-                   c.workspace_id AS role_workspace_id, c.name AS role_name, c.permissions
-                 FROM role_grants g LEFT JOIN custom_roles c ON c.id = g.role
-                 WHERE g.principal_kind = 'user' AND g.principal_id = ? ORDER BY g.id",
-                &args![user.id],
-            )
-            .await?;
+        let mut required = SecondFactorRule::default();
+        // Whoever has a second factor fulfils every rule.
+        if !user.second_factor {
+            let rule = tx
+                .row("SELECT require_second_factor FROM identity_settings", &[])
+                .await?;
+            let rule = rule.ok_or(Fault::corrupt("identity_settings"))?;
+            required.instance = rule.flag("require_second_factor")?;
+            let strict = "SELECT id FROM workspaces WHERE require_second_factor = 1";
+            for row in tx.rows(strict, &[]).await? {
+                required.workspaces.push(row.parse("id")?);
+            }
+        }
+        let grants = grants_of(&mut tx, Principal::User(user.id)).await?;
         Ok(Some(SessionRecord {
             id,
             user,
@@ -143,10 +223,9 @@ impl Store {
             verified_at: row.time("verified_at")?,
             expires_at: row.time("expires_at")?,
             revoked_at: row.opt_time("revoked_at")?,
-            grants: grants
-                .iter()
-                .map(|row| grant(row, principal))
-                .collect::<Result<_, _>>()?,
+            second_factor: row.flag("shown_factor")?,
+            required,
+            grants: grants.into_iter().map(|record| record.grant).collect(),
         }))
     }
 
@@ -169,17 +248,7 @@ impl Store {
         }
         let (workspace, workspace_name) = &new.workspace;
         let (project, project_name) = &new.project;
-        tx.execute(
-            "INSERT INTO users (id, email, display_name, password_hash, created_at) VALUES (?, ?, ?, ?, ?)",
-            &args![
-                new.user.id,
-                &new.user.email,
-                new.user.display_name.as_str(),
-                &new.user.password_hash,
-                now
-            ],
-        )
-        .await?;
+        insert_user(tx, &new.user, now).await?;
         tx.execute(
             "INSERT INTO role_grants (id, principal_kind, principal_id, role, granted_by, created_at)
              VALUES (?, 'user', ?, ?, ?, ?)",
@@ -233,25 +302,29 @@ impl IdentityStore for Store {
         })
     }
 
-    fn attempt_setup_code(
-        &self,
+    fn attempt_setup_code<'a>(
+        &'a self,
+        id: &'a str,
         now: Timestamp,
         max_attempts: u32,
-    ) -> Answer<'_, Option<SetupCode>> {
+    ) -> Answer<'a, Option<SetupCode>> {
         Box::pin(async move {
             let attempted = transact!(self.db, |tx| {
                 let counted = tx
                     .execute(
                         "UPDATE setup_codes SET failed_attempts = failed_attempts + 1
-                         WHERE consumed_at IS NULL AND expires_at > ? AND failed_attempts < ?",
-                        &args![now, i64::from(max_attempts)],
+                         WHERE id = ? AND consumed_at IS NULL AND expires_at > ? AND failed_attempts < ?",
+                        &args![id, now, i64::from(max_attempts)],
                     )
                     .await?;
                 if counted == 0 {
                     return Ok(End::Rollback(None));
                 }
                 let row = tx
-                    .row("SELECT id, verifier FROM setup_codes", &[])
+                    .row(
+                        "SELECT id, verifier FROM setup_codes WHERE id = ?",
+                        &args![id],
+                    )
                     .await?
                     .ok_or(Fault::NotFound)?;
                 Ok(End::Commit(Some(SetupCode {
@@ -272,17 +345,37 @@ impl IdentityStore for Store {
         })
     }
 
-    fn user_by_email<'a>(&'a self, email: &'a str) -> Answer<'a, Option<UserRecord>> {
+    fn user_by_email<'a>(&'a self, email: &'a str) -> Answer<'a, Option<LoginRecord>> {
         Box::pin(async move {
             let mut tx = self.db.read().await?;
-            let row = tx
-                .row(
-                    "SELECT id AS user_id, email, display_name, password_hash, disabled_at FROM users
-                     WHERE email = ?",
-                    &args![email],
-                )
-                .await?;
-            Ok(row.as_ref().map(user).transpose()?)
+            let sql = format!(
+                "SELECT {USER}, u.totp_secret_enc, i.password_sign_in
+                 FROM users u CROSS JOIN identity_settings i WHERE u.email = ?"
+            );
+            let row = tx.row(sql, &args![email]).await?;
+            Ok(row.map(|row| self.login_record(&row)).transpose()?)
+        })
+    }
+
+    fn passkey<'a>(
+        &'a self,
+        credential_hash: &'a str,
+    ) -> Answer<'a, Option<(LoginRecord, StoredPasskey)>> {
+        Box::pin(async move {
+            let mut tx = self.db.read().await?;
+            let sql = format!(
+                "SELECT {USER}, u.totp_secret_enc, i.password_sign_in, p.id AS passkey_id, p.document
+                 FROM passkeys p JOIN users u ON u.id = p.user_id CROSS JOIN identity_settings i
+                 WHERE p.credential_sha256 = ?"
+            );
+            let Some(row) = tx.row(sql, &args![credential_hash]).await? else {
+                return Ok(None);
+            };
+            let passkey = StoredPasskey {
+                id: row.parse("passkey_id")?,
+                document: row.text("document")?.to_owned(),
+            };
+            Ok(Some((self.login_record(&row)?, passkey)))
         })
     }
 
@@ -291,11 +384,17 @@ impl IdentityStore for Store {
         session: NewSession,
         replaces: Option<SessionId>,
         rehashed: Option<String>,
+        factor: Option<FactorUse>,
         login: LoginEvent,
         audit: AuditEntry,
-    ) -> Answer<'_, ()> {
+    ) -> Answer<'_, bool> {
         Box::pin(async move {
             let created = audited!(self, std::slice::from_ref(&audit), |tx| {
+                if let Some(factor) = &factor
+                    && !use_factor(tx, session.user, factor, login.at).await?
+                {
+                    return Ok(End::Rollback(false));
+                }
                 if let Some(old) = replaces {
                     tx.execute(REVOKE, &args![session.created_at, old]).await?;
                 }
@@ -308,7 +407,7 @@ impl IdentityStore for Store {
                 }
                 insert_session(tx, &session).await?;
                 insert_login(tx, &login).await?;
-                End::Commit(())
+                End::Commit(true)
             });
             Ok(created?)
         })
@@ -339,13 +438,27 @@ impl IdentityStore for Store {
         })
     }
 
-    fn mark_verified(&self, id: SessionId, login: LoginEvent, audit: AuditEntry) -> Answer<'_, ()> {
+    fn mark_verified(
+        &self,
+        id: SessionId,
+        factor: Option<FactorUse>,
+        login: LoginEvent,
+        audit: AuditEntry,
+    ) -> Answer<'_, bool> {
         Box::pin(async move {
             let marked = audited!(self, std::slice::from_ref(&audit), |tx| {
+                if let Some(factor) = &factor {
+                    let user = login.user.ok_or(Fault::NotFound)?;
+                    if !use_factor(tx, user, factor, login.at).await? {
+                        return Ok(End::Rollback(false));
+                    }
+                    let shown = "UPDATE sessions SET second_factor = 1 WHERE id = ?";
+                    tx.execute(shown, &args![id]).await?;
+                }
                 let mark = "UPDATE sessions SET verified_at = ? WHERE id = ?";
                 update_session(tx, mark, login.at, id).await?;
                 insert_login(tx, &login).await?;
-                End::Commit(())
+                End::Commit(true)
             });
             Ok(marked?)
         })

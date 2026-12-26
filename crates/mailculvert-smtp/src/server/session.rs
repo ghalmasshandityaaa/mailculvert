@@ -69,6 +69,7 @@ struct Session<'s, A, S: SubmissionSink> {
     open: Option<Open<S::Transaction>>,
     errors: u32,
     auth_failures: u32,
+    sign_in_by: Instant,
 }
 
 pub(crate) async fn run<A: Authenticator, S: SubmissionSink>(
@@ -94,12 +95,15 @@ pub(crate) async fn run<A: Authenticator, S: SubmissionSink>(
         open: None,
         errors: 0,
         auth_failures: 0,
+        sign_in_by: Instant::now() + server.config.sign_in_timeout,
     };
     match session.converse(mode).await {
         Ok(never) => match never {},
         Err(end) => end,
     }
 }
+
+const SIGN_IN_TIMEOUT: Answer = Answer::fixed(421, "4.7.0", "Sign in sooner after connecting.");
 
 const fn sequence(text: &'static str) -> Answer {
     Answer::fixed(503, "5.5.1", text)
@@ -121,15 +125,22 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
 
     // Input and output ---------------------------------------------------------------
 
+    /// When to give up on the client, which has `limit` for this step.
+    fn deadline(&self, limit: Duration) -> Instant {
+        let deadline = Instant::now() + limit;
+        if self.info.is_none() {
+            deadline.min(self.sign_in_by)
+        } else {
+            deadline
+        }
+    }
+
     async fn flush(&mut self) -> Result<(), End> {
         if self.out.is_empty() {
             return Ok(());
         }
-        let sent = timeout(
-            self.server.config.command_timeout,
-            self.wire.send(&self.out),
-        )
-        .await;
+        let deadline = self.deadline(self.server.config.command_timeout);
+        let sent = timeout_at(deadline, self.wire.send(&self.out)).await;
         self.out.clear();
         match sent {
             Ok(Ok(())) => Ok(()),
@@ -177,6 +188,10 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
         let config = &self.server.config;
         let mut deadline = None;
         loop {
+            // Also between lines that are here already, or a flood of them would never end.
+            if self.info.is_none() && Instant::now() >= self.sign_in_by {
+                return Err(self.close(SIGN_IN_TIMEOUT, End::Timeout).await);
+            }
             match self
                 .lines
                 .next(&mut self.wire.input, config.max_command_line)
@@ -194,7 +209,7 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
                 None => {}
             }
             self.flush().await?;
-            let deadline = *deadline.get_or_insert_with(|| Instant::now() + config.command_timeout);
+            let deadline = *deadline.get_or_insert_with(|| self.deadline(config.command_timeout));
             let filled = tokio::select! {
                 biased;
                 () = self.shutdown.cancelled() => {
@@ -205,6 +220,8 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
             match filled {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => return Err(End::Lost),
+                // The start of the loop says so.
+                Err(_) if self.info.is_none() && Instant::now() >= self.sign_in_by => {}
                 Err(_) => {
                     let answer = Answer::fixed(421, "4.4.2", "Timeout waiting for a command.");
                     return Err(self.close(answer, End::Timeout).await);
@@ -225,10 +242,8 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
 
     async fn start_tls(&mut self) -> Result<(), End> {
         let stream = self.wire.take_stream();
-        let accepted = timeout(
-            self.server.config.tls_timeout,
-            self.server.tls.accept(stream),
-        );
+        let deadline = self.deadline(self.server.config.tls_timeout);
+        let accepted = timeout_at(deadline, self.server.tls.accept(stream));
         let Ok(Ok(stream)) = accepted.await else {
             tracing::info!(session = %self.id, "smtp.server.tls_failed");
             return Err(End::TlsFailed);
@@ -653,10 +668,10 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
             }
         }
         Ok(state.and_then(|transaction| {
-            let message_id = headers.finish().map_err(header_fault)?;
+            let scan = headers.finish().map_err(header_fault)?;
             let body = BodySummary {
                 size,
-                message_id,
+                scan,
                 has_eight_bit,
             };
             Ok((transaction, body))

@@ -1,6 +1,6 @@
 //! Ports of the delivery path. `docs/architecture.md` sections 4 to 8 define their semantics.
 
-use std::{error::Error, future::Future, pin::Pin, time::Duration};
+use std::{error::Error, future::Future, net::IpAddr, pin::Pin, time::Duration};
 
 use bytes::Bytes;
 use mailculvert_domain::{
@@ -11,8 +11,7 @@ use mailculvert_domain::{
     },
     quota::{Limit, Load, Settlement},
     retry::RejectionLevel,
-    routing::{AccountKind, Cursors, Decision, Policy},
-    rules::SenderPattern,
+    routing::{AccountIdentity, AccountKind, Cursors, Decision, Policy},
     state::{AccountState, AttemptOutcome, JobState, RecipientOutcome, RecipientState},
     submission::{Content, EmailAddress, EnvelopeSender, Submission, TenantScope},
     time::Timestamp,
@@ -38,6 +37,9 @@ pub enum StoreError {
     /// This instance is attached to a database that has been replaced.
     #[error("this database has been retired")]
     Retired,
+    /// Nothing can be changed for a moment, because the database is about to be replaced.
+    #[error("the database is being moved")]
+    Paused,
     /// Stored data failed an integrity check. Never retried, never skipped.
     #[error("stored data is damaged: {0}")]
     Corrupt(&'static str),
@@ -46,9 +48,10 @@ pub enum StoreError {
 impl From<StoreError> for DomainError {
     fn from(error: StoreError) -> Self {
         match error {
-            StoreError::Unavailable(_) | StoreError::Full | StoreError::Retired => {
-                ErrorCode::StorageUnavailable.into()
-            }
+            StoreError::Unavailable(_)
+            | StoreError::Full
+            | StoreError::Retired
+            | StoreError::Paused => ErrorCode::StorageUnavailable.into(),
             StoreError::Corrupt(_) => ErrorCode::Internal.into(),
         }
     }
@@ -118,6 +121,9 @@ pub struct AcceptRequest {
     pub external_request_id: Option<String>,
     pub external_message_id: Option<String>,
     pub smtp_session_id: Option<SmtpSessionId>,
+    /// Where the holder of a credential connected from. The credential may have been limited to other
+    /// networks since it was checked.
+    pub client: Option<IpAddr>,
     pub parent_message_id: Option<MessageId>,
     pub submission: Submission,
     pub payload: SealedPayload,
@@ -142,6 +148,11 @@ pub enum Accepted {
     Conflict,
     /// Every recipient is suppressed. Nothing was stored.
     Suppressed,
+    /// The project is archived, or does not use this environment. Nothing was stored.
+    Closed,
+    /// The credential was revoked, has expired or allows less than when it was checked. Nothing was
+    /// stored.
+    NotAllowed,
 }
 
 pub trait SubmissionStore: Send + Sync + 'static {
@@ -249,6 +260,18 @@ impl TransportKind {
     }
 }
 
+/// Whether an account is set up to receive events: it has a webhook secret, or names SNS topics.
+pub fn takes_events(
+    settings: &serde_json::Map<String, serde_json::Value>,
+    secrets_set: &[String],
+) -> bool {
+    let topics = settings
+        .get("sns_topics")
+        .and_then(|topics| topics.as_str());
+    topics.is_some_and(|topics| !topics.trim().is_empty())
+        || secrets_set.iter().any(|name| name == "webhook_secret")
+}
+
 /// Stored facts about one account. The application adds capabilities and live measurements.
 #[derive(Clone, Debug)]
 pub struct AccountRecord {
@@ -260,8 +283,11 @@ pub struct AccountRecord {
     pub version: i64,
     /// `None` when every workspace may use the account.
     pub workspaces: Option<Vec<mailculvert_domain::id::WorkspaceId>>,
-    pub senders: Vec<SenderPattern>,
+    /// Verified ones, of all workspaces. `may_send_as` says who may use which.
+    pub senders: Vec<AccountIdentity>,
     pub max_concurrency: u32,
+    /// Set up to receive the events of its provider, see [`takes_events`].
+    pub takes_events: bool,
     /// Only limits that are enforced.
     pub limits: Vec<mailculvert_domain::routing::LimitUsage>,
     pub cost: Option<mailculvert_domain::routing::Cost>,
@@ -289,6 +315,8 @@ pub struct PrepareAttempt<'a> {
     pub recipients: &'a [RecipientId],
     pub load: Load,
     pub charging: mailculvert_domain::quota::ChargingRule,
+    /// The provider reports deliveries, and the account is set up to receive that.
+    pub reports_delivery: bool,
     pub now: Timestamp,
 }
 

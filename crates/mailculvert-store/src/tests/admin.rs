@@ -20,6 +20,38 @@ use super::support::{
 };
 use crate::{MigrateError, dialect::args};
 
+/// Timeouts and the shutdown drop queries at any point. Each must give its connection back in the end.
+pub async fn a_query_dropped_halfway_costs_no_connection(backend: &Backend) {
+    let database = backend.empty().await;
+    let db = database.connect().await;
+    let patience = std::time::Duration::from_secs(30);
+    let answers = async || {
+        let query = async { db.read().await?.rows("SELECT 1 AS n", &[]).await };
+        let answer = tokio::time::timeout(patience, query).await;
+        answer.expect("a connection is free").unwrap();
+    };
+    // Many more drops than there are connections, at each of the first points where a query waits.
+    for (n, waits) in (0..160).zip((0..8).cycle()) {
+        // Otherwise only the opening of a connection would be interrupted.
+        answers().await;
+        // A statement that no connection has prepared yet.
+        let sql = format!("SELECT {n} AS n");
+        let mut query = std::pin::pin!(async { db.read().await?.rows(sql, &[]).await });
+        let mut left = waits;
+        std::future::poll_fn(|context| {
+            if query.as_mut().poll(context).is_ready() || left == 0 {
+                return std::task::Poll::Ready(());
+            }
+            left -= 1;
+            std::task::Poll::Pending
+        })
+        .await;
+    }
+    answers().await;
+    let closed = tokio::time::timeout(patience, db.close()).await;
+    closed.expect("the pool closes");
+}
+
 pub async fn migrates_once_when_many_instances_start(backend: &Backend) {
     let database = backend.empty().await;
     let mut starts = JoinSet::new();
@@ -43,7 +75,7 @@ pub async fn migrates_once_when_many_instances_start(backend: &Backend) {
     db.check_schema().await.unwrap();
     let site = add_site(&open(db, &keyring()).await).await;
     assert_eq!(site.count("schema_migrations").await, 1);
-    assert_eq!(site.count("meta").await, 1);
+    assert_eq!(site.count("storage_role").await, 1);
 }
 
 pub async fn refuses_newer_changed_and_interrupted_schemas(backend: &Backend) {

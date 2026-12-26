@@ -84,6 +84,8 @@ pub struct StoredMessage {
     /// Finished ones, oldest first.
     pub attempts: Vec<PastAttemptRow>,
     pub sender_allowed: bool,
+    /// Its project takes new mail in this environment.
+    pub project_open: bool,
     pub replayed_by: Option<MessageId>,
 }
 
@@ -97,6 +99,7 @@ impl StoredMessage {
             payload_deleted: self.payload_deleted,
             payload_damaged: self.payload_damaged,
             sender_allowed: self.sender_allowed,
+            project_open: self.project_open,
             recipients: self
                 .recipients
                 .iter()

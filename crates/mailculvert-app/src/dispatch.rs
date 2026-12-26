@@ -11,10 +11,10 @@ use std::{
 
 use mailculvert_domain::{
     error::DomainError,
-    id::{InstanceId, JobId, RecipientId},
+    id::{AccountId, InstanceId, JobId, RecipientId},
     retry::InvalidBreakerPolicy,
     routing::{Decision, Policy, Request},
-    state::{InvalidTransition, RecipientState},
+    state::{BreakerState, InvalidTransition, RecipientState},
     submission::{DomainName, MessageClass, Recipients},
     time::Timestamp,
 };
@@ -274,6 +274,16 @@ impl<S: DispatchStore, P: PayloadStore, A: Providers> Dispatcher<S, P, A> {
                 () = tokio::time::sleep_until(due_at.max(claimed_at + DUE_STEP)) => return,
             }
         }
+    }
+
+    /// Accounts that this process rests after repeated failures, or whose recovery it has not seen yet.
+    pub fn troubled_accounts(&self) -> Vec<(AccountId, BreakerState)> {
+        self.runtime.troubled()
+    }
+
+    /// Workers that decide about a job now, and all of them.
+    pub fn workers(&self) -> (usize, usize) {
+        self.slots.usage()
     }
 
     /// Works until [`Dispatcher::shutdown`]. Call it once.

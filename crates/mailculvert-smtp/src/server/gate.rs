@@ -63,6 +63,10 @@ impl Gate {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub fn sessions(&self) -> usize {
+        self.state().sessions
+    }
+
     pub fn enter(self: &Arc<Self>, address: IpAddr) -> Option<Slot> {
         let key = key(address);
         let mut state = self.state();

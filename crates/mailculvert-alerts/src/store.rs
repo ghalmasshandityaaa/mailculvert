@@ -11,12 +11,14 @@ use mailculvert_domain::{
     submission::EmailAddress,
     time::Timestamp,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{
     config::{Configuration, Member, SendingServer},
     facts::Viewer,
     incident::{EventKind, Incident, IncidentEvent, IncidentState},
     notice::Notice,
+    rule::Severity,
 };
 
 /// Names one state of all active incidents and deliveries.
@@ -30,7 +32,8 @@ pub struct Destination {
     pub address: Option<EmailAddress>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DeliveryState {
     Pending,
     Sent,
@@ -41,7 +44,7 @@ pub enum DeliveryState {
 }
 
 /// A member who gets a notice for what a role allows. Checked again before every attempt.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reader {
     pub user: UserId,
     /// Where the named subjects lie, and what it takes to see them.
@@ -117,6 +120,8 @@ pub struct ConfigurationChange {
 pub struct IncidentFilter {
     /// Without it, incidents in every state.
     pub state: Option<IncidentState>,
+    /// Without it, those of every severity.
+    pub severity: Option<Severity>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

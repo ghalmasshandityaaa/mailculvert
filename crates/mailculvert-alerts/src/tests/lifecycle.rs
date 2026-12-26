@@ -514,7 +514,7 @@ fn a_shared_account_is_not_named_to_a_tenant() {
 #[test]
 fn every_condition_has_a_default_rule_that_can_open() {
     let rules = default_rules();
-    assert_eq!(rules.len(), 16);
+    assert_eq!(rules.len(), 17);
     assert!(
         rules
             .iter()
@@ -588,6 +588,10 @@ fn every_condition_has_a_default_rule_that_can_open() {
             spent: 100,
             budget: 100,
         }]),
+        backup: Some(BackupFact {
+            failed: false,
+            overdue: true,
+        }),
     };
     let good = Snapshot {
         storage_available: true,
@@ -655,6 +659,10 @@ fn every_condition_has_a_default_rule_that_can_open() {
             spent: 99,
             budget: 100,
         }]),
+        backup: Some(BackupFact {
+            failed: false,
+            overdue: false,
+        }),
     };
     for rule in &rules {
         let count = |facts| rule.condition.findings(facts, at(0)).unwrap().len();

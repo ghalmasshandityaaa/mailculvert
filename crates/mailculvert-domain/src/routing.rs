@@ -24,7 +24,9 @@ use crate::{
         SenderPattern, TargetFacts,
     },
     state::{AccountHealth, AccountState, AttemptOutcome, BreakerState},
-    submission::{EnvelopeSender, Environment, MessageClass, Recipients, TenantScope},
+    submission::{
+        EmailAddress, EnvelopeSender, Environment, MessageClass, Recipients, TenantScope,
+    },
     time::Timestamp,
 };
 
@@ -719,6 +721,10 @@ pub struct Request {
     pub credential: Option<CredentialId>,
     pub class: MessageClass,
     pub sender: EnvelopeSender,
+    /// Whom readers see as the author, see [`SubmissionParts::authors`].
+    ///
+    /// [`SubmissionParts::authors`]: crate::submission::SubmissionParts::authors
+    pub authors: Vec<EmailAddress>,
     /// Only recipients that are still pending.
     pub recipients: Recipients,
     /// Recipients of the whole message, so that rules answer the same on every attempt.
@@ -768,6 +774,43 @@ pub struct LimitUsage {
     pub usage: Usage,
 }
 
+/// A sender that an account is approved for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountIdentity {
+    pub pattern: SenderPattern,
+    /// Of an account that several workspaces share, only these may use it. `None` for an account of one
+    /// workspace.
+    pub workspaces: Option<BTreeSet<WorkspaceId>>,
+}
+
+impl AccountIdentity {
+    pub fn serves(&self, workspace: WorkspaceId) -> bool {
+        let users = self.workspaces.as_ref();
+        users.is_none_or(|users| users.contains(&workspace))
+    }
+}
+
+/// Whether mail of the workspace may name these senders through an account with these identities. The only
+/// place that decides it. `visible` are the addresses in `From` and `Sender`. An identity of another workspace
+/// counts as one that does not exist, so no answer tells that it does. The null sender names nobody, and needs
+/// [`Feature::NullSender`] instead.
+pub fn may_send_as(
+    identities: &[AccountIdentity],
+    workspace: WorkspaceId,
+    envelope: &EnvelopeSender,
+    visible: &[EmailAddress],
+) -> bool {
+    let allowed = |address: &EmailAddress| {
+        let mut own = identities.iter().filter(|own| own.serves(workspace));
+        own.any(|own| own.pattern.matches_address(address))
+    };
+    let envelope = match envelope {
+        EnvelopeSender::Null => None,
+        EnvelopeSender::Mailbox(address) => Some(address),
+    };
+    envelope.into_iter().chain(visible).all(allowed)
+}
+
 /// One account at the moment of the snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountSnapshot {
@@ -778,7 +821,7 @@ pub struct AccountSnapshot {
     /// Workspaces that may use the account, including its owner.
     pub workspaces: BTreeSet<WorkspaceId>,
     /// Verified identities only.
-    pub senders: Vec<SenderPattern>,
+    pub senders: Vec<AccountIdentity>,
     pub classes: BTreeSet<MessageClass>,
     pub features: BTreeSet<Feature>,
     pub max_size: Option<u64>,
@@ -1212,13 +1255,14 @@ impl<'a> Evaluator<'a> {
         };
         let request = self.request;
         let live = account.kind == AccountKind::Live;
-        let sender_ok = match &request.sender {
-            EnvelopeSender::Null => account.features.contains(&Feature::NullSender),
-            sender => account
-                .senders
-                .iter()
-                .any(|pattern| pattern.matches(sender)),
-        };
+        let workspace = request.tenant.workspace;
+        let sender_ok = may_send_as(
+            &account.senders,
+            workspace,
+            &request.sender,
+            &request.authors,
+        ) && (request.sender != EnvelopeSender::Null
+            || account.features.contains(&Feature::NullSender));
         let lacks =
             |feature| request.needs.contains(&feature) && !account.features.contains(&feature);
         let checks = [
@@ -2006,6 +2050,7 @@ mod tests {
             credential: None,
             class: MessageClass::Transactional,
             sender: "billing@shop.example".to_owned().try_into().unwrap(),
+            authors: vec!["billing@shop.example".parse().unwrap()],
             recipients: to(&["one@mail.example"]),
             message_recipients: 1,
             size: 1000,
@@ -2019,6 +2064,34 @@ mod tests {
         addresses.try_into().unwrap()
     }
 
+    fn identity(pattern: &str, owner: Option<u8>) -> AccountIdentity {
+        AccountIdentity {
+            pattern: pattern.parse().unwrap(),
+            workspaces: owner.map(|n| BTreeSet::from([workspace(n)])),
+        }
+    }
+
+    #[test]
+    fn a_workspace_sends_only_as_its_own_senders() {
+        let own = [
+            identity("@a.example", Some(1)),
+            identity("@b.example", Some(2)),
+        ];
+        let mail = |text: &str| text.parse::<EmailAddress>().unwrap();
+        let may = |n, envelope: &str, visible: &[&str]| {
+            let envelope = EnvelopeSender::Mailbox(mail(envelope));
+            let visible: Vec<_> = visible.iter().map(|text| mail(text)).collect();
+            may_send_as(&own, workspace(n), &envelope, &visible)
+        };
+        assert!(may(1, "x@a.example", &["y@a.example"]));
+        assert!(!may(2, "x@a.example", &[]));
+        assert!(!may(2, "x@b.example", &["y@b.example", "x@a.example"]));
+        let null = |visible: &str| {
+            may_send_as(&own, workspace(1), &EnvelopeSender::Null, &[mail(visible)])
+        };
+        assert!(null("x@a.example") && !null("x@b.example"));
+    }
+
     fn account() -> AccountSnapshot {
         AccountSnapshot {
             kind: AccountKind::Live,
@@ -2026,7 +2099,7 @@ mod tests {
             health: AccountHealth::Healthy,
             breaker: BreakerState::Closed,
             workspaces: BTreeSet::from([workspace(1)]),
-            senders: vec!["@shop.example".parse().unwrap()],
+            senders: vec![identity("@shop.example", None)],
             classes: MessageClass::ALL.iter().copied().collect(),
             features: BTreeSet::new(),
             max_size: None,
@@ -2462,7 +2535,13 @@ mod tests {
         );
         check(
             request(),
-            |a| a.senders = vec!["@other.example".parse().unwrap()],
+            |a| a.senders = vec![identity("@other.example", None)],
+            Reason::SenderNotVerified,
+        );
+        // To one workspace, the sender of another is one that does not exist.
+        check(
+            request(),
+            |a| a.senders = vec![identity("@shop.example", Some(2))],
             Reason::SenderNotVerified,
         );
         check(
@@ -2473,6 +2552,22 @@ mod tests {
             |_| {},
             Reason::SenderNotVerified,
         );
+        // The bounce address is the own one, but readers would see somebody else.
+        for sender in [request().sender, EnvelopeSender::Null] {
+            check(
+                Request {
+                    sender,
+                    authors: ["billing@shop.example", "ceo@other.example"]
+                        .map(|a| a.parse().unwrap())
+                        .to_vec(),
+                    ..request()
+                },
+                |a| {
+                    a.features.insert(Feature::NullSender);
+                },
+                Reason::SenderNotVerified,
+            );
+        }
         check(needing(Feature::RawMime), |_| {}, Reason::NeedsRawMime);
         check(
             needing(Feature::EightBitMime),

@@ -15,6 +15,8 @@ use std::{
 
 use mailculvert_app::{
     admin::AdminStore as _,
+    events::{EventKind, ProviderEventStore as _, WebhookEvent},
+    metrics::{BacklogLimit, Outbox as _},
     ports::{Accepted, DispatchStore as _, ReleaseJob},
 };
 use mailculvert_crypto::{Keyring, NoEncryptedData, RequiredVersions};
@@ -24,9 +26,13 @@ use mailculvert_domain::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::support::{
-    Directory, NOW, Site, add_limit, add_site, at, entry, new_account, new_credential, open,
-    pending, request, state_change,
+use super::{
+    events::{HARD, event, sent},
+    metrics::{assert_counted, emitted},
+    support::{
+        Directory, NOW, Site, add_limit, add_site, at, entry, new_account, new_credential, open,
+        pending, request, state_change,
+    },
 };
 use crate::{
     AuditCheck, Db, MigrateError, Store,
@@ -49,7 +55,12 @@ pub(crate) async fn boundary() {
     }
 }
 
-fn say(word: &str) {
+/// In a child process: stops for good at the given step from now on.
+pub(crate) fn stop_after(steps: u32) {
+    STEPS_LEFT.store(steps, Ordering::SeqCst);
+}
+
+pub(crate) fn say(word: &str) {
     println!("\n@{word}");
     std::io::stdout().flush().unwrap();
 }
@@ -138,8 +149,11 @@ async fn child() {
     };
     let site = site_at(Path::new(&path), &ids).await;
     STEPS_LEFT.store(stop_at.parse().unwrap(), Ordering::SeqCst);
-    if std::env::var(SCENARIO).unwrap() == "administer" {
+    let scenario = std::env::var(SCENARIO).unwrap();
+    if scenario == "administer" {
         administer(&site).await;
+    } else if scenario == "report" {
+        report(&site).await;
     } else {
         let request = request(site.parts(2));
         assert!(matches!(
@@ -154,14 +168,26 @@ async fn child() {
 
 /// Runs the child until it stops, kills it, and returns what it reported.
 fn run_and_kill(scenario: &str, path: &Path, ids: &str, stop_at: u32) -> Vec<String> {
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
         .args(["--exact", "tests::crash::child", "--ignored", "--nocapture"])
         .env(STOP_AT, stop_at.to_string())
         .env(SCENARIO, scenario)
-        .env(SITE, format!("{}\n{ids}", path.display()))
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .env(SITE, format!("{}\n{ids}", path.display()));
+    until_stopped(child)
+}
+
+/// The same for another ignored test, with one variable.
+pub(crate) fn run_child(test: &str, variable: &str, value: &str) -> Vec<String> {
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", test, "--ignored", "--nocapture"])
+        .env(variable, value);
+    until_stopped(child)
+}
+
+fn until_stopped(mut child: Command) -> Vec<String> {
+    let mut child = child.stdout(Stdio::piped()).spawn().unwrap();
     let mut reports = Vec::new();
     for line in BufReader::new(child.stdout.take().unwrap()).lines() {
         if let Some(word) = line.unwrap().strip_prefix('@') {
@@ -212,6 +238,112 @@ async fn administer(site: &Site) {
     let change = state_change(id, 1, AccountState::Tested);
     let changed = store.change_account_state(change, entry("test.state"));
     changed.await.unwrap();
+}
+
+/// Three events, of which two come before the result of the attempt.
+fn reported(attempt: mailculvert_domain::id::AttemptId) -> [WebhookEvent; 3] {
+    [
+        event("early-1", attempt, 0, EventKind::Delivered, at(2)),
+        event("early-2", attempt, 1, HARD, at(2)),
+        event("late", attempt, 2, EventKind::Complained, at(5)),
+    ]
+}
+
+/// The provider reports before and after the result, and then the outbox is full.
+async fn report(site: &Site) {
+    let (job, started) = sent(site, 3).await;
+    say("sent");
+    let events = reported(started.attempt);
+    let store = &site.store;
+    store
+        .record_events(site.account, &events[..2], at(2))
+        .await
+        .unwrap();
+    say("early");
+    let settlement = started.settlement(&[Outcome::Accepted; 3], at(3));
+    store.settle_attempt(settlement).await.unwrap();
+    say("settled");
+    store
+        .record_events(site.account, &events[2..], at(5))
+        .await
+        .unwrap();
+    say("late");
+    let release = ReleaseJob {
+        lease: job.lease,
+        state: JobState::Done,
+        reason: None,
+        run_at: at(5),
+        failed_attempts: 0,
+        recipients: Vec::new(),
+        now: at(5),
+    };
+    store.release(release).await.unwrap();
+    say("complete");
+    let limit = BacklogLimit {
+        max_events: 2,
+        ..BacklogLimit::default()
+    };
+    store.trim(limit, at(6)).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn killed_while_a_provider_reports() {
+    let directory = Directory::new();
+    let (template, ids) = template(&directory).await;
+    let mut trimmed = std::collections::BTreeSet::new();
+    let mut totals = std::collections::BTreeSet::new();
+    for stop_at in 1.. {
+        let path = directory.path().join(format!("stop_{stop_at}"));
+        std::fs::copy(&template, &path).unwrap();
+        let reports = run_and_kill("report", &path, &ids, stop_at);
+        let heard = |word: &str| reports.iter().any(|report| report == word);
+        let site = site_at(&path, &serde_json::from_str(&ids).unwrap()).await;
+        if heard("complete") {
+            // Dropped events are counted, or still there.
+            let gaps = "SELECT body FROM outbox WHERE topic = 'metrics.gap'";
+            let gaps = site.rows(gaps, &[]).await;
+            let lost = gaps.iter().map(|row| {
+                let gap: serde_json::Value = row.json("body").unwrap();
+                gap["events"].as_u64().unwrap()
+            });
+            totals.insert(lost.sum::<u64>() + site.store.backlog().await.unwrap().events);
+            trimmed.insert(!gaps.is_empty());
+        } else if heard("sent") {
+            assert_counted(&site, &emitted(&site).await).await;
+            site.store.recover_expired(at(1000), 10).await.unwrap();
+            // Nobody told the provider that its calls succeeded, so it makes them again.
+            let row = &site.rows("SELECT id, message_id FROM attempts", &[]).await[0];
+            let attempt = row.parse("id").unwrap();
+            let events = reported(attempt);
+            site.store
+                .record_events(site.account, &events, at(1001))
+                .await
+                .unwrap();
+            let states = site
+                .recipient_states(row.parse("message_id").unwrap())
+                .await;
+            let suppressed = site.count("suppressions").await;
+            // Without the result of the attempt nobody knows what the provider calls the message.
+            let settled = site.count("attempts WHERE upstream_id IS NOT NULL").await == 1;
+            if settled {
+                let expected = [State::Delivered, State::Bounced, State::Complained];
+                assert_eq!(states, expected, "stop {stop_at}");
+                assert_eq!(suppressed, 2, "stop {stop_at}");
+            } else {
+                assert!(!heard("settled"));
+                assert_eq!(states, [State::Unknown; 3], "stop {stop_at}");
+                assert_eq!(suppressed, 0, "stop {stop_at}");
+            }
+            assert_eq!(site.count("recipient_events").await, 3, "stop {stop_at}");
+            assert_counted(&site, &emitted(&site).await).await;
+        }
+        site.store.db.close().await;
+        if reports.last().unwrap() == "end" {
+            break;
+        }
+    }
+    assert_eq!(trimmed.len(), 2, "never stopped around the trimming");
+    assert_eq!(totals.len(), 1, "{totals:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -291,6 +423,7 @@ async fn check(site: &Site, reports: &[String], stop_at: u32) -> String {
         return "nothing stored".to_owned();
     };
     let message = message.parse("id").unwrap();
+    assert_counted(site, &emitted(site).await).await;
     let before = site.recipient_states(message).await;
     let phase = site.rows("SELECT phase FROM attempts", &[]).await;
     let phase = phase
@@ -353,6 +486,7 @@ async fn check(site: &Site, reports: &[String], stop_at: u32) -> String {
             pending_now.is_empty(),
             "stop {stop_at}: sent an unknown again"
         );
+        assert_counted(site, &emitted(site).await).await;
         return outcome.to_owned();
     }
     assert_eq!(pending_now.len(), 1, "stop {stop_at}: the job is lost");
@@ -363,6 +497,7 @@ async fn check(site: &Site, reports: &[String], stop_at: u32) -> String {
     assert_eq!(site.job(message).await.0, "done", "stop {stop_at}");
     let states = site.recipient_states(message).await;
     assert_eq!(states, [State::ProviderAccepted; 2], "stop {stop_at}");
+    assert_counted(site, &emitted(site).await).await;
     outcome.to_owned()
 }
 

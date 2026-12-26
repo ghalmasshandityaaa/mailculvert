@@ -221,6 +221,16 @@ impl AccountLifecycle {
         }
     }
 
+    /// Another destination or sign-in makes the last test worthless. An account that sends gets one only
+    /// after it passed the test, so its state stays.
+    #[must_use]
+    pub const fn change_connection(self) -> Self {
+        match self.0 {
+            AccountState::Tested => Self(AccountState::Draft),
+            _ => self,
+        }
+    }
+
     pub fn enable(self) -> Result<Self, InvalidTransition> {
         match self.0 {
             AccountState::Tested | AccountState::Draining => Ok(Self(AccountState::Enabled)),

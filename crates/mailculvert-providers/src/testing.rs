@@ -20,8 +20,8 @@ use mailculvert_app::ports::{
 use mailculvert_domain::{
     id::{AttemptId, MessageId},
     submission::{
-        BodyRef, Content, EmailAddress, EnvelopeSender, HeaderMailbox, Headers, StructuredBody,
-        StructuredContent,
+        BodyRef, Content, EmailAddress, EnvelopeSender, HeaderMailbox, Headers, RawContent,
+        StructuredBody, StructuredContent,
     },
     time::Timestamp,
 };
@@ -411,7 +411,10 @@ impl Stored {
     pub fn in_chunks(body: &[u8], size: usize) -> Self {
         Self {
             chunks: body.chunks(size).map(Bytes::copy_from_slice).collect(),
-            content: Content::RawMime(part(body)),
+            content: Content::RawMime(RawContent {
+                body: part(body),
+                authors: "shop@example.com".parse::<EmailAddress>().unwrap().into(),
+            }),
             sender: EnvelopeSender::Mailbox("bounce@example.com".parse().unwrap()),
         }
     }

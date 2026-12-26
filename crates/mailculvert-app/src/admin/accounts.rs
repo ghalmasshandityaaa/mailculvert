@@ -1,15 +1,20 @@
 //! Sending accounts: created as a draft, tested, enabled, drained, disabled.
 
-use std::{collections::BTreeMap, num::NonZeroU32, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU32,
+    sync::Arc,
+    time::Duration,
+};
 
 use mailculvert_crypto::Secret;
 use mailculvert_domain::{
     error::{DomainError, ErrorCode},
     id::{AccountId, PolicyId, PoolId, WorkspaceId},
-    permission::Scope,
+    permission::{Permission, Scope, ScopeColumns},
     routing::{
-        AccountKind, AttemptLimits, Catalog, Cost, ExclusionReason, Member, Policy, PolicyDraft,
-        Pool, Sampling, Strategy, Target,
+        AccountIdentity, AccountKind, AttemptLimits, Catalog, Cost, ExclusionReason, Member,
+        Policy, PolicyDraft, Pool, Sampling, Strategy, Target,
     },
     rules::{Action, Name, SenderPattern},
     state::{AccountState, BreakerState},
@@ -19,15 +24,15 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Account, AccountSender, AccountStateChange, Administration, DefaultPolicy, NewAccount,
-    ProviderManifest, Subject,
+    ProviderManifest, SecretSettings, Subject,
 };
 use crate::{
     identity::{AuditEntry, Caller, FieldError, Proof, RECENT, Reach, Refusal, random, right},
-    ports::{TestStatus, TestStep},
+    ports::{Entropy, TestStatus, TestStep, Transport},
 };
 
 /// The setting that lets the account's own host and port be a private or loopback address. The
-/// egress policy reads it; only [`Administration::create_account`] writes it.
+/// egress policy reads it; only [`AccountDraft::check`] writes it.
 pub const ALLOW_INTERNAL: &str = "allow_internal_destination";
 
 const MAX_CONCURRENCY: u32 = 500;
@@ -52,10 +57,42 @@ pub struct AccountDraft {
     pub allow_internal_destination: bool,
 }
 
+/// The checked parts of an [`AccountDraft`].
+pub(crate) struct AccountFields {
+    pub name: Name,
+    pub settings: Map<String, Value>,
+    pub secrets: SecretSettings,
+    pub senders: Vec<SenderPattern>,
+}
+
 #[derive(Clone, Debug)]
 pub struct TestReport {
     pub ok: bool,
     pub steps: Vec<TestStep>,
+}
+
+/// Connects and checks destination, encryption and sign-in. Never fails: what goes wrong is a step.
+pub(crate) async fn try_account(
+    connect: impl Future<Output = Result<Arc<dyn Transport>, DomainError>>,
+) -> TestReport {
+    let started = tokio::time::Instant::now();
+    let run = async { Ok::<_, DomainError>(connect.await?.test().await) };
+    let failed = |detail: String| {
+        vec![TestStep {
+            name: "connection",
+            status: TestStatus::Failed,
+            detail,
+            duration: started.elapsed(),
+        }]
+    };
+    let steps = match tokio::time::timeout(TEST_TIMEOUT, run).await {
+        Ok(Ok(steps)) => steps,
+        Ok(Err(error)) => failed(error.to_string()),
+        Err(_) => failed("The server did not answer in time.".to_owned()),
+    };
+    let ok = steps.iter().any(|step| step.status == TestStatus::Passed)
+        && steps.iter().all(|step| step.status != TestStatus::Failed);
+    TestReport { ok, steps }
 }
 
 impl Account {
@@ -68,7 +105,10 @@ impl Account {
         if self.breaker == BreakerState::Open {
             reasons.push(ExclusionReason::BreakerOpen);
         }
-        if self.senders.iter().all(|(_, verified)| verified.is_none()) {
+        let nobody =
+            |own: &AccountIdentity| own.workspaces.as_ref().is_some_and(BTreeSet::is_empty);
+        let mut senders = self.senders.iter();
+        if senders.all(|(own, verified)| verified.is_none() || nobody(own)) {
             reasons.push(ExclusionReason::SenderNotVerified);
         }
         reasons
@@ -120,14 +160,89 @@ pub(crate) fn parse_name(text: String, errors: &mut Vec<FieldError>) -> Option<N
     name
 }
 
+impl AccountDraft {
+    pub(crate) fn check(self, manifest: &ProviderManifest) -> Result<AccountFields, Refusal> {
+        let mut errors = Vec::new();
+        let name = parse_name(self.name, &mut errors);
+        let (mut settings, secrets) = manifest.check(&self.settings, self.secrets, &mut errors);
+        let senders = parse_senders("senders", &self.senders, &mut errors);
+        if !(1..=MAX_CONCURRENCY).contains(&self.max_concurrency) {
+            errors.push(FieldError::new(
+                "max_concurrency",
+                "invalid",
+                "This is a number from 1 to 500.",
+            ));
+        }
+        let signs_in = settings.contains_key("username");
+        // Other providers have a key, which stands alone.
+        if manifest.kind == "smtp" && signs_in == secrets.is_empty() {
+            let field = if signs_in {
+                "secrets.password"
+            } else {
+                "settings.username"
+            };
+            errors.push(FieldError::new(
+                field,
+                "required",
+                "Username and password belong together.",
+            ));
+        }
+        if settings.get("tls") == Some(&Value::from("none")) {
+            if signs_in {
+                errors.push(FieldError::new(
+                    "settings.tls",
+                    "encryption_required",
+                    "Sign-in needs an encrypted connection.",
+                ));
+            }
+            if !self.allow_internal_destination {
+                errors.push(FieldError::new(
+                    ALLOW_INTERNAL,
+                    "required",
+                    "Mail without encryption can go only to an address in your own network.",
+                ));
+            }
+        }
+        let (Some(name), true) = (name, errors.is_empty()) else {
+            return Err(Refusal::Invalid(errors));
+        };
+        if self.allow_internal_destination {
+            settings.insert(ALLOW_INTERNAL.to_owned(), Value::Bool(true));
+        }
+        Ok(AccountFields {
+            name,
+            settings,
+            secrets,
+            senders,
+        })
+    }
+}
+
 impl Administration {
+    /// Each with whether the caller only uses it, because the instance shares it with a workspace. Of such
+    /// an account nothing may be shown that tells how it is set up or who else sends through it. Its senders are
+    /// already only those that these workspaces may use.
     pub async fn accounts(
         &self,
         reach: &Reach<'_, right::ProviderRead>,
         after: Option<AccountId>,
         limit: u32,
-    ) -> Result<Vec<Account>, Refusal> {
-        Ok(self.store.accounts(reach.scopes(), after, limit).await?)
+    ) -> Result<Vec<(Account, bool)>, Refusal> {
+        let found = self.store.available_accounts(reach.scopes(), after, limit);
+        let caller = reach.caller();
+        let workspaces = reach.scopes().iter();
+        let workspaces: Vec<_> = workspaces
+            .filter_map(|scope| ScopeColumns::from(*scope).workspace)
+            .collect();
+        let with_use = found.await?.into_iter().map(|mut account| {
+            let only_uses = !caller.may(Permission::ProviderRead, account.scope());
+            if only_uses {
+                let senders = &mut account.senders;
+                senders.retain(|(own, _)| workspaces.iter().any(|id| own.serves(*id)));
+            }
+            (account, only_uses)
+        });
+        Ok(with_use.collect())
     }
 
     /// Where the account lies, for the check that comes next. `not_found` outside the caller's scopes.
@@ -193,56 +308,11 @@ impl Administration {
                 "This provider is not supported.",
             )]));
         };
-        let mut errors = Vec::new();
-        let name = parse_name(draft.name, &mut errors);
-        let (mut settings, secrets) = manifest.check(&draft.settings, draft.secrets, &mut errors);
-        let senders = parse_senders("senders", &draft.senders, &mut errors);
-        if !(1..=MAX_CONCURRENCY).contains(&draft.max_concurrency) {
-            errors.push(FieldError::new(
-                "max_concurrency",
-                "invalid",
-                "This is a number from 1 to 500.",
-            ));
-        }
-        let signs_in = settings.contains_key("username");
-        // Other providers have a key, which stands alone.
-        if manifest.kind == "smtp" && signs_in == secrets.is_empty() {
-            let field = if signs_in {
-                "secrets.password"
-            } else {
-                "settings.username"
-            };
-            errors.push(FieldError::new(
-                field,
-                "required",
-                "Username and password belong together.",
-            ));
-        }
-        if settings.get("tls") == Some(&Value::from("none")) {
-            if signs_in {
-                errors.push(FieldError::new(
-                    "settings.tls",
-                    "encryption_required",
-                    "Sign-in needs an encrypted connection.",
-                ));
-            }
-            if !draft.allow_internal_destination {
-                errors.push(FieldError::new(
-                    ALLOW_INTERNAL,
-                    "required",
-                    "Mail without encryption can go only to an address in your own network.",
-                ));
-            }
-        }
-        let (Some(name), true) = (name, errors.is_empty()) else {
-            return Err(Refusal::Invalid(errors));
-        };
-        if draft.allow_internal_destination {
-            settings.insert(ALLOW_INTERNAL.to_owned(), Value::Bool(true));
-        }
+        let max_concurrency = draft.max_concurrency;
+        let fields = draft.check(manifest)?;
         let now = caller.now();
         // Whoever may add an account states that it may send for these; the provider checks it too.
-        let senders = senders.into_iter().map(|pattern| AccountSender {
+        let senders = fields.senders.into_iter().map(|pattern| AccountSender {
             pattern,
             method: "declared",
             verified_at: Some(now),
@@ -253,11 +323,11 @@ impl Administration {
             workspace,
             provider,
             kind: manifest.account_kind(),
-            name,
-            settings: Value::Object(settings),
-            secrets,
+            name: fields.name,
+            settings: Value::Object(fields.settings),
+            secrets: fields.secrets,
             senders: senders.collect(),
-            max_concurrency: draft.max_concurrency,
+            max_concurrency,
             created_at: now,
         };
         Ok((new, manifest))
@@ -271,35 +341,16 @@ impl Administration {
         id: AccountId,
     ) -> Result<TestReport, Refusal> {
         let account = self.account_in(proof.scope(), id).await?;
-        let started = tokio::time::Instant::now();
-        let run = async {
-            let transport = self.providers.connect(id, account.version).await?;
-            Ok::<_, DomainError>(transport.test().await)
-        };
-        let failed = |detail: String| {
-            vec![TestStep {
-                name: "connection",
-                status: TestStatus::Failed,
-                detail,
-                duration: started.elapsed(),
-            }]
-        };
-        let steps = match tokio::time::timeout(TEST_TIMEOUT, run).await {
-            Ok(Ok(steps)) => steps,
-            Ok(Err(error)) => failed(error.to_string()),
-            Err(_) => failed("The server did not answer in time.".to_owned()),
-        };
-        let ok = steps.iter().any(|step| step.status == TestStatus::Passed)
-            && steps.iter().all(|step| step.status != TestStatus::Failed);
+        let report = try_account(self.providers.connect(id, account.version)).await;
         let is_waiting = matches!(
             account.state,
             AccountState::Draft | AccountState::Tested | AccountState::Disabled
         );
-        if ok && is_waiting {
+        if report.ok && is_waiting {
             self.apply_state(&proof, &account, AccountState::Tested, false, Vec::new())
                 .await?;
         }
-        Ok(TestReport { ok, steps })
+        Ok(report)
     }
 
     /// `seen_version` is what the caller based the decision on, if it said so.
@@ -413,50 +464,53 @@ impl Administration {
                 account.kind != AccountKind::CaptureOnly
                     || tenant.environment != Environment::Production
             })
-            .map(|tenant| self.default_policy(account, tenant, caller))
+            .map(|tenant| {
+                default_policy((account.id, account.kind), tenant, caller, &*self.entropy)
+            })
             .collect()
     }
+}
 
-    fn default_policy(
-        &self,
-        account: &Account,
-        tenant: TenantScope,
-        caller: &Caller,
-    ) -> Result<DefaultPolicy, Refusal> {
-        let name = Name::try_from("Default".to_owned()).map_err(|_| ErrorCode::Internal)?;
-        let pool = PoolId::new(caller.now(), random(&*self.entropy));
-        let draft = PolicyDraft {
-            id: PolicyId::new(caller.now(), random(&*self.entropy)),
-            version: NonZeroU32::MIN,
-            rules: Vec::new(),
-            default: Action::UsePool(pool),
-            pools: vec![Pool {
-                id: pool,
-                name: name.clone(),
-                strategy: Strategy::Priority,
-                members: vec![Member {
-                    target: Target::Account(account.id),
-                    weight: 1,
-                    priority: 0,
-                    cost: None,
-                }],
-                fallback: Vec::new(),
+/// Sends everything through one account.
+pub(crate) fn default_policy(
+    account: (AccountId, AccountKind),
+    tenant: TenantScope,
+    caller: &Caller,
+    entropy: &dyn Entropy,
+) -> Result<DefaultPolicy, Refusal> {
+    let name = Name::try_from("Default".to_owned()).map_err(|_| ErrorCode::Internal)?;
+    let pool = PoolId::new(caller.now(), random(entropy));
+    let draft = PolicyDraft {
+        id: PolicyId::new(caller.now(), random(entropy)),
+        version: NonZeroU32::MIN,
+        rules: Vec::new(),
+        default: Action::UsePool(pool),
+        pools: vec![Pool {
+            id: pool,
+            name: name.clone(),
+            strategy: Strategy::Priority,
+            members: vec![Member {
+                target: Target::Account(account.0),
+                weight: 1,
+                priority: 0,
+                cost: None,
             }],
-            limits: DEFAULT_LIMITS,
-            sampling: Sampling::default(),
-        };
-        let catalog = Catalog {
-            accounts: &BTreeMap::from([(account.id, account.kind)]),
-            environments: &[tenant.environment],
-        };
-        let policy = Policy::validate(draft, catalog).map_err(|problems| {
-            tracing::error!(event = "account.default_policy_invalid", %problems);
-            ErrorCode::Internal
-        })?;
-        Ok(DefaultPolicy {
-            tenant,
-            name,
-            policy,
-        })
-    }
+            fallback: Vec::new(),
+        }],
+        limits: DEFAULT_LIMITS,
+        sampling: Sampling::default(),
+    };
+    let catalog = Catalog {
+        accounts: &BTreeMap::from([account]),
+        environments: &[tenant.environment],
+    };
+    let policy = Policy::validate(draft, catalog).map_err(|problems| {
+        tracing::error!(event = "account.default_policy_invalid", %problems);
+        ErrorCode::Internal
+    })?;
+    Ok(DefaultPolicy {
+        tenant,
+        name,
+        policy,
+    })
 }

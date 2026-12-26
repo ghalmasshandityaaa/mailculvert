@@ -33,6 +33,7 @@ codes! {
         QuotaManage = "quota.manage",
         SourceManage = "source.manage",
         CredentialManage = "credential.manage",
+        ProjectManage = "project.manage",
         MemberManage = "member.manage",
         RoleManage = "role.manage",
         AlertManage = "alert.manage",
@@ -87,7 +88,7 @@ impl PermissionSet {
         Self(self.0 | other.0)
     }
 
-    const fn without(self, other: Self) -> Self {
+    pub const fn without(self, other: Self) -> Self {
         Self(self.0 & !other.0)
     }
 
@@ -226,7 +227,7 @@ impl Role {
 macro_rules! id_kinds {
     ($($(#[$doc:meta])* $name:ident { $($variant:ident($id:ident)),+ $(,)? })+) => {$(
         $(#[$doc])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum $name { $($variant($id)),+ }
 
         impl fmt::Display for $name {
@@ -513,7 +514,8 @@ pub fn may_assign(
 }
 
 /// Whether `editor` may create `role` or change an existing role into it. Without this check an
-/// administrator could add permissions to a role that they already hold.
+/// administrator could add permissions to a role that they already hold. A role has no end, so what
+/// the editor holds for a time does not count.
 pub fn may_define_role(
     editor: Principal,
     grants: &[Grant],
@@ -523,7 +525,7 @@ pub fn may_define_role(
     authorize(editor, grants, Permission::RoleManage, role.scope(), now)?;
     let held = grants
         .iter()
-        .filter(|g| g.covers(editor, role.scope(), now));
+        .filter(|g| g.expires_at.is_none() && g.covers(editor, role.scope(), now));
     within(role.permissions, held)
 }
 
@@ -593,6 +595,7 @@ mod tests {
             ("quota.manage", "yy---"),
             ("source.manage", "yy---"),
             ("credential.manage", "yy-y-"),
+            ("project.manage", "yy---"),
             ("member.manage", "yy---"),
             ("role.manage", "yy---"),
             ("alert.manage", "yy---"),
@@ -748,6 +751,19 @@ mod tests {
         assert_eq!(define(&above), Err(Denied::MissingPermission));
         let shared = custom(None, &[Permission::MessageRead]);
         assert_eq!(define(&shared), Err(Denied::OutsideScope));
+
+        // Whoever also holds the role for good would keep what they add to it.
+        let temporary = Grant::new(
+            user(1),
+            Role::Builtin(BuiltinRole::Admin),
+            in_workspace(1),
+            Some(Timestamp::from_micros(5_000)),
+        );
+        let temporary = [temporary.unwrap()];
+        assert_eq!(
+            may_define_role(user(1), &temporary, &role, NOW),
+            Err(Denied::MissingPermission)
+        );
     }
 
     #[test]

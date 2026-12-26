@@ -25,7 +25,7 @@ use mailculvert_app::{
 use mailculvert_domain::{
     id::{AccountId, AttemptId, MessageId},
     state::RecipientOutcome,
-    submission::{BodyRef, Content, EmailAddress, EnvelopeSender},
+    submission::{BodyRef, Content, EmailAddress, EnvelopeSender, RawContent},
     time::Timestamp,
 };
 use mailculvert_providers::{
@@ -174,9 +174,12 @@ async fn both_kinds_deliver_to_mailpit() {
             attempt: AttemptId::new(NOW, [1; 10]),
             sender: &EnvelopeSender::Mailbox("a@example.com".parse().unwrap()),
             recipients: &to,
-            content: &Content::RawMime(BodyRef {
-                sha256: [0; 32],
-                size: CONTENT.len() as u64,
+            content: &Content::RawMime(RawContent {
+                body: BodyRef {
+                    sha256: [0; 32],
+                    size: CONTENT.len() as u64,
+                },
+                authors: "a@example.com".parse::<EmailAddress>().unwrap().into(),
             }),
             body: &Body(Some(Bytes::from_static(CONTENT))),
             idempotency_key: None,

@@ -42,7 +42,6 @@ const TEXTS: [&str; 12] = [
 macro_rules! audited {
     ($store:expr, $entries:expr, |$tx:ident| $body:expr) => {
         $crate::db::transact!($store.db, |$tx| {
-            $store.check_epoch($tx).await?;
             let head = $crate::audit::Head::lock($tx, &$store.keyring).await?;
             let end = $body;
             if matches!(end, $crate::db::End::Commit(_)) {
@@ -256,7 +255,7 @@ impl Store {
         Ok(self.walk_audit().await?)
     }
 
-    async fn walk_audit(&self) -> Result<AuditCheck, Fault> {
+    pub(crate) async fn walk_audit(&self) -> Result<AuditCheck, Fault> {
         let mut tx = self.db.read().await?;
         // One statement, so that head and last entry belong together.
         let row = tx

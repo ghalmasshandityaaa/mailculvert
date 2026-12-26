@@ -36,7 +36,9 @@ async fn submit(world: &World, envelope: Envelope, body: &[u8]) -> Result<Submit
     for chunk in body.chunks(1000) {
         draft.write(chunk).await?;
     }
-    draft.finish(None).await
+    draft
+        .finish(fixture::scan("app@example.com").unwrap())
+        .await
 }
 
 fn code(result: Result<Submitted, SubmitError>) -> ErrorCode {
@@ -79,7 +81,10 @@ async fn one_key_gives_one_message() {
     let draft = world.front.submit(submitter, again, b"Received: later\r\n");
     let mut draft = draft.await.unwrap();
     draft.write(BODY).await.unwrap();
-    let again = draft.finish(None).await.unwrap();
+    let again = draft
+        .finish(fixture::scan("app@example.com").unwrap())
+        .await
+        .unwrap();
     assert!(matches!(again, Submitted::Existing { message: m, .. } if m == message));
 
     let other_body = submit(&world, keyed(&[ANN, BOB]), b"other\r\n").await;
@@ -151,6 +156,53 @@ async fn refuses_what_the_credential_does_not_allow() {
     );
     assert_eq!(world.store.jobs().len(), 1);
     assert_eq!(world.payloads.leftovers(), (0, 1));
+}
+
+/// The envelope is right in every case. Only readers would see somebody else.
+#[tokio::test(start_paused = true)]
+async fn the_visible_author_must_be_allowed_too() {
+    let world = World::new(&[1]);
+    let send = async |sender: EnvelopeSender, from: &str| {
+        let mut submitter = fixture::submitter(fixture::tenant(1)).unwrap();
+        submitter.null_sender = true;
+        let envelope = Envelope {
+            sender,
+            ..envelope()
+        };
+        let mut draft = world.front.submit(submitter, envelope, TRACE).await?;
+        draft.write(BODY).await?;
+        draft.finish(fixture::scan(from).unwrap()).await
+    };
+    let own = || envelope().sender;
+    for from in [
+        "ceo@b.example",
+        "app@example.com, ceo@b.example",
+        "\"ceo@b.example\" <app@example.com>",
+        "app@sub.example.com",
+    ] {
+        for sender in [own(), EnvelopeSender::Null] {
+            let refused = code(send(sender, from).await);
+            assert_eq!(refused, ErrorCode::FromNotAuthorized, "{from}");
+        }
+    }
+    assert!(world.store.jobs().is_empty());
+    assert_eq!(world.payloads.leftovers(), (0, 0));
+    for sender in [own(), EnvelopeSender::Null] {
+        let sent = send(sender, "\"App@Home\" <Other@EXAMPLE.com>").await;
+        assert!(matches!(sent, Ok(Submitted::Created { .. })));
+    }
+
+    // The name of a message in parts is shown just the same.
+    for (name, expected) in [
+        ("ceo@b.example", ErrorCode::FromNotAuthorized),
+        ("=?utf-8?q?ceo=40b.example?=", ErrorCode::FromNotAuthorized),
+        ("=?x-unknown?q?ceo?=", ErrorCode::ValidationFailed),
+    ] {
+        let mut message = structured(&[ANN]);
+        message.from.name = Some(name.parse().unwrap());
+        let refused = world.submit_structured(envelope(), message).await;
+        assert_eq!(code(refused), expected, "{name}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

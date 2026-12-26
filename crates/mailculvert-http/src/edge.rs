@@ -1,5 +1,5 @@
 //! What happens to every request before and after its handler: identity of the request and the client,
-//! load shedding, the time limit, errors, security headers and the log line.
+//! the time limit, errors, security headers and the log line.
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -14,10 +14,17 @@ use axum::{
     response::Response,
 };
 use mailculvert_app::identity::Visit;
-use mailculvert_domain::{error::ErrorCode, id::RequestId};
+use mailculvert_domain::{
+    error::{DomainError, ErrorCode},
+    id::RequestId,
+};
 use tokio::time::Instant;
 
-use crate::{App, Config, problem::Failure};
+use crate::{
+    App, Config,
+    places::{Hold, Place},
+    problem::Failure,
+};
 
 const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 const FORWARDED_FOR: &str = "x-forwarded-for";
@@ -27,6 +34,21 @@ const MAX_EXTERNAL_ID: usize = 128;
 /// The other end of the TCP connection.
 #[derive(Clone, Copy, Debug)]
 pub struct Peer(pub SocketAddr);
+
+/// The TCP connection of a request. Missing when the router runs without [`crate::serve`].
+#[derive(Clone)]
+pub struct Link {
+    pub place: Arc<Place<IpAddr>>,
+    /// Accepted beyond the limits, so that somebody can still ask how the gateway is.
+    pub health_only: bool,
+}
+
+impl Link {
+    /// Keeps the connection open for somebody who has proved who they are.
+    pub fn hold(request: &axum::http::Extensions) -> Option<Hold<IpAddr>> {
+        request.get::<Self>()?.place.hold()
+    }
+}
 
 /// What is known about a request before anybody looks at who sent it.
 #[derive(Clone, Debug)]
@@ -54,9 +76,8 @@ impl Arrival {
 /// Client address and scheme. Forwarding headers count only when a configured proxy sent them, and
 /// only up to the first address that is not such a proxy: anybody can write the rest.
 fn origin(config: &Config, peer: IpAddr, headers: &HeaderMap) -> (IpAddr, bool) {
-    let trusted = |address: IpAddr| config.trusted_proxies.iter().any(|n| n.contains(&address));
     let mut source = peer.to_canonical();
-    if !trusted(source) {
+    if !config.trusts(source) {
         return (source, false);
     }
     let hops = headers.get_all(FORWARDED_FOR).iter().rev();
@@ -66,7 +87,7 @@ fn origin(config: &Config, peer: IpAddr, headers: &HeaderMap) -> (IpAddr, bool) 
             break;
         };
         source = address.to_canonical();
-        if !trusted(source) {
+        if !config.trusts(source) {
             break;
         }
     }
@@ -81,6 +102,10 @@ fn external_id(headers: &HeaderMap) -> Option<String> {
     let usable =
         (1..=MAX_EXTERNAL_ID).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic());
     usable.then(|| id.to_owned())
+}
+
+pub fn is_health(path: &str) -> bool {
+    matches!(path, "/healthz" | "/readyz")
 }
 
 pub async fn edge(State(app): State<App>, mut request: Request, next: Next) -> Response {
@@ -106,11 +131,12 @@ pub async fn edge(State(app): State<App>, mut request: Request, next: Next) -> R
     } else {
         app.config.request_timeout
     };
-    let is_health = matches!(path, "/healthz" | "/readyz");
+    let is_health = is_health(path);
     let is_live = is_api || is_health;
+    let link = request.extensions().get::<Link>();
+    let is_refused = link.is_some_and(|link| link.health_only) && !is_health;
 
-    let permit = app.permits.try_acquire();
-    let mut response = if permit.is_err() && !is_health {
+    let mut response = if is_refused {
         overloaded().render(id)
     } else {
         match tokio::time::timeout(limit, next.run(request)).await {
@@ -121,7 +147,6 @@ pub async fn edge(State(app): State<App>, mut request: Request, next: Next) -> R
             }
         }
     };
-    drop(permit);
     if let Some(failure) = response.extensions_mut().remove::<Arc<Failure>>() {
         let allow = response.headers_mut().remove(header::ALLOW);
         response = failure.render(id);
@@ -142,13 +167,9 @@ pub async fn edge(State(app): State<App>, mut request: Request, next: Next) -> R
     response
 }
 
-fn overloaded() -> Failure {
+pub fn overloaded() -> Failure {
     let wait = Duration::from_secs(1);
-    let error = mailculvert_domain::error::DomainError::with_retry_after(
-        ErrorCode::CapacityExhausted,
-        wait,
-    );
-    error.into()
+    DomainError::with_retry_after(ErrorCode::CapacityExhausted, wait).into()
 }
 
 fn decorate(app: &App, headers: &mut HeaderMap, id: RequestId, secure: bool, is_live: bool) {

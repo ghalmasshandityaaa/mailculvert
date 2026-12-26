@@ -1,6 +1,6 @@
 //! API keys and SMTP credentials, and the check that every submission starts with.
 
-use std::{net::IpAddr, sync::Arc};
+use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use ipnet::IpNet;
 use mailculvert_crypto::{Keyring, ParsedToken, Secret, TokenKind};
@@ -14,7 +14,7 @@ use mailculvert_domain::{
 use serde_json::json;
 
 use super::{
-    AdminStore, Administration, Credential, CredentialKind, NewCredential,
+    AdminStore, Administration, Credential, CredentialKind, NewCredential, NewSecret,
     accounts::{parse_name, parse_senders},
     allows_source,
 };
@@ -28,6 +28,7 @@ use crate::{
 };
 
 const MAX_NETWORKS: usize = 100;
+const MAX_OVERLAP: Duration = Duration::from_secs(30 * 86_400);
 
 /// As the client sent it, not checked yet.
 #[derive(Clone, Debug)]
@@ -162,6 +163,29 @@ fn parse_network(text: &str) -> Option<IpNet> {
     network.or_else(|| text.parse::<IpAddr>().ok().map(IpNet::from))
 }
 
+pub(crate) fn parse_networks(texts: &[String], errors: &mut Vec<FieldError>) -> Vec<IpNet> {
+    if texts.len() > MAX_NETWORKS {
+        errors.push(FieldError::new(
+            "allowed_networks",
+            "too_many",
+            "Give at most 100 networks.",
+        ));
+        return Vec::new();
+    }
+    let mut networks = Vec::with_capacity(texts.len());
+    for (index, text) in texts.iter().enumerate() {
+        match parse_network(text) {
+            Some(network) => networks.push(network),
+            None => errors.push(FieldError::new(
+                format!("allowed_networks[{index}]"),
+                "invalid",
+                "A network is an address, or a range such as 192.0.2.0/24.",
+            )),
+        }
+    }
+    networks
+}
+
 impl Administration {
     /// The scope of the proof must be a project environment. Urgent classes also need
     /// `class.high_priority` there, so that nobody hands out what they do not hold.
@@ -192,25 +216,7 @@ impl Administration {
                 "Allow at least one class.",
             ));
         }
-        let mut networks = Vec::with_capacity(draft.allowed_networks.len().min(MAX_NETWORKS));
-        if draft.allowed_networks.len() > MAX_NETWORKS {
-            errors.push(FieldError::new(
-                "allowed_networks",
-                "too_many",
-                "Give at most 100 networks.",
-            ));
-        } else {
-            for (index, text) in draft.allowed_networks.iter().enumerate() {
-                match parse_network(text) {
-                    Some(network) => networks.push(network),
-                    None => errors.push(FieldError::new(
-                        format!("allowed_networks[{index}]"),
-                        "invalid",
-                        "A network is an address, or a range such as 192.0.2.0/24.",
-                    )),
-                }
-            }
-        }
+        let networks = parse_networks(&draft.allowed_networks, &mut errors);
         let now = caller.now();
         if draft.expires_at.is_some_and(|end| end <= now) {
             errors.push(FieldError::new(
@@ -240,6 +246,7 @@ impl Administration {
             created_at: now,
             expires_at: draft.expires_at,
             revoked_at: None,
+            previous_expires_at: None,
         };
         let created = json!({
             "kind": credential.kind.as_str(),
@@ -286,6 +293,62 @@ impl Administration {
     ) -> Result<Scope, Refusal> {
         let credential = self.store.credential(&caller.visible(), id).await?;
         Ok(credential.ok_or(ErrorCode::NotFound)?.scope())
+    }
+
+    /// Issues another secret for the same credential. The one so far works for `overlap` more, so that an
+    /// application can change over without a gap.
+    pub async fn rotate_credential(
+        &self,
+        proof: Proof<'_, right::CredentialManage>,
+        id: CredentialId,
+        overlap: Duration,
+    ) -> Result<Issued, Refusal> {
+        let (caller, now) = (proof.caller(), proof.caller().now());
+        let credential = self.store.credential(&[proof.scope()], id).await?;
+        let credential = credential.ok_or(ErrorCode::NotFound)?;
+        if credential
+            .allowed_classes
+            .iter()
+            .any(|class| class.is_urgent())
+        {
+            caller.authorize(right::ClassHighPriority, proof.scope())?;
+        }
+        caller.verified_within(RECENT)?;
+        if overlap > MAX_OVERLAP {
+            return Err(Refusal::Invalid(vec![FieldError::new(
+                "overlap_seconds",
+                "too_long",
+                "The old secret can work for at most 30 days more.",
+            )]));
+        }
+        let token = self.keyring.issue_token(credential.kind.token());
+        let token = token.map_err(crypto)?;
+        let previous_expires_at = now.plus(overlap);
+        let audit = AuditEntry::by(
+            caller,
+            &*self.entropy,
+            proof.scope(),
+            "credential.rotate",
+            id.to_string(),
+            (
+                None,
+                Some(json!({ "previous_expires_at": previous_expires_at })),
+            ),
+        );
+        let secret = NewSecret {
+            lookup: token.lookup,
+            verifier: token.verifier,
+            previous_expires_at,
+        };
+        let credential = self
+            .store
+            .rotate_credential(proof.scope(), id, secret, audit)
+            .await?;
+        tracing::info!(event = "credential.rotated", credential = %id);
+        Ok(Issued {
+            credential,
+            secret: token.token,
+        })
     }
 
     /// Takes effect with the next sign-in or request that uses the credential.

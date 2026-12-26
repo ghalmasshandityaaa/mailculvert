@@ -22,7 +22,7 @@ use sqlx::{
     sqlite::SqliteRow,
 };
 
-use crate::error::Fault;
+use crate::{catalog::Kind, error::Fault};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dialect {
@@ -75,13 +75,15 @@ impl Dialect {
             }
             return;
         }
+        // Text sorts by its bytes everywhere: pages of the storage copy must cover the same rows on both
+        // sides, and an index must not depend on the locale of the machine that PostgreSQL runs on.
         let [sqlite, postgres, mysql] = match token {
             "INT" => ["BIGINT", "BIGINT", "SIGNED"],
             "SKIP_LOCKED" => ["", "FOR UPDATE SKIP LOCKED", "FOR UPDATE SKIP LOCKED"],
             "SHARE" => ["", "FOR SHARE", "FOR SHARE"],
-            "KEY" => ["TEXT", "VARCHAR(191)", "VARCHAR(191)"],
-            "ADDRESS" => ["TEXT", "VARCHAR(255)", "VARCHAR(255)"],
-            "TEXT" => ["TEXT", "TEXT", "LONGTEXT"],
+            "KEY" => ["TEXT", "VARCHAR(191) COLLATE \"C\"", "VARCHAR(191)"],
+            "ADDRESS" => ["TEXT", "VARCHAR(255) COLLATE \"C\"", "VARCHAR(255)"],
+            "TEXT" => ["TEXT", "TEXT COLLATE \"C\"", "LONGTEXT"],
             "BLOB" => ["BLOB", "BYTEA", "LONGBLOB"],
             "TABLE" => [
                 "STRICT",
@@ -130,6 +132,122 @@ impl Dialect {
         }
     }
 
+    /// Reads the epoch and the gate, and keeps both as they are until the transaction ends.
+    ///
+    /// PostgreSQL lets new shared row locks pass somebody who waits to change the row, so under load a change
+    /// would wait for ever. Its advisory locks have a queue. The row lock is needed as well, because it reads
+    /// the row as it is after the wait.
+    pub(crate) const fn admission(self) -> &'static str {
+        match self {
+            Self::Sqlite => "SELECT epoch, gate FROM storage_role WHERE id = 1",
+            Self::Postgres => {
+                "SELECT r.epoch, r.gate FROM (SELECT pg_advisory_xact_lock_shared(7164782635612828005)) q,
+                   storage_role r WHERE r.id = 1 FOR SHARE OF r"
+            }
+            Self::MySql => "SELECT epoch, gate FROM storage_role WHERE id = 1 FOR SHARE",
+        }
+    }
+
+    /// Lets the transactions end that were admitted, and no other one begin. Comes before the change of the row.
+    pub(crate) const fn close_admission(self) -> Option<&'static str> {
+        match self {
+            Self::Sqlite | Self::MySql => None,
+            Self::Postgres => {
+                Some("SELECT 1 FROM (SELECT pg_advisory_xact_lock(7164782635612828005)) q")
+            }
+        }
+    }
+
+    /// What decides whether a project takes mail, kept as it is until the transaction ends. Arguments: project
+    /// and workspace. The advisory lock is there for the same reason as in [`Self::admission`].
+    pub(crate) const fn project_gate(self) -> &'static str {
+        match self {
+            Self::Sqlite => {
+                "SELECT p.environments, p.archived_at, w.archived_at AS closed_at
+                 FROM projects p JOIN workspaces w ON w.id = p.workspace_id WHERE p.id = ? AND p.workspace_id = ?"
+            }
+            Self::Postgres => {
+                "SELECT p.environments, p.archived_at, w.archived_at AS closed_at
+                 FROM (SELECT pg_advisory_xact_lock_shared(7164782635612828006)) q,
+                   projects p JOIN workspaces w ON w.id = p.workspace_id
+                 WHERE p.id = ? AND p.workspace_id = ? FOR SHARE OF p, w"
+            }
+            Self::MySql => {
+                "SELECT p.environments, p.archived_at, w.archived_at AS closed_at
+                 FROM projects p JOIN workspaces w ON w.id = p.workspace_id
+                 WHERE p.id = ? AND p.workspace_id = ? FOR SHARE"
+            }
+        }
+    }
+
+    /// Lets the transactions end that passed [`Self::project_gate`], and no other one pass. Comes before the
+    /// change of a project or workspace.
+    pub(crate) const fn close_project_gate(self) -> Option<&'static str> {
+        match self {
+            Self::Sqlite | Self::MySql => None,
+            Self::Postgres => {
+                Some("SELECT 1 FROM (SELECT pg_advisory_xact_lock(7164782635612828006)) q")
+            }
+        }
+    }
+
+    /// Counts the tables that are not a leftover of a check. Argument: how the names of those begin.
+    pub(crate) const fn foreign_tables(self) -> &'static str {
+        match self {
+            Self::Sqlite => {
+                "SELECT COUNT(*) AS n FROM sqlite_schema
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE ? || '%'"
+            }
+            Self::Postgres => {
+                "SELECT COUNT(*) AS n FROM information_schema.tables
+                 WHERE table_schema = current_schema() AND table_name NOT LIKE CAST(? AS TEXT) || '%'"
+            }
+            Self::MySql => {
+                "SELECT COUNT(*) AS n FROM information_schema.tables
+                 WHERE table_schema = DATABASE() AND table_name NOT LIKE CONCAT(?, '%')"
+            }
+        }
+    }
+
+    /// Compares the columns `key` with `values` as a whole, and adds the arguments. MySQL uses an index for
+    /// this only when every column is compared by itself.
+    pub(crate) fn compare_key<'a>(
+        self,
+        key: &[&str],
+        operator: KeyOrder,
+        values: &[Arg<'a>],
+        arguments: &mut Vec<Arg<'a>>,
+    ) -> String {
+        let (inner, last) = match operator {
+            KeyOrder::After => (">", ">"),
+            KeyOrder::UpTo => ("<", "<="),
+        };
+        if self != Self::MySql || key.len() == 1 {
+            arguments.extend_from_slice(values);
+            return format!("({}) {last} ({})", key.join(", "), marks(key.len()));
+        }
+        let cases = (0..key.len()).map(|at| {
+            arguments.extend_from_slice(&values[..=at]);
+            let equal = key[..at].iter().map(|column| format!("{column} = ? AND "));
+            let operator = if at + 1 == key.len() { last } else { inner };
+            format!("({}{} {operator} ?)", equal.collect::<String>(), key[at])
+        });
+        format!("({})", cases.collect::<Vec<_>>().join(" OR "))
+    }
+
+    /// The end of an `INSERT` that replaces rows with the same primary key.
+    pub(crate) fn replace_rows(self, key: &[&str], columns: &[&str]) -> String {
+        let (action, fresh) = match self {
+            Self::Sqlite | Self::Postgres => (
+                format!("ON CONFLICT ({}) DO UPDATE SET", key.join(", ")),
+                "excluded",
+            ),
+            Self::MySql => ("AS fresh ON DUPLICATE KEY UPDATE".to_owned(), "fresh"),
+        };
+        let set = columns.iter().map(|c| format!("{c} = {fresh}.{c}"));
+        format!("{action} {}", set.collect::<Vec<_>>().join(", "))
+    }
+
     /// Lanes with due work of one class, in ID order starting behind a given lane. Arguments: class (as
     /// often as the returned number says), now, class, that lane, limit. Paused lanes are left out.
     ///
@@ -163,6 +281,12 @@ impl Dialect {
             ),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyOrder {
+    After,
+    UpTo,
 }
 
 /// One statement argument. Columns are integers, text or bytes, and so are arguments; a NULL keeps its
@@ -219,10 +343,26 @@ arg_from! {
     id::PayloadId => Text(value => Cow::Owned(value.to_string()));
     id::EventId => Text(value => Cow::Owned(value.to_string()));
     id::OutboxId => Text(value => Cow::Owned(value.to_string()));
+    id::InstallationId => Text(value => Cow::Owned(value.to_string()));
+    id::MoveId => Text(value => Cow::Owned(value.to_string()));
+    id::BackupId => Text(value => Cow::Owned(value.to_string()));
     id::InstanceId => Text(value => Cow::Owned(value.to_string()));
     id::SessionId => Text(value => Cow::Owned(value.to_string()));
     id::SmtpSessionId => Text(value => Cow::Owned(value.to_string()));
     id::SuppressionId => Text(value => Cow::Owned(value.to_string()));
+    id::ServiceAccountId => Text(value => Cow::Owned(value.to_string()));
+    id::ServiceTokenId => Text(value => Cow::Owned(value.to_string()));
+    id::RoleId => Text(value => Cow::Owned(value.to_string()));
+    id::GrantId => Text(value => Cow::Owned(value.to_string()));
+    id::InvitationId => Text(value => Cow::Owned(value.to_string()));
+    id::PasskeyId => Text(value => Cow::Owned(value.to_string()));
+    id::IdentityProviderId => Text(value => Cow::Owned(value.to_string()));
+    id::SavedFilterId => Text(value => Cow::Owned(value.to_string()));
+    id::IdentityLinkId => Text(value => Cow::Owned(value.to_string()));
+    id::IncidentId => Text(value => Cow::Owned(value.to_string()));
+    id::AlertRuleId => Text(value => Cow::Owned(value.to_string()));
+    id::AlertChannelId => Text(value => Cow::Owned(value.to_string()));
+    id::NoticeId => Text(value => Cow::Owned(value.to_string()));
 }
 
 /// Builds the argument list of a statement.
@@ -419,6 +559,24 @@ where
     row.try_get(column).map_err(|_| Fault::corrupt(column))
 }
 
+fn cell<'r, R>(row: &'r R, at: usize, kind: Kind) -> Result<Arg<'r>, Fault>
+where
+    R: sqlx::Row,
+    usize: ColumnIndex<R>,
+    i64: sqlx::Decode<'r, R::Database> + sqlx::Type<R::Database>,
+    &'r str: sqlx::Decode<'r, R::Database> + sqlx::Type<R::Database>,
+    &'r [u8]: sqlx::Decode<'r, R::Database> + sqlx::Type<R::Database>,
+{
+    let cell = match kind {
+        Kind::Int => row.try_get(at).map(Arg::Int),
+        Kind::Text => row
+            .try_get::<Option<&str>, _>(at)
+            .map(|text| Arg::Text(text.map(Cow::Borrowed))),
+        Kind::Bytes => row.try_get(at).map(Arg::Bytes),
+    };
+    cell.map_err(|_| Fault::corrupt("copied column"))
+}
+
 impl Row {
     getters! {
         int -> i64;
@@ -427,6 +585,15 @@ impl Row {
         opt_text -> Option<&str>;
         bytes -> &[u8];
         opt_bytes -> Option<&[u8]>;
+    }
+
+    /// A column by its place, for code that treats every table.
+    pub(crate) fn arg(&self, at: usize, kind: Kind) -> Result<Arg<'_>, Fault> {
+        match self {
+            Self::Sqlite(row) => cell(row, at, kind),
+            Self::Postgres(row) => cell(row, at, kind),
+            Self::MySql(row) => cell(row, at, kind),
+        }
     }
 
     pub fn flag(&self, column: &'static str) -> Result<bool, Fault> {

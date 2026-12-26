@@ -1,12 +1,17 @@
 //! The gateway as one program: commands, configuration, start and stop.
 
+mod alerts;
 mod config;
+mod custody;
+mod inputs;
+mod insight;
 mod logging;
 mod serve;
 mod smtp;
 mod storage;
 mod system;
 mod tls;
+mod web;
 
 use std::{
     error::Error,
@@ -78,6 +83,23 @@ enum Command {
     Serve,
     /// Print a single-use code that creates the first administrator. Works while the gateway runs.
     SetupCode,
+    /// Print a single-use code that lets a super administrator back in, when the password or the second
+    /// factor is lost. Works while the gateway runs, and ends all sessions of that administrator.
+    RecoverAdmin {
+        /// Address of the super administrator. When none is left, the code makes this one.
+        email: String,
+    },
+    /// The database in use.
+    #[command(subcommand)]
+    Storage(custody::StorageCommand),
+    /// Make and check backups.
+    #[command(subcommand)]
+    Backup(custody::BackupCommand),
+    /// Restore a backup into an empty database, on a host where the gateway does not run.
+    Restore(custody::RestoreArguments),
+    /// Master keys: export, import and rotation.
+    #[command(subcommand)]
+    Keys(custody::KeysCommand),
     /// Ask the gateway on this machine whether it runs.
     Healthcheck,
     /// Print the version.
@@ -100,9 +122,9 @@ fn run(arguments: Arguments) -> Result<(), Fatal> {
     match arguments.command {
         Command::Serve => {
             let config = load()?;
-            let logging = Logging::start(config.log_level, config.log_format)?;
+            let logging = Logging::start(&config)?;
             let runtime = runtime()?;
-            let result = runtime.block_on(serve::run(&config, logging.dropped()));
+            let result = runtime.block_on(serve::run(&config, &logging.logs()));
             // Work that ignored the shutdown must not keep the process alive.
             runtime.shutdown_background();
             if let Err(error) = &result {
@@ -115,6 +137,28 @@ fn run(arguments: Arguments) -> Result<(), Fatal> {
             let code = runtime()?.block_on(storage::setup_code(&config))?;
             print(code.expose())
         }
+        Command::RecoverAdmin { email } => {
+            let config = load()?;
+            let recovery = runtime()?.block_on(storage::recover_admin(&config, &email))?;
+            let what = if recovery.creates {
+                "No super administrator is left. This code makes a new one."
+            } else {
+                "This code sets a new password and removes the second factor."
+            };
+            // Not on standard output, where a script may want only the code.
+            let _ = writeln!(
+                io::stderr(),
+                "{what} It works once, for 15 minutes, at {}recovery",
+                config.public_url
+            );
+            print(recovery.code.expose())
+        }
+        Command::Storage(command) => runtime()?.block_on(custody::storage(&load()?, command)),
+        Command::Backup(command) => runtime()?.block_on(custody::backup(&load()?, command)),
+        Command::Restore(arguments) => {
+            runtime()?.block_on(custody::restore_backup(&load()?, arguments))
+        }
+        Command::Keys(command) => runtime()?.block_on(custody::keys(&load()?, command)),
         Command::Healthcheck => healthcheck(load()?.http_listen),
         Command::Version => print(env!("CARGO_PKG_VERSION")),
     }

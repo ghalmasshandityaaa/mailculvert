@@ -70,7 +70,8 @@ async fn two_setups_with_one_code_make_one_administrator() {
         let mut statuses = [first.status.as_u16(), second.status.as_u16()];
         statuses.sort_unstable();
         assert!(matches!(statuses, [201, 409 | 422]), "{statuses:?}");
-        assert_eq!(site.admin.rows().users.len(), 1);
+        let users = site.texts("SELECT id AS value FROM users").await;
+        assert_eq!(users.len(), 1);
     }
 }
 
@@ -95,8 +96,14 @@ async fn expired_used_and_guessed_codes_fail() {
     refused(send(old.expose().clone()).await);
 
     let code = site.identity.issue_setup_code().await.unwrap();
+    let near = &code.expose()[..code.expose().len() - 1];
+    let last = if code.expose().ends_with('0') {
+        "1"
+    } else {
+        "0"
+    };
     for _ in 0..5 {
-        refused(send(old.expose().clone()).await);
+        refused(send(format!("{near}{last}")).await);
     }
     refused(send(code.expose().clone()).await);
 
@@ -230,7 +237,10 @@ async fn a_trusted_proxy_makes_the_cookie_secure() {
     let reply = browser.send(send(&browser)).await.is(200);
     assert!(reply.header("set-cookie").ends_with("; Secure"));
     assert!(!reply.header("strict-transport-security").is_empty());
-    let rows = site.admin.rows();
-    let source = rows.logins.last().unwrap().source.to_string();
-    assert_eq!(source, "198.51.100.7");
+    let sources = site.texts("SELECT source_ip AS value FROM login_events ORDER BY id");
+    let sources = sources.await;
+    assert!(
+        sources.iter().any(|source| source == "198.51.100.7"),
+        "{sources:?}"
+    );
 }

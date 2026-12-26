@@ -3,9 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use mailculvert_app::{admin, identity, ports};
+use mailculvert_app::{admin, identity, ports, tenancy};
 use mailculvert_domain::{
-    permission::{Grant, Role, Scope, ScopeColumns},
+    permission::{Grant, Role, Scope},
     routing::AccountKind,
     state::{AccountHealth, AccountState, BreakerState, MessageState, RecipientState},
     submission::{EmailAddress, EnvelopeSender, Environment, MessageClass},
@@ -15,12 +15,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
 
+pub mod alerts;
+pub mod custody;
+pub mod directory;
 pub mod document;
+pub mod insight;
+pub mod metrics;
 pub mod operate;
+pub mod sources;
 
 /// Schemas of the domain's code enums, which know nothing about OpenAPI.
 pub mod code {
-    use mailculvert_domain::{quota, replay, routing, state, submission};
+    use mailculvert_domain::{permission, quota, replay, routing, state, submission};
     use utoipa::{
         PartialSchema, ToSchema,
         openapi::{ObjectBuilder, RefOr, Schema, schema::Type},
@@ -43,6 +49,7 @@ pub mod code {
     }
 
     codes! {
+        Permission: permission::Permission;
         Environment: submission::Environment;
         MessageClass: submission::MessageClass;
         DeliveryMode: submission::DeliveryMode;
@@ -121,24 +128,23 @@ pub struct SessionGrant {
 
 impl From<&Grant> for SessionGrant {
     fn from(grant: &Grant) -> Self {
-        let columns = ScopeColumns::from(grant.scope());
-        let scope = [
-            ("workspace_id", columns.workspace.map(|id| id.to_string())),
-            ("project_id", columns.project.map(|id| id.to_string())),
-            ("environment", columns.environment.map(|e| e.to_string())),
-            ("resource_id", columns.resource.map(|id| id.to_string())),
-        ];
-        let scope = scope.into_iter().filter_map(|(k, v)| Some((k, v?)));
         Self {
             role: match grant.role() {
                 Role::Builtin(role) => role.to_string(),
                 Role::Custom(role) => role.name().to_owned(),
             },
-            scope: scope.collect(),
+            scope: directory::place(grant.scope()),
             permissions: texts(grant.role().permissions().iter()),
             expires_at: grant.expires_at().map(time),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SecondFactorNeed {
+    Enroll,
+    Verify,
 }
 
 // Does not derive `Debug`, because of the token.
@@ -148,6 +154,11 @@ pub struct Session {
     /// Send it back as `X-CSRF-Token` with every request that changes something.
     pub csrf_token: String,
     pub verified_at: String,
+    /// `enroll`: some of the user's rights need a second factor, and wait until there is one. `verify`: the
+    /// user has one and did not show it in this session, so nothing is allowed until
+    /// `POST /api/v1/session/verify`.
+    #[schema(required)]
+    pub second_factor: Option<SecondFactorNeed>,
     /// Only those in force.
     pub grants: Vec<SessionGrant>,
 }
@@ -162,6 +173,10 @@ impl From<&identity::Session> for Session {
             },
             csrf_token: session.csrf_token().to_owned(),
             verified_at: time(session.verified_at),
+            second_factor: session.second_factor.map(|need| match need {
+                identity::SecondFactorNeed::Enroll => SecondFactorNeed::Enroll,
+                identity::SecondFactorNeed::Verify => SecondFactorNeed::Verify,
+            }),
             grants: session.caller.grants().map(SessionGrant::from).collect(),
         }
     }
@@ -172,8 +187,129 @@ pub struct Project {
     pub id: String,
     pub workspace_id: String,
     pub name: String,
+    /// Those in use, as far as the caller's grants reach.
     #[schema(value_type = Vec<code::Environment>)]
     pub environments: Vec<Environment>,
+    /// Set while the project or its workspace is archived. It takes no mail then.
+    #[schema(required)]
+    pub archived_at: Option<String>,
+    pub version: i64,
+}
+
+impl From<admin::Project> for Project {
+    fn from(project: admin::Project) -> Self {
+        Self {
+            id: project.id.to_string(),
+            workspace_id: project.workspace.to_string(),
+            name: project.name,
+            environments: project.environments,
+            archived_at: project.archived_at.map(time),
+            version: project.version,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct Workspace {
+    pub id: String,
+    pub name: String,
+    #[schema(required)]
+    pub archived_at: Option<String>,
+    pub version: i64,
+}
+
+impl From<tenancy::Workspace> for Workspace {
+    fn from(workspace: tenancy::Workspace) -> Self {
+        Self {
+            id: workspace.id.to_string(),
+            name: workspace.name,
+            archived_at: workspace.archived_at.map(time),
+            version: workspace.version,
+        }
+    }
+}
+
+/// Accounts of one organization at a provider, which share the limits of the group.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct QuotaGroup {
+    pub id: String,
+    pub provider: String,
+    pub name: String,
+    pub account_ids: Vec<String>,
+    pub version: i64,
+}
+
+impl From<tenancy::QuotaGroup> for QuotaGroup {
+    fn from(group: tenancy::QuotaGroup) -> Self {
+        Self {
+            id: group.id.to_string(),
+            provider: group.provider.as_str().to_owned(),
+            name: group.name,
+            account_ids: texts(group.accounts),
+            version: group.version,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AccountAccess {
+    /// Also workspaces that are created later.
+    pub everybody: bool,
+    pub workspace_ids: Vec<String>,
+    pub senders: Vec<SenderAccess>,
+    /// Of the account.
+    pub version: i64,
+}
+
+/// Only these workspaces may use the sender.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SenderAccess {
+    pub pattern: String,
+    pub workspace_ids: Vec<String>,
+}
+
+impl From<tenancy::SenderAccess> for SenderAccess {
+    fn from(access: tenancy::SenderAccess) -> Self {
+        Self {
+            pattern: String::from(access.pattern),
+            workspace_ids: texts(access.workspaces),
+        }
+    }
+}
+
+impl From<tenancy::AccountAccess> for AccountAccess {
+    fn from(access: tenancy::AccountAccess) -> Self {
+        Self {
+            everybody: access.everybody,
+            workspace_ids: texts(access.workspaces),
+            senders: access.senders.into_iter().map(Into::into).collect(),
+            version: access.version,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovalOutcome {
+    Deleted,
+    Archived,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AccountRemoval {
+    #[schema(inline)]
+    pub outcome: RemovalOutcome,
+}
+
+impl From<tenancy::Removal> for AccountRemoval {
+    fn from(removal: tenancy::Removal) -> Self {
+        Self {
+            outcome: match removal {
+                tenancy::Removal::Deleted => RemovalOutcome::Deleted,
+                tenancy::Removal::Archived => RemovalOutcome::Archived,
+            },
+        }
+    }
 }
 
 // Providers and accounts ------------------------------------------------------------------
@@ -261,6 +397,10 @@ pub struct AccountSender {
     pub pattern: String,
     #[schema(required)]
     pub verified_at: Option<String>,
+    /// Of an account that the instance shares, only these workspaces may use the sender. Null for the account of
+    /// a workspace, and when `details_hidden` is set.
+    #[schema(required)]
+    pub workspace_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -289,18 +429,55 @@ pub struct Account {
     pub capture_only: bool,
     pub version: i64,
     pub blocked_reasons: Vec<String>,
+    pub events: EventStatus,
+    /// The instance shares the account, and the caller only uses it: settings, secrets and price are left out,
+    /// and only senders of the caller's workspaces are there. `GET /api/v1/limits` has what is left of its limits.
+    pub details_hidden: bool,
+}
+
+impl Account {
+    /// The settings, and the workspaces of a sender, could tell who else uses it.
+    pub fn for_users(mut self) -> Self {
+        for sender in &mut self.senders {
+            sender.workspace_ids = None;
+        }
+        Self {
+            settings: Value::Object(serde_json::Map::new()),
+            secrets_set: Vec::new(),
+            cost: None,
+            events: EventStatus {
+                last_event_at: None,
+                ..self.events
+            },
+            details_hidden: true,
+            ..self
+        }
+    }
+}
+
+/// What the provider reports about delivery. `GET /api/v1/accounts/{id}/events` has the address for it.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct EventStatus {
+    pub supported: bool,
+    pub configured: bool,
+    #[schema(required)]
+    pub last_event_at: Option<String>,
 }
 
 impl From<admin::Account> for Account {
     fn from(account: admin::Account) -> Self {
-        let senders = account
-            .senders
-            .iter()
-            .map(|(pattern, verified)| AccountSender {
-                pattern: String::from(pattern.clone()),
-                verified_at: verified.map(time),
-            });
+        let events = EventStatus {
+            supported: account.supports_events(),
+            configured: account.takes_events(),
+            last_event_at: account.last_event_at.map(time),
+        };
+        let senders = account.senders.iter().map(|(own, verified)| AccountSender {
+            pattern: String::from(own.pattern.clone()),
+            verified_at: verified.map(time),
+            workspace_ids: own.workspaces.as_ref().map(texts),
+        });
         Self {
+            events,
             id: account.id.to_string(),
             workspace_id: account.workspace.map(|id| id.to_string()),
             provider: account.provider.as_str().to_owned(),
@@ -323,6 +500,7 @@ impl From<admin::Account> for Account {
             name: account.name,
             settings: account.settings,
             secrets_set: account.secrets_set,
+            details_hidden: false,
         }
     }
 }
@@ -396,6 +574,9 @@ pub struct Credential {
     pub expires_at: Option<String>,
     #[schema(required)]
     pub revoked_at: Option<String>,
+    /// After a rotation: how long the secret before still works.
+    #[schema(required)]
+    pub previous_expires_at: Option<String>,
 }
 
 impl From<admin::Credential> for Credential {
@@ -417,6 +598,7 @@ impl From<admin::Credential> for Credential {
             created_at: time(credential.created_at),
             expires_at: credential.expires_at.map(time),
             revoked_at: credential.revoked_at.map(time),
+            previous_expires_at: credential.previous_expires_at.map(time),
         }
     }
 }

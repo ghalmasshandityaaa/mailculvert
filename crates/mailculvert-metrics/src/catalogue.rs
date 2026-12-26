@@ -69,6 +69,8 @@ codes! {
         Rest = "rest",
         Connector = "connector",
         Test = "test",
+        /// Mail of the gateway about its own trouble.
+        Alert = "alert",
     }
 
     Count {

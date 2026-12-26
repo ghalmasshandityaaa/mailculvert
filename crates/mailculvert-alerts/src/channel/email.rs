@@ -13,7 +13,9 @@ use mailculvert_app::ports::{
 use mailculvert_domain::{
     id::{AttemptId, MessageId, NoticeId},
     state::RecipientOutcome,
-    submission::{BodyRef, Content, EmailAddress, EnvelopeSender, Environment, TenantScope},
+    submission::{
+        BodyRef, Content, EmailAddress, EnvelopeSender, Environment, RawContent, TenantScope,
+    },
     time::Timestamp,
 };
 use mailculvert_smtp::client::{Login, Security, SmtpTransport};
@@ -201,10 +203,13 @@ pub(super) async fn send_smtp(
     notice: &Notice,
 ) -> Result<(), Trouble> {
     let body = Body(mime(notice, from, to)?.into());
-    let content = Content::RawMime(BodyRef {
-        // Nothing on this path compares it.
-        sha256: [0; 32],
-        size: body.plain_size(),
+    let content = Content::RawMime(RawContent {
+        body: BodyRef {
+            // Nothing on this path compares it.
+            sha256: [0; 32],
+            size: body.plain_size(),
+        },
+        authors: from.clone().into(),
     });
     let (message, attempt) = log_ids(notice.id, notice.at);
     let sender = EnvelopeSender::Mailbox(from.clone());

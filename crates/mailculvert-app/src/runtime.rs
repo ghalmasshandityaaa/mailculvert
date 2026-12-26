@@ -2,12 +2,13 @@
 //! transports. Nothing here is shared between accounts, so a slow one can only slow itself down.
 
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     num::NonZeroU32,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
+use mailculvert_crypto::Secret;
 use mailculvert_domain::{
     error::DomainError,
     id::{AccountId, PolicyId},
@@ -60,6 +61,8 @@ pub struct Manifest {
     pub charging: ChargingRule,
     /// How long the provider documents that it recognizes a repeated idempotency key.
     pub idempotency: Option<Duration>,
+    /// Whether the provider can report that it delivered a message.
+    pub reports_delivery: bool,
     pub capture_only: bool,
 }
 
@@ -72,6 +75,50 @@ pub trait Providers: Send + Sync + 'static {
         account: AccountId,
         version: i64,
     ) -> BoxFuture<'_, Result<Arc<dyn Transport>, DomainError>>;
+    /// A transport with settings that are not stored, for testing them. It shares nothing with the one that
+    /// sends for the account.
+    fn trial(
+        &self,
+        account: AccountId,
+        version: i64,
+        trial: Trial,
+    ) -> BoxFuture<'_, Result<Arc<dyn Transport>, DomainError>>;
+}
+
+/// The settings that an account would get. Deliberately without `Debug`.
+pub struct Trial {
+    pub provider: Provider,
+    pub settings: serde_json::Map<String, serde_json::Value>,
+    /// All of them, by field name.
+    pub secrets: BTreeMap<String, Secret<String>>,
+    /// The names of those that are not stored yet.
+    pub fresh: BTreeSet<String>,
+    pub max_concurrency: u32,
+    /// Fresh secrets that the provider replaced during the test. These have to be stored instead.
+    pub replaced: Arc<Mutex<BTreeMap<String, Secret<String>>>>,
+}
+
+impl<P: Providers + ?Sized> Providers for Arc<P> {
+    fn manifest(&self, provider: &Provider, transport: TransportKind) -> Option<&Manifest> {
+        (**self).manifest(provider, transport)
+    }
+
+    fn connect(
+        &self,
+        account: AccountId,
+        version: i64,
+    ) -> BoxFuture<'_, Result<Arc<dyn Transport>, DomainError>> {
+        (**self).connect(account, version)
+    }
+
+    fn trial(
+        &self,
+        account: AccountId,
+        version: i64,
+        trial: Trial,
+    ) -> BoxFuture<'_, Result<Arc<dyn Transport>, DomainError>> {
+        (**self).trial(account, version, trial)
+    }
 }
 
 /// What one job has learned about accounts that the stored facts do not show yet.
@@ -587,6 +634,16 @@ impl<A: Providers> Runtime<A> {
         cell.get_or_try_init(|| self.providers.connect(record.id, record.version))
             .await
             .cloned()
+    }
+
+    /// Accounts whose breaker is not closed. One that waits for its probe is still among them: only an
+    /// attempt that succeeds ends the trouble.
+    pub fn troubled(&self) -> Vec<(AccountId, BreakerState)> {
+        let live = lock(&self.live);
+        let states = live.accounts.iter().map(|(id, a)| (*id, a.breaker.state()));
+        states
+            .filter(|(_, state)| *state != BreakerState::Closed)
+            .collect()
     }
 
     /// Rotation state that changed since the last call.

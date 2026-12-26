@@ -2,12 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mailculvert_app::ports::{AccountRecord, RoutingInputs, TransportKind};
+use mailculvert_app::ports::{AccountRecord, RoutingInputs, TransportKind, takes_events};
 use mailculvert_domain::{
     id::{AccountId, PolicyId, QuotaGroupId, WorkspaceId},
     quota::{LimitOwner, Purpose},
-    routing::{Cost, Cursors, LimitUsage, Policy},
-    rules::SenderPattern,
+    routing::{AccountIdentity, Cost, Cursors, LimitUsage, Policy},
     submission::TenantScope,
     time::Timestamp,
 };
@@ -24,11 +23,25 @@ use crate::{
 /// `workspace` is a column or a placeholder, and occurs twice.
 pub(crate) fn serves(account: &str, workspace: &str) -> String {
     format!(
-        "({account}.workspace_id = {workspace} OR ({account}.workspace_id IS NULL AND (
-           NOT EXISTS (SELECT 1 FROM account_access x WHERE x.account_id = {account}.id)
-           OR EXISTS (SELECT 1 FROM account_access x
-                      WHERE x.account_id = {account}.id AND x.workspace_id = {workspace}))))"
+        "({account}.archived_at IS NULL AND ({account}.workspace_id = {workspace}
+           OR ({account}.workspace_id IS NULL AND ({account}.shared_with_all = 1
+             OR EXISTS (SELECT 1 FROM account_access x
+                        WHERE x.account_id = {account}.id AND x.workspace_id = {workspace})))))"
     )
+}
+
+/// `SENDERS` follows with a condition.
+pub(crate) const SENDERS: &str =
+    "SELECT s.account_id, s.pattern, s.verified_at, s.workspaces, a.workspace_id
+     FROM account_senders s JOIN accounts a ON a.id = s.account_id";
+
+/// A row of [`SENDERS`].
+pub(crate) fn identity(row: &Row) -> Result<AccountIdentity, Fault> {
+    let is_shared = row.opt_text("workspace_id")?.is_none();
+    Ok(AccountIdentity {
+        pattern: row.parse("pattern")?,
+        workspaces: is_shared.then(|| row.json("workspaces")).transpose()?,
+    })
 }
 
 /// `row` has the columns `cost_micros` and `cost_currency`.
@@ -133,7 +146,7 @@ async fn usable_accounts(
         .rows(
             format!(
                 "SELECT a.id, a.workspace_id, a.quota_group_id, a.provider, a.kind, a.state, a.version, a.max_concurrency,
-                   a.settings, a.cost_micros, a.cost_currency
+                   a.settings, a.secret_names, a.cost_micros, a.cost_currency, a.shared_with_all
                  FROM accounts a WHERE {} ORDER BY a.id",
                 serves("a", "?")
             ),
@@ -147,7 +160,9 @@ async fn usable_accounts(
     ]);
     let mut groups = Vec::with_capacity(rows.len());
     for row in &rows {
-        let transport = TransportKind::from_settings(&row.json("settings")?);
+        let settings = row.json("settings")?;
+        let transport = TransportKind::from_settings(&settings);
+        let secrets: Vec<String> = row.json("secret_names")?;
         let account = AccountRecord {
             id: row.parse("id")?,
             kind: row.parse("kind")?,
@@ -155,11 +170,14 @@ async fn usable_accounts(
             transport: transport.ok_or(Fault::corrupt("account transport"))?,
             state: row.parse("state")?,
             version: row.int("version")?,
-            workspaces: row
-                .opt_parse::<WorkspaceId>("workspace_id")?
-                .map(|owner| vec![owner]),
+            workspaces: match row.opt_parse::<WorkspaceId>("workspace_id")? {
+                Some(owner) => Some(vec![owner]),
+                None if row.flag("shared_with_all")? => None,
+                None => Some(Vec::new()),
+            },
             senders: Vec::new(),
             max_concurrency: row.number("max_concurrency")?,
+            takes_events: takes_events(&settings, &secrets),
             limits: Vec::new(),
             cost: cost(row)?,
             free_allowance: 0,
@@ -189,12 +207,11 @@ async fn usable_accounts(
             allowed.push(row.parse("workspace_id")?);
         }
         let senders = format!(
-            "SELECT account_id, pattern FROM account_senders
-             WHERE account_id IN ({marks}) AND verified_at IS NOT NULL ORDER BY pattern"
+            "{SENDERS} WHERE s.account_id IN ({marks}) AND s.verified_at IS NOT NULL ORDER BY s.pattern"
         );
         for row in tx.rows(senders, chunk).await? {
             let account = &mut accounts[positions[&row.parse::<AccountId>("account_id")?]];
-            account.senders.push(row.parse::<SenderPattern>("pattern")?);
+            account.senders.push(identity(&row)?);
         }
     }
 

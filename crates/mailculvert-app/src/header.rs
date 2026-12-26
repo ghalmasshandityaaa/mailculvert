@@ -1,5 +1,9 @@
 //! What every input checks about a raw message while it streams past. Never changes a byte.
 
+pub(crate) mod author;
+
+use mailculvert_domain::submission::Authors;
+
 /// RFC 5322 section 3.6: at most once. Two `From` fields let two readers see two senders.
 const UNIQUE: &[&str] = &[
     "from",
@@ -44,6 +48,8 @@ pub(crate) fn is_forbidden(name: &[u8]) -> bool {
 /// The length of one line. Longer values are not worth keeping as a reference.
 const MAX_MESSAGE_ID: usize = 998;
 
+const NO_FROM: HeaderFault = HeaderFault::Malformed("The message has no From field.");
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeaderFault {
     Malformed(&'static str),
@@ -62,9 +68,44 @@ pub struct HeaderScanner {
     seen: u16,
     hops: usize,
     any_field: bool,
-    in_message_id: bool,
+    /// The field whose value is kept, while its lines go on.
+    keeps: Option<Kept>,
     message_id: Vec<u8>,
+    from: Vec<u8>,
+    sender: Option<Vec<u8>>,
+    authors: Option<Authors>,
     done: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Kept {
+    MessageId,
+    From,
+    Sender,
+}
+
+/// What the header says. Only a scanner that found nothing wrong makes one, so nobody can submit a
+/// message without the check of its author.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scan {
+    message_id: Option<String>,
+    authors: Authors,
+}
+
+impl Scan {
+    /// With its angle brackets, if the message has a usable one.
+    pub fn message_id(&self) -> Option<&str> {
+        self.message_id.as_deref()
+    }
+
+    /// Every address that `From` and `Sender` show, in names and comments too.
+    pub fn authors(&self) -> &Authors {
+        &self.authors
+    }
+
+    pub(crate) fn into_parts(self) -> (Option<String>, Authors) {
+        (self.message_id, self.authors)
+    }
 }
 
 impl HeaderScanner {
@@ -77,8 +118,11 @@ impl HeaderScanner {
             seen: 0,
             hops: 0,
             any_field: false,
-            in_message_id: false,
+            keeps: None,
             message_id: Vec::new(),
+            from: Vec::new(),
+            sender: None,
+            authors: None,
             done: false,
         }
     }
@@ -105,8 +149,7 @@ impl HeaderScanner {
         Ok(())
     }
 
-    /// The `Message-ID`, if the message has a usable one.
-    pub fn finish(mut self) -> Result<Option<String>, HeaderFault> {
+    pub fn finish(mut self) -> Result<Scan, HeaderFault> {
         if !self.done {
             let line = std::mem::take(&mut self.line);
             if !line.is_empty() {
@@ -120,14 +163,20 @@ impl HeaderScanner {
             && id.ends_with(b">")
             && id.contains(&b'@')
             && id.iter().all(u8::is_ascii_graphic);
-        Ok(usable.then(|| String::from_utf8_lossy(id).into_owned()))
+        Ok(Scan {
+            message_id: usable.then(|| String::from_utf8_lossy(id).into_owned()),
+            authors: self.authors.ok_or(NO_FROM)?,
+        })
     }
 
     fn end_header(&mut self) -> Result<(), HeaderFault> {
         self.done = true;
         if self.seen & 1 == 0 {
-            return Err(HeaderFault::Malformed("The message has no From field."));
+            return Err(NO_FROM);
         }
+        let authors = author::authors(&self.from, self.sender.as_deref());
+        let authors = authors.map_err(HeaderFault::Malformed)?;
+        self.authors = Some(authors.try_into().map_err(|_| NO_FROM)?);
         Ok(())
     }
 
@@ -151,9 +200,7 @@ impl HeaderScanner {
             if !self.any_field || line.trim_ascii().is_empty() {
                 return Err(HeaderFault::Malformed("A header line is folded wrongly."));
             }
-            if self.in_message_id && self.message_id.len() <= MAX_MESSAGE_ID {
-                self.message_id.extend_from_slice(line);
-            }
+            self.keep(line);
             return Ok(());
         }
         let name = line.split(|b| *b == b':').next().unwrap_or_default();
@@ -165,9 +212,23 @@ impl HeaderScanner {
         self.field(name, &line[name.len() + 1..])
     }
 
+    fn keep(&mut self, value: &[u8]) {
+        match self.keeps {
+            Some(Kept::MessageId) if self.message_id.len() <= MAX_MESSAGE_ID => {
+                self.message_id.extend_from_slice(value);
+            }
+            Some(Kept::From) => self.from.extend_from_slice(value),
+            Some(Kept::Sender) => {
+                let sender = self.sender.get_or_insert_default();
+                sender.extend_from_slice(value);
+            }
+            Some(Kept::MessageId) | None => {}
+        }
+    }
+
     fn field(&mut self, name: &[u8], value: &[u8]) -> Result<(), HeaderFault> {
         self.any_field = true;
-        self.in_message_id = false;
+        self.keeps = None;
         if is_forbidden(name) {
             return Err(HeaderFault::Forbidden);
         }
@@ -187,10 +248,13 @@ impl HeaderScanner {
                 ));
             }
             self.seen |= 1 << index;
-            if UNIQUE[index] == "message-id" {
-                self.in_message_id = true;
-                self.message_id.extend_from_slice(value);
-            }
+            self.keeps = match UNIQUE[index] {
+                "from" => Some(Kept::From),
+                "sender" => Some(Kept::Sender),
+                "message-id" => Some(Kept::MessageId),
+                _ => None,
+            };
+            self.keep(value);
         }
         Ok(())
     }
@@ -245,6 +309,10 @@ mod tests {
     use super::*;
 
     fn scan(message: &str) -> Result<Option<String>, HeaderFault> {
+        scan_all(message).map(|scan| scan.message_id)
+    }
+
+    fn scan_all(message: &str) -> Result<Scan, HeaderFault> {
         let whole = {
             let mut scanner = HeaderScanner::new(1000, 5);
             scanner
@@ -280,10 +348,30 @@ mod tests {
     }
 
     #[test]
+    fn the_authors_come_from_both_fields_and_every_fold() {
+        let message = "Sender:\r\n y@a.example\r\nFROM: \"ceo@\r\n\tb.example\"\r\n <x@a.example>\r\n\
+             To: z@c.example\r\n\r\nFrom: w@d.example\r\n";
+        let scan = scan_all(message).unwrap();
+        let mut authors: Vec<_> = scan
+            .authors()
+            .as_slice()
+            .iter()
+            .map(|a| a.as_str())
+            .collect();
+        authors.sort_unstable();
+        assert_eq!(authors, ["ceo@b.example", "x@a.example", "y@a.example"]);
+    }
+
+    #[test]
     fn the_body_is_not_searched() {
-        let message = "From: a\r\n\r\nMessage-ID: <a@example.com>\r\nX-SMTPAPI: {}\r\n\u{fc}\r\n";
+        let message =
+            "From: a@b.example\r\n\r\nMessage-ID: <a@example.com>\r\nX-SMTPAPI: {}\r\n\u{fc}\r\n";
         assert_eq!(scan(message), Ok(None));
-        assert_eq!(scan("From: a\r\n"), Ok(None), "a message may have no body");
+        assert_eq!(
+            scan("From: a@b.example\r\n"),
+            Ok(None),
+            "a message may have no body"
+        );
     }
 
     #[test]
@@ -292,16 +380,16 @@ mod tests {
             "",
             "\r\n",
             "Subject: no sender\r\n",
-            "From: a\r\nFrom: b\r\n",
-            "From: a\r\nsubject: 1\r\nSubject: 2\r\n",
-            " folded first\r\nFrom: a\r\n",
-            "From: a\r\n \r\nTo: b\r\n",
-            "From: a\r\nno colon here\r\n",
-            "From: a\r\n: no name\r\n",
-            "From : a\r\n",
-            "From: a\r\nSub ject: a\r\n",
-            "From: a\r\nSubject: b\u{fc}cher\r\n",
-            "From: a\r\nSubject: \0\r\n",
+            "From: a@b.example\r\nFrom: b\r\n",
+            "From: a@b.example\r\nsubject: 1\r\nSubject: 2\r\n",
+            " folded first\r\nFrom: a@b.example\r\n",
+            "From: a@b.example\r\n \r\nTo: b\r\n",
+            "From: a@b.example\r\nno colon here\r\n",
+            "From: a@b.example\r\n: no name\r\n",
+            "From : a@b.example\r\n",
+            "From: a@b.example\r\nSub ject: a\r\n",
+            "From: a@b.example\r\nSubject: b\u{fc}cher\r\n",
+            "From: a@b.example\r\nSubject: \0\r\n",
         ] {
             let result = scan(&format!("{header}\r\nbody\r\n"));
             assert!(
@@ -322,11 +410,11 @@ mod tests {
             "Resend-Idempotency-Key",
             "X-Mailculvert-Anything",
         ] {
-            let message = format!("From: a\r\n{name}: v\r\n\r\n");
+            let message = format!("From: a@b.example\r\n{name}: v\r\n\r\n");
             assert_eq!(scan(&message), Err(HeaderFault::Forbidden), "{name}");
         }
         assert_eq!(
-            scan("From: a\r\nX-Session: v\r\nResent-To: b\r\n\r\n"),
+            scan("From: a@b.example\r\nX-Session: v\r\nResent-To: b\r\n\r\n"),
             Ok(None)
         );
     }
@@ -359,18 +447,23 @@ mod tests {
 
     #[test]
     fn counts_hops() {
-        let message = |hops| format!("{}From: a\r\n\r\n", "Received: x\r\n".repeat(hops));
+        let message = |hops| {
+            format!(
+                "{}From: a@b.example\r\n\r\n",
+                "Received: x\r\n".repeat(hops)
+            )
+        };
         assert_eq!(scan(&message(4)), Ok(None));
         assert_eq!(scan(&message(5)), Err(HeaderFault::Loop));
     }
 
     #[test]
     fn limits_the_size() {
-        let message = |filler| format!("From: a\r\nX: {}\r\n\r\n", "x".repeat(filler));
-        // 9 for From, 5 around the filler, 2 for the empty line.
-        assert_eq!(scan(&message(1000 - 16)), Ok(None));
+        let message = |filler| format!("From: a@b.example\r\nX: {}\r\n\r\n", "x".repeat(filler));
+        // 19 for From, 5 around the filler, 2 for the empty line.
+        assert_eq!(scan(&message(1000 - 26)), Ok(None));
         assert!(matches!(
-            scan(&message(1000 - 15)),
+            scan(&message(1000 - 25)),
             Err(HeaderFault::Malformed(_))
         ));
     }

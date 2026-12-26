@@ -145,7 +145,10 @@ impl World {
         let draft = self.front.submit(submitter, envelope, b"").await;
         let mut draft = draft.unwrap_or_else(|error| panic!("refused: {error}"));
         draft.write(BODY).await.unwrap();
-        draft.finish(None).await.unwrap()
+        draft
+            .finish(fixture::scan("app@example.com").unwrap())
+            .await
+            .unwrap()
     }
 
     /// Submits through a process of its own, for a test that has stopped the first one.

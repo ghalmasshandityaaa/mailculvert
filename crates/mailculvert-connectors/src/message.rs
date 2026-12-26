@@ -4,7 +4,7 @@
 //! the one named [`ENVELOPE_ATTRIBUTE`] instead, without content, and the body is raw MIME.
 
 use mailculvert_app::{
-    header::{HeaderFault, HeaderScanner, LineCheck},
+    header::{HeaderFault, HeaderScanner, LineCheck, Scan},
     submit::{Body, Structured},
 };
 use mailculvert_domain::{
@@ -44,10 +44,7 @@ pub struct Message {
 
 pub enum Content {
     Structured(Box<Parts>),
-    Mime {
-        body: Vec<u8>,
-        message_id: Option<String>,
-    },
+    Mime { body: Vec<u8>, scan: Scan },
 }
 
 pub struct Parts {
@@ -263,7 +260,7 @@ fn mime(body: Vec<u8>) -> Result<Content, Refusal> {
         headers.push(&body)?;
         headers.finish()
     };
-    let message_id = check().map_err(|fault| match fault {
+    let scan = check().map_err(|fault| match fault {
         HeaderFault::Malformed(reason) => Refusal::new(ErrorCode::MessageMalformed, reason),
         HeaderFault::Forbidden => Refusal::new(
             ErrorCode::PolicyDenied,
@@ -274,7 +271,7 @@ fn mime(body: Vec<u8>) -> Result<Content, Refusal> {
             "The message has passed through too many servers.",
         ),
     })?;
-    Ok(Content::Mime { body, message_id })
+    Ok(Content::Mime { body, scan })
 }
 
 #[cfg(test)]
@@ -459,10 +456,10 @@ mod tests {
             })
         };
         let good = parse(b"From: a@example.com\r\nMessage-ID: <1@example.com>\r\n\r\nx\r\n").ok();
-        let Some(Content::Mime { message_id, .. }) = good.map(|message| message.content) else {
+        let Some(Content::Mime { scan, .. }) = good.map(|message| message.content) else {
             panic!("not accepted");
         };
-        assert_eq!(message_id.as_deref(), Some("<1@example.com>"));
+        assert_eq!(scan.message_id(), Some("<1@example.com>"));
         for (body, code) in [
             (
                 &b"From: a@example.com\n\nx"[..],

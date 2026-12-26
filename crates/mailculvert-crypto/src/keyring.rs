@@ -32,6 +32,8 @@ use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
 
 use crate::{CryptoError, Secret};
 
+mod export;
+
 const MAGIC: &[u8; 8] = b"mcvkey1\n";
 const MASTER: usize = 12;
 const ROOT: usize = 44;
@@ -97,6 +99,12 @@ pub enum KeyringError {
     EncryptedDataExists { rows: u64 },
     #[error("{references} encrypted values still need master key version {version}")]
     KeyReferenced { version: u32, references: u64 },
+    #[error("this is not an export of keys, or one that this version cannot read")]
+    ExportMalformed,
+    #[error("the passphrase is wrong, or the file is damaged")]
+    ExportNotOpened,
+    #[error("the passphrase needs at least {least} characters")]
+    PassphraseTooShort { least: usize },
     #[error("the system random source failed")]
     Entropy,
 }
@@ -438,6 +446,21 @@ fn sync_directory(directory: &Path) -> io::Result<()> {
     fs::File::open(directory)?.sync_all()
 }
 
+/// Creates the directory if needed, durably, and opens it.
+fn prepare_directory(directory: &Path) -> Result<fs::File, KeyringError> {
+    match fs::DirBuilder::new().mode(0o700).create(directory) {
+        Ok(()) => {
+            let parent = directory
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty());
+            sync_directory(parent.unwrap_or(Path::new("."))).map_err(KeyringError::Directory)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(KeyringError::Directory(error)),
+    }
+    open_directory(directory)
+}
+
 /// Writes a new random master key together with the hash root.
 fn persist_key(
     directory: &Path,
@@ -460,18 +483,7 @@ fn persist_key(
 impl Keyring {
     /// Creates the key directory, if needed, and its first key.
     pub fn create(directory: &Path, _proof: NoEncryptedData) -> Result<Self, KeyringError> {
-        match fs::DirBuilder::new().mode(0o700).create(directory) {
-            Ok(()) => {
-                let parent = directory
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty());
-                sync_directory(parent.unwrap_or(Path::new(".")))
-                    .map_err(KeyringError::Directory)?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(KeyringError::Directory(error)),
-        }
-        let open = open_directory(directory)?;
+        let open = prepare_directory(directory)?;
         let changing = lock_changes(directory)?;
         if !versions_on_disk(directory)?.is_empty() {
             return Err(KeyringError::KeysExist);
@@ -556,7 +568,8 @@ impl Keyring {
         live.map(|(version, _)| *version).collect()
     }
 
-    fn versions_with_retired(&self) -> Vec<u32> {
+    /// The versions that verify audit entries.
+    pub fn versions_with_retired(&self) -> Vec<u32> {
         self.read().keys.keys().copied().collect()
     }
 
@@ -575,6 +588,41 @@ impl Keyring {
         };
         self.write().keys.insert(version, Slot::Live(Arc::new(key)));
         Ok(version)
+    }
+
+    /// Takes over what another process changed in the directory: new versions and another active one. True when there
+    /// was something. The sealing that is under way ends under the version it began with.
+    pub fn refresh(&self) -> Result<bool, KeyringError> {
+        if self.begin_change().is_ok() {
+            return Ok(false);
+        }
+        let _changing = lock_changes(&self.directory)?;
+        let known = self.versions_with_retired();
+        for version in versions_on_disk(&self.directory)? {
+            if known.contains(&version) {
+                continue;
+            }
+            let KeyFile::Live(key, root) = load(&self.directory, version)? else {
+                return Err(KeyringError::Changed);
+            };
+            if root.expose() != self.root.expose() {
+                return Err(KeyringError::ForeignKey { version });
+            }
+            self.write().keys.insert(version, Slot::Live(Arc::new(key)));
+        }
+        let active = live(&self.read().keys, load_active(&self.directory)?)?.clone();
+        self.write().active = active;
+        Ok(true)
+    }
+
+    /// The live versions that this process sealed data under since it started.
+    pub fn sealed_versions(&self) -> Vec<u32> {
+        let ring = self.read();
+        let live = ring.keys.values().filter_map(|slot| match slot {
+            Slot::Live(key) if key.sealed.load(Ordering::Relaxed) => Some(key.version),
+            _ => None,
+        });
+        live.collect()
     }
 
     /// Seals new data under `version` from now on. Older data stays readable.
@@ -944,6 +992,28 @@ mod tests {
             Keyring::create(&open, proof()),
             Err(KeyringError::Permissions { mode: 0o755, .. })
         ));
+    }
+
+    #[test]
+    fn a_running_process_takes_over_the_versions_of_another() {
+        let dir = TestDir::new("ring-refresh");
+        let first = keyring(&dir);
+        let second = Keyring::open(&dir.keys(), needs(&[1])).unwrap();
+        assert!(!second.refresh().unwrap());
+        first.add_version().unwrap();
+        assert!(second.refresh().unwrap());
+        assert_eq!(
+            (second.versions(), second.active_version()),
+            (vec![1, 2], 1)
+        );
+        first.activate(2).unwrap();
+        let sealed = first.seal_field(&PLACE, b"new").unwrap();
+        assert_eq!(second.open_field(&PLACE, &sealed).unwrap().expose(), b"new");
+        assert!(second.refresh().unwrap());
+        assert_eq!(second.active_version(), 2);
+        assert_eq!(first.sealed_versions(), [2]);
+        assert!(second.sealed_versions().is_empty());
+        assert!(!second.refresh().unwrap());
     }
 
     #[test]

@@ -303,6 +303,7 @@ impl<'a, S: DispatchStore, P: PayloadStore, A: Providers> Run<'a, S, P, A> {
                     bytes: request.size,
                 },
                 charging: manifest.charging,
+                reports_delivery: manifest.reports_delivery && account.takes_events,
                 now: started_at,
             })
             .await?;
@@ -877,10 +878,11 @@ impl<'a, S: DispatchStore, P: PayloadStore, A: Providers> Run<'a, S, P, A> {
             tenant: parts.tenant,
             credential: match parts.origin {
                 Origin::Smtp { credential } | Origin::Rest { credential } => Some(credential),
-                Origin::Connector { .. } | Origin::Test { .. } => None,
+                Origin::Connector { .. } | Origin::Test { .. } | Origin::Alert { .. } => None,
             },
             class: parts.class,
             sender: parts.sender.clone(),
+            authors: parts.authors().to_vec(),
             recipients,
             message_recipients: u32::try_from(self.job.recipients.len()).unwrap_or(u32::MAX),
             size,

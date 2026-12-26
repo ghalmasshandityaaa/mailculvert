@@ -33,7 +33,7 @@ impl From<SetupProgress> for SetupState {
 }
 
 /// Everybody with a grant somewhere inside a project may know that project.
-fn projects_around(caller: &Caller) -> Vec<Scope> {
+pub(crate) fn projects_around(caller: &Caller) -> Vec<Scope> {
     let widen = |scope| match scope {
         Scope::Environment(tenant) | Scope::Resource { tenant, .. } => Scope::Project {
             workspace: tenant.workspace,
@@ -49,7 +49,7 @@ impl Administration {
         self.store.setup_progress(now).await.map_err(storage)
     }
 
-    /// The projects in which the caller has any grant, each with the environments it reaches. Needs
+    /// The projects in which the caller has any grant, each with the environments in use that it reaches. Needs
     /// no permission of its own, because it shows only where the caller's grants are.
     pub async fn projects(
         &self,
@@ -61,12 +61,8 @@ impl Administration {
         let projects = self.store.projects(&scopes, after, limit).await?;
         let grants = caller.visible();
         let with_environments = projects.into_iter().map(|project| {
-            let environments = [
-                Environment::Development,
-                Environment::Staging,
-                Environment::Production,
-            ];
-            let reachable = environments.into_iter().filter(|environment| {
+            let environments = project.environments.iter().copied();
+            let reachable = environments.filter(|environment| {
                 let inner = Scope::Environment(TenantScope {
                     workspace: project.workspace,
                     project: project.id,

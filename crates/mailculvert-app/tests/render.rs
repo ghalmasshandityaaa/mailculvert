@@ -163,9 +163,26 @@ async fn render(message: &Message, size: usize) -> Vec<u8> {
     lines.push(&bytes).and_then(|()| lines.finish()).unwrap();
     // The same rules as for a message that a client wrote.
     let mut scanner = HeaderScanner::new(1024 * 1024, 100);
-    scanner.push(&bytes).unwrap();
     let expected = format!("<{}>", message_id(id(), &message.from.address));
-    assert_eq!(scanner.finish(), Ok(Some(expected)));
+    match scanner.push(&bytes).and_then(|()| scanner.finish()) {
+        Ok(scan) => {
+            assert_eq!(scan.message_id(), Some(expected.as_str()));
+            let authors = scan.authors().as_slice();
+            assert!(authors.contains(&message.from.address));
+        }
+        // Acceptance refuses such a mailbox for the same reason.
+        Err(fault) => {
+            let name = message.from.name.as_ref().map_or("", |name| name.as_str());
+            let address = message.from.address.as_str();
+            let is_odd =
+                |c: char| c.is_control() || "@\u{ff20}\u{fe6b}\u{202d}\u{202e}".contains(c);
+            let is_encoded = [name, address].concat().contains("=?");
+            assert!(
+                name.contains(is_odd) || address.starts_with('"') || is_encoded,
+                "{fault:?}"
+            );
+        }
+    }
     bytes
 }
 

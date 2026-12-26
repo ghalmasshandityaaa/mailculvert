@@ -22,7 +22,7 @@ use mailculvert_smtp::server::{
 use mailculvert_spool::Spool;
 use mailculvert_store::Store;
 
-pub type Dispatch = Dispatcher<Store, Spool, ProviderRegistry>;
+pub type Dispatch = Dispatcher<Store, Spool, Arc<ProviderRegistry>>;
 
 pub struct SignIn(pub CredentialAccess);
 
@@ -100,6 +100,7 @@ impl SubmissionSink for Sink {
             request_id: RequestId::new(self.clock.now(), random),
             external_request_id: None,
             smtp_session_id: Some(session.id),
+            client: Some(session.client),
             sender,
             recipients: Vec::new(),
             class: class_of(&identity.classes).ok_or(ErrorCode::PermissionDenied)?,
@@ -119,7 +120,7 @@ impl SubmissionSink for Sink {
 
 enum Stage {
     Envelope(Box<(Submitter, Envelope)>),
-    Body(Box<Draft<Store, Spool, ProviderRegistry>>),
+    Body(Box<Draft<Store, Spool, Arc<ProviderRegistry>>>),
     /// The body could not be started.
     Failed,
 }
@@ -172,7 +173,7 @@ impl Transaction for Submission {
         };
         // An unconfirmed message gets a temporary error: a client has no key to repeat it safely, and a
         // possible duplicate is better than a lost message.
-        let submitted = draft.finish(body.message_id).await;
+        let submitted = draft.finish(body.scan).await;
         match submitted.map_err(SubmitError::error)? {
             Submitted::Created {
                 message, delivery, ..

@@ -7,7 +7,7 @@ mod tests;
 
 use std::{
     io,
-    net::{IpAddr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -131,7 +131,15 @@ impl Network for SystemNetwork {
 pub struct Egress {
     network: Arc<dyn Network>,
     allowed: Arc<[(Host, u16)]>,
+    allows_container_role: bool,
 }
+
+/// Where a container on ECS and on EKS gets the credentials of its own role, on port 80. The address with those
+/// of the machine is not among them.
+const CONTAINER_ROLE: [Ipv4Addr; 2] = [
+    Ipv4Addr::new(169, 254, 170, 2),
+    Ipv4Addr::new(169, 254, 170, 23),
+];
 
 impl Egress {
     /// Allows no internal destination. Reads the resolver configuration of the system from disk,
@@ -148,6 +156,7 @@ impl Egress {
         Self {
             network,
             allowed: Arc::new([]),
+            allows_container_role: false,
         }
     }
 
@@ -160,7 +169,17 @@ impl Egress {
         Ok(Self {
             network: Arc::clone(&self.network),
             allowed: allowed.into(),
+            allows_container_role: self.allows_container_role,
         })
+    }
+
+    /// The same policy, which also leads to the credentials of the container's own role. Only for a request that
+    /// this gateway makes for itself, and only when an instance administrator has approved the role.
+    pub fn allowing_container_role(&self) -> Self {
+        Self {
+            allows_container_role: true,
+            ..self.clone()
+        }
     }
 
     /// Asks the resolver, for diagnostics. Nothing is connected to what it answers.
@@ -186,6 +205,13 @@ impl Egress {
     /// that one.
     pub async fn check(&self, to: Destination<'_>) -> Result<Vec<SocketAddr>, EgressError> {
         let host = parse_host(to.host)?;
+        if let Host::Ipv4(address) = &host
+            && self.allows_container_role
+            && to.port == 80
+            && CONTAINER_ROLE.contains(address)
+        {
+            return Ok(vec![SocketAddr::new((*address).into(), to.port)]);
+        }
         let is_allowed = self
             .allowed
             .iter()

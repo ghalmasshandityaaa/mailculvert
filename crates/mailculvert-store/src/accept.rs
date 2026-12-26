@@ -3,14 +3,17 @@
 
 use std::fmt::Display;
 
-use mailculvert_app::ports::{
-    AcceptRequest, Accepted, ClaimedJob, JobRecipient, Lease, StoreError, SubmissionStore,
+use mailculvert_app::{
+    admin::allows_source,
+    ports::{
+        AcceptRequest, Accepted, ClaimedJob, JobRecipient, Lease, StoreError, SubmissionStore,
+    },
 };
 use mailculvert_crypto::{FieldContext, Tenant};
 use mailculvert_domain::{
     id::{AccountId, CredentialId, MessageId, RecipientId, SourceId, SubmissionId, UserId},
     state::{JobLifecycle, MessageState, RecipientLifecycle, RecipientState},
-    submission::{EnvelopeSender, Origin, TenantScope},
+    submission::{EnvelopeSender, MessageClass, Origin, TenantScope},
     time::Timestamp,
 };
 
@@ -19,10 +22,13 @@ use crate::{
     cipher::address_mac,
     db::{End, transact},
     dialect::{Arg, Tx, args, marks},
+    dispatch::sender_allowed,
     error::Fault,
     hex,
-    journal::{Journal, ReplyCodes},
-    sha256, signed,
+    journal::{Journal, Subject},
+    recipients::{self, Change},
+    role, sha256, signed,
+    tenancy::takes_mail,
 };
 
 /// Computed before the transaction, which on SQLite blocks every other writer.
@@ -40,6 +46,8 @@ pub(crate) enum Outcome {
     Conflict,
     /// Nobody is left to send it to.
     Suppressed,
+    Closed,
+    NotAllowed,
 }
 
 /// The parts of [`Origin`] that have their own columns.
@@ -73,6 +81,10 @@ pub(crate) fn origin_columns(origin: &Origin) -> OriginColumns {
             ingress: "test",
             user: Some(*user),
             account: Some(*account),
+            ..OriginColumns::default()
+        },
+        Origin::Alert { .. } => OriginColumns {
+            ingress: "alert",
             ..OriginColumns::default()
         },
     }
@@ -167,6 +179,8 @@ impl SubmissionStore for Store {
             },
             Outcome::Conflict => Accepted::Conflict,
             Outcome::Suppressed => Accepted::Suppressed,
+            Outcome::Closed => Accepted::Closed,
+            Outcome::NotAllowed => Accepted::NotAllowed,
             Outcome::Created { suppressed } => {
                 let leased = request.lease.is_some();
                 Accepted::Created {
@@ -251,25 +265,45 @@ impl Store {
         let tenant = parts.tenant;
         let now = parts.received_at;
         let origin = origin_columns(&parts.origin);
-        self.check_epoch(tx).await?;
+        role::takes_mail(tx).await?;
 
-        let key = parts.idempotency_key.as_ref();
-        let key = key.map(|key| hex(&sha256(key.as_str().as_bytes())));
-        if let Some(key) = &key
-            && let Some(outcome) = earlier_submission(tx, request, origin.ingress, key).await?
-        {
-            return Ok(End::Rollback(outcome));
-        }
         let position = match &parts.origin {
             Origin::Connector { source, position } => {
                 Some((*source, hex(&sha256(position.as_str().as_bytes()))))
             }
             _ => None,
         };
+        // Before the key: a redelivery stays what it was, also when the key means something else by now.
         if let Some((source, position)) = &position
             && let Some(outcome) = earlier_receipt(tx, *source, position).await?
         {
             return Ok(End::Rollback(outcome));
+        }
+        let key = parts.idempotency_key.as_ref();
+        let key = key.map(|key| hex(&sha256(key.as_str().as_bytes())));
+        if let Some(key) = &key
+            && let Some(outcome) = earlier_submission(tx, request, origin.ingress, key).await?
+        {
+            // The key is forgotten after a day, and the source may deliver this position again after that.
+            if let (Outcome::Existing(submission, _), Some((source, position))) =
+                (&outcome, &position)
+            {
+                add_receipt(tx, *source, position, *submission, now).await?;
+                return Ok(End::Commit(outcome));
+            }
+            return Ok(End::Rollback(outcome));
+        }
+        // Whoever signed in before the project was archived may still be connected.
+        if takes_mail(tx, tenant).await? != Some(true) {
+            return match &parts.origin {
+                // The connector stops in a moment. A refusal would make it throw the message away.
+                Origin::Connector { .. } => Err(StoreError::Paused.into()),
+                _ => Ok(End::Rollback(Outcome::Closed)),
+            };
+        }
+        // Neither does a session end when its credential is revoked.
+        if !credential_allows(tx, request).await? {
+            return Ok(End::Rollback(Outcome::NotAllowed));
         }
         let suppressed = suppressed_now(tx, request, sealed, now).await?;
         if suppressed.len() == request.recipient_ids.len() {
@@ -299,14 +333,7 @@ impl Store {
             )?;
         }
         if let Some((source, position)) = &position {
-            contended(
-                tx.execute(
-                    "INSERT INTO source_receipts (source_id, position_sha256, submission_id, outcome, received_at)
-                     VALUES (?, ?, ?, 'accepted', ?)",
-                    &args![*source, position, request.submission_id, now],
-                )
-                .await,
-            )?;
+            add_receipt(tx, *source, position, request.submission_id, now).await?;
         }
 
         let payload = &request.payload;
@@ -346,23 +373,45 @@ impl Store {
         sealed: &Sealed,
         suppressed: &[RecipientId],
     ) -> Result<(), Fault> {
+        let parts = request.submission.parts();
+        let now = parts.received_at;
+        let subject = Subject {
+            message: request.message_id,
+            tenant: parts.tenant,
+            class: parts.class,
+            ingress: origin_columns(&parts.origin).ingress.into(),
+            ready_at: parts.send_at.map_or(now, |at| at.max(now)),
+        };
         self.insert_recipients(tx, request, sealed, suppressed)
             .await?;
-        self.insert_job(tx, request).await?;
-        let parts = request.submission.parts();
+        self.insert_job(tx, request, subject.ready_at).await?;
+        let source = match &parts.origin {
+            Origin::Connector { source, .. } => {
+                let sql = "SELECT name FROM sources WHERE id = ?";
+                let row = tx.row(sql, &args![*source]).await?;
+                let name = row.as_ref().map(|row| row.text("name")).transpose()?;
+                Some((*source, name.map(str::to_owned)))
+            }
+            _ => None,
+        };
         let mut journal = Journal::new(request.message_id);
         journal.accepted(
-            origin_columns(&parts.origin).ingress,
+            &subject,
+            source,
             request.recipient_ids.len(),
             request.payload.plain_size,
             request.parent_message_id,
+            now,
         );
-        for id in suppressed {
-            let change = (first_state(false), first_state(true));
-            let codes = ReplyCodes::default();
-            journal.recipient(*id, None, change, Some("suppressed"), &codes);
+        if !suppressed.is_empty() {
+            let left: Vec<_> = suppressed
+                .iter()
+                .map(|id| (*id, first_state(false)))
+                .collect();
+            let change = Change::new(&left, first_state(true), Some("suppressed"));
+            recipients::change(tx, &mut journal, &subject, change, now).await?;
         }
-        journal.write(tx, &mut self.ids(parts.received_at)).await
+        journal.write(tx, &mut self.ids(now)).await
     }
 
     async fn insert_recipients(
@@ -375,8 +424,8 @@ impl Store {
         let parts = request.submission.parts();
         let now = parts.received_at;
         let ids = request.recipient_ids.iter();
-        let states: Vec<_> = ids.map(|id| first_state(suppressed.contains(id))).collect();
-        let state = MessageState::derive(states.iter().copied());
+        let states = ids.map(|id| first_state(suppressed.contains(id)));
+        let state = MessageState::derive(states);
         let state = state.ok_or(Fault::corrupt("recipients"))?;
         let sender_domain = match &parts.sender {
             EnvelopeSender::Null => "",
@@ -414,8 +463,7 @@ impl Store {
             .iter()
             .zip(addresses)
             .zip(0_i64..)
-            .zip(states)
-            .map(|(((id, (address, (sealed, hash))), position), state)| {
+            .map(|((id, (address, (sealed, hash))), position)| {
                 args![
                     *id,
                     request.message_id,
@@ -423,24 +471,27 @@ impl Store {
                     sealed,
                     hash,
                     address.domain(),
-                    state.as_str(),
-                    (state == RecipientState::Suppressed).then_some("suppressed"),
+                    first_state(false).as_str(),
                     now
                 ]
             })
             .collect();
         tx.insert(
-            "recipients (id, message_id, position, address_enc, address_mac, domain, state, reason, updated_at)",
+            "recipients (id, message_id, position, address_enc, address_mac, domain, state, updated_at)",
             &rows,
         )
         .await
     }
 
-    async fn insert_job(&self, tx: &mut Tx, request: &AcceptRequest) -> Result<(), Fault> {
+    async fn insert_job(
+        &self,
+        tx: &mut Tx,
+        request: &AcceptRequest,
+        ready_at: Timestamp,
+    ) -> Result<(), Fault> {
         let parts = request.submission.parts();
         let now = parts.received_at;
-        let run_at = parts.send_at.map_or(now, |at| at.max(now));
-        let mut job = if run_at > now {
+        let mut job = if ready_at > now {
             JobLifecycle::scheduled()
         } else {
             JobLifecycle::queued()
@@ -449,9 +500,9 @@ impl Store {
             job = job.claim()?;
         }
         tx.execute(
-            "INSERT INTO jobs (id, message_id, workspace_id, project_id, environment, lane, class, state, run_at,
-               expires_at, attempt_count, fence, lease_owner, lease_expires_at, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
+            "INSERT INTO jobs (id, message_id, workspace_id, project_id, environment, lane, class, state, ready_at,
+               run_at, expires_at, attempt_count, fence, lease_owner, lease_expires_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
             &args![
                 request.job_id,
                 request.message_id,
@@ -461,7 +512,8 @@ impl Store {
                 lane(parts.tenant),
                 parts.class.as_str(),
                 job.state().as_str(),
-                run_at,
+                ready_at,
+                ready_at,
                 request.submission.expires_at(),
                 i64::from(request.lease.is_some()),
                 request.lease.map(|lease| lease.owner),
@@ -475,8 +527,45 @@ impl Store {
     }
 }
 
+/// Whether a credential still allows what it allowed when it was checked. For SMTP that can be hours ago.
+async fn credential_allows(tx: &mut Tx, request: &AcceptRequest) -> Result<bool, Fault> {
+    let parts = request.submission.parts();
+    let (Origin::Smtp { credential } | Origin::Rest { credential }) = &parts.origin else {
+        return Ok(true);
+    };
+    if !sender_allowed(tx, &request.submission, parts.received_at).await? {
+        return Ok(false);
+    }
+    let sql = "SELECT allowed_classes, allowed_networks FROM credentials WHERE id = ?";
+    let row = tx.row(sql, &args![*credential]).await?;
+    let row = row.ok_or(Fault::NotFound)?;
+    let classes: Vec<MessageClass> = row.json("allowed_classes")?;
+    let networks: Vec<_> = row.json("allowed_networks")?;
+    let is_near = match request.client {
+        Some(client) => allows_source(&networks, client),
+        None => networks.is_empty(),
+    };
+    Ok(is_near && classes.contains(&parts.class))
+}
+
+async fn add_receipt(
+    tx: &mut Tx,
+    source: SourceId,
+    position: &str,
+    submission: SubmissionId,
+    now: Timestamp,
+) -> Result<(), Fault> {
+    let sql = "INSERT INTO source_receipts (source_id, position_sha256, submission_id, outcome, received_at)
+               VALUES (?, ?, ?, 'accepted', ?)";
+    contended(
+        tx.execute(sql, &args![source, position, submission, now])
+            .await,
+    )?;
+    Ok(())
+}
+
 /// A concurrent request inserted the same key first. The next run finds and compares it.
-fn contended(result: Result<u64, Fault>) -> Result<u64, Fault> {
+pub(crate) fn contended<T>(result: Result<T, Fault>) -> Result<T, Fault> {
     result.map_err(|fault| match fault {
         Fault::Duplicate(source) => Fault::Contention(source),
         other => other,

@@ -5,11 +5,32 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 [test-groups]
 # Each of these runs a database or a broker, and together they would need too much memory.
 connector-containers = { max-threads = 3 }
+store-containers = { max-threads = 2 }
 
 [[profile.default.overrides]]
 filter = 'package(mailculvert-connectors) and test(containers::)'
 test-group = "connector-containers"
 
 [[profile.default.overrides]]
+filter = 'package(mailculvert-connectors) and test(/^(jetstream|mqtt|nats)::/)'
+test-group = "connector-containers"
+
+[[profile.default.overrides]]
 filter = 'package(mailculvert-connectors) and test(ten_thousand)'
+slow-timeout = { period = "120s", terminate-after = 5 }
+
+# Members of a group that die are missed only after 10 seconds.
+[[profile.default.overrides]]
+filter = 'package(mailculvert-connectors) and test(kafka::containers::)'
+slow-timeout = { period = "120s", terminate-after = 5 }
+
+# Every case one after the other: MySQL took 13 minutes on a busy machine.
+[[profile.default.overrides]]
+filter = 'package(mailculvert-store) and test(containers::)'
+test-group = "store-containers"
+slow-timeout = { period = "120s", terminate-after = 10 }
+
+# Kills a process at each of several hundred steps.
+[[profile.default.overrides]]
+filter = 'package(mailculvert-store) and test(killed_at_every_step)'
 slow-timeout = { period = "120s", terminate-after = 5 }

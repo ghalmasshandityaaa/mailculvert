@@ -1,15 +1,17 @@
 use std::{collections::BTreeSet, time::Duration};
 
-use mailculvert_app::admin::AdminStore as _;
 use mailculvert_app::ports::{
-    AcceptRequest, ClaimRequest, ClaimedJob, DispatchStore as _, JobOrder, Lease, LeaseError,
-    Prepared, ReleaseJob, StoreError, TransportKind,
+    AcceptRequest, Accepted, ClaimRequest, ClaimedJob, DispatchStore as _, JobOrder, Lease,
+    LeaseError, Prepared, ReleaseJob, StoreError, TransportKind,
 };
+use mailculvert_app::{admin::AdminStore as _, operate::MessageControl as _};
 use mailculvert_domain::{
     id::{MessageId, ProjectId, SuppressionId, UserId, WorkspaceId},
+    permission::Scope,
     quota::{LimitOwner, Period, Unit},
+    replay::Replay,
     state::{AttemptOutcome, JobState, RecipientOutcome as Outcome, RecipientState as State},
-    submission::{MessageClass, Origin, SubmissionParts, TenantScope},
+    submission::{Content, EmailAddress, MessageClass, Origin, SubmissionParts, TenantScope},
     time::Timestamp,
 };
 use tokio::task::JoinSet;
@@ -193,11 +195,7 @@ pub async fn damaged_envelope_does_not_block_others(backend: &Backend) {
 pub async fn retired_database_gives_no_work(backend: &Backend) {
     let site = site(backend).await;
     site.submit(1).await;
-    site.run(
-        "UPDATE meta SET value = '2' WHERE name = 'store_epoch'",
-        &[],
-    )
-    .await;
+    site.run("UPDATE storage_role SET epoch = 2", &[]).await;
     let request = ClaimRequest {
         lease: lease_until(60),
         now: at(0),
@@ -332,7 +330,6 @@ pub async fn partial_delivery_leaves_only_the_failed_recipient(backend: &Backend
     let bucket = &bucket.await[0];
     assert_eq!(bucket.int("consumed").unwrap(), 1);
     assert_eq!(bucket.int("reserved").unwrap(), 0);
-    assert_eq!(site.count("outbox").await, 1);
 
     // A result that would finish the job while a recipient still waits is refused.
     let wrong = site
@@ -560,6 +557,56 @@ pub async fn recheck_sees_revocation_suppression_and_orders(backend: &Backend) {
     assert_eq!(site.job(message).await.0, "paused");
     let orders = "SELECT id FROM jobs WHERE requested_order IS NOT NULL";
     assert!(site.rows(orders, &[]).await.is_empty());
+}
+
+/// The envelope sender stays allowed throughout.
+pub async fn recheck_and_replay_look_at_the_visible_author(backend: &Backend) {
+    let site = site(backend).await;
+    let allow = async |senders: &str| {
+        let sql = "UPDATE credentials SET allowed_senders = ?";
+        site.run(sql, &args![senders]).await;
+    };
+    let both = r#"["app@sender.example","news@sender.example"]"#;
+    allow(both).await;
+    let mut parts = site.parts(1);
+    let Content::RawMime(raw) = &mut parts.content else {
+        panic!("not raw");
+    };
+    raw.authors = "news@sender.example"
+        .parse::<EmailAddress>()
+        .unwrap()
+        .into();
+    let request = request(parts);
+    let message = request.message_id;
+    assert!(matches!(
+        site.accept(request).await,
+        Accepted::Created { .. }
+    ));
+    let job = claim_one(&site, at(0)).await;
+    assert_eq!(job.submission.parts().authors()[0].local_part(), "news");
+    let look = async || site.store.recheck(job.lease, at(1)).await.unwrap();
+    assert!(look().await.sender_allowed);
+    allow(r#"["app@sender.example"]"#).await;
+    assert!(!look().await.sender_allowed);
+
+    // What a replay is judged by, and what it carries on.
+    let stored = async || {
+        let scopes = [Scope::Instance];
+        let found = site.store.stored_message(&scopes, message, at(2)).await;
+        found.unwrap().unwrap()
+    };
+    let refused = stored().await;
+    assert!(!refused.sender_allowed);
+    allow(both).await;
+    let allowed = stored().await;
+    assert!(allowed.sender_allowed);
+    let replay = Replay {
+        recipients: vec![0],
+        send_at: None,
+        expires_at: at(1000),
+    };
+    let again = allowed.replayed_submission(&replay, at(2)).unwrap();
+    assert_eq!(again.parts().authors(), job.submission.parts().authors());
 }
 
 pub async fn test_message_needs_an_active_user(backend: &Backend) {

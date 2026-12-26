@@ -1,10 +1,10 @@
-//! The timeline of a message, and events for other stores.
+//! The timeline of a message, and the events for the metrics store. `mailculvert-metrics` defines the latter.
 //!
 //! Kinds and their detail:
 //!
 //! | Kind | Detail |
 //! |---|---|
-//! | `accepted` | `ingress`, `recipients`, `size`, `replay_of` for a replay |
+//! | `accepted` | `ingress`, `recipients`, `size`, `replay_of` for a replay, `source` and `source_name` for a connector |
 //! | `job_state` | `from`, `to`, `reason`, `fence` |
 //! | `attempt_prepared` | `account`, `ordinal`, `recipients`: they are `sending` from here on |
 //! | `attempt_committing` | |
@@ -16,18 +16,27 @@
 //!
 //! A detail holds codes, numbers and identifiers. Text from a provider or a client never gets in.
 
+use std::borrow::Cow;
+
 use mailculvert_app::ports::Entropy;
 use mailculvert_domain::{
-    id::{AttemptId, EventId, MessageId, OutboxId, RecipientId, ReservationId},
+    id::{
+        AccountId, AttemptId, EventId, MessageId, OutboxId, RecipientId, ReservationId, SourceId,
+        SuppressionId,
+    },
     state::{JobState, RecipientState},
+    submission::{MessageClass, TenantScope},
     time::Timestamp,
 };
 use serde_json::{Value, json};
 
 use crate::{
-    dialect::{Arg, Tx, args},
+    dialect::{Arg, Row, Tx, args},
     error::Fault,
+    recipients::Change,
 };
+
+pub(crate) const METRICS: &str = "metrics";
 
 /// New identifiers for one transaction. They sort in the order they were made: the 12 bits after the
 /// time hold a counter, as RFC 9562 section 6.2 allows, and 62 random bits follow.
@@ -55,8 +64,16 @@ impl<'a> Ids<'a> {
         tail
     }
 
-    pub fn adjustment(&mut self) -> EventId {
+    pub fn event(&mut self) -> EventId {
         EventId::new(self.now, self.tail())
+    }
+
+    pub fn outbox(&mut self) -> OutboxId {
+        OutboxId::new(self.now, self.tail())
+    }
+
+    pub fn suppression(&mut self) -> SuppressionId {
+        SuppressionId::new(self.now, self.tail())
     }
 
     pub fn reservation(&mut self) -> ReservationId {
@@ -72,11 +89,49 @@ struct Event {
     detail: Value,
 }
 
+/// What metric events say about the message they belong to.
+#[derive(Clone, Debug)]
+pub(crate) struct Subject {
+    pub message: MessageId,
+    pub tenant: TenantScope,
+    pub class: MessageClass,
+    pub ingress: Cow<'static, str>,
+    /// The later one of acceptance and the requested send time.
+    pub ready_at: Timestamp,
+}
+
+/// The account of an attempt, as metric events name it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Through {
+    pub account: AccountId,
+    pub provider: String,
+    /// Whether the account would have reported a delivery at the time of the attempt.
+    pub reports_delivery: bool,
+}
+
+impl Through {
+    /// `row` has the columns `account_id`, `provider` and `reports_delivery`.
+    pub fn read(row: &Row) -> Result<Self, Fault> {
+        Ok(Self {
+            account: row.parse("account_id")?,
+            provider: row.text("provider")?.to_owned(),
+            reports_delivery: row.flag("reports_delivery")?,
+        })
+    }
+}
+
 /// Collects what a transaction did to a message and writes it with one statement.
 pub(crate) struct Journal {
     message: MessageId,
     events: Vec<Event>,
-    metrics: Vec<Value>,
+    metrics: Vec<Metric>,
+}
+
+struct Metric {
+    message: MessageId,
+    /// Without the number of recipients.
+    body: Value,
+    recipients: usize,
 }
 
 /// What the provider said about a result, without its text.
@@ -102,16 +157,25 @@ impl Journal {
 
     pub fn accepted(
         &mut self,
-        ingress: &str,
+        subject: &Subject,
+        source: Option<(SourceId, Option<String>)>,
         recipients: usize,
         size: u64,
         replay_of: Option<MessageId>,
+        now: Timestamp,
     ) {
-        let mut detail = json!({ "ingress": ingress, "recipients": recipients, "size": size });
+        let mut detail =
+            json!({ "ingress": subject.ingress, "recipients": recipients, "size": size });
         if let Some(original) = replay_of {
             detail["replay_of"] = json!(original);
         }
+        if let Some((source, name)) = source {
+            detail["source"] = json!(source);
+            detail["source_name"] = json!(name);
+        }
         self.push(None, None, "accepted", detail);
+        let detail = json!({ "replay": replay_of.is_some(), "at": now });
+        self.metric("message_accepted", subject, None, detail, recipients);
     }
 
     pub fn job(&mut self, from: JobState, to: JobState, reason: Option<&str>, fence: i64) {
@@ -128,24 +192,69 @@ impl Journal {
         self.push(None, Some(attempt), kind, detail);
     }
 
-    pub fn recipient(
-        &mut self,
-        recipient: RecipientId,
-        attempt: Option<AttemptId>,
-        (from, to): (RecipientState, RecipientState),
-        reason: Option<&str>,
-        codes: &ReplyCodes,
-    ) {
-        let detail = json!({
-            "from": from, "to": to, "reason": reason,
-            "smtp_code": codes.smtp, "enhanced_code": codes.enhanced,
-        });
-        self.push(Some(recipient), attempt, "recipient_state", detail);
+    /// For [`crate::recipients::change`] alone.
+    pub fn recipients(&mut self, subject: &Subject, change: &Change<'_>, now: Timestamp) {
+        let none = ReplyCodes::default();
+        let codes = change.codes.unwrap_or(&none);
+        let mut moved = 0;
+        self.message = subject.message;
+        for (id, from) in change.recipients {
+            if *from == change.to {
+                continue;
+            }
+            moved += 1;
+            // `attempt_prepared` says it for all of them.
+            if change.to == RecipientState::Sending {
+                continue;
+            }
+            let detail = json!({
+                "from": from, "to": change.to, "reason": change.reason,
+                "smtp_code": codes.smtp, "enhanced_code": codes.enhanced,
+            });
+            self.push(Some(*id), change.attempt, "recipient_state", detail);
+        }
+        if moved > 0 {
+            let accepted = change.accepted.filter(|_| change.to.is_accepted());
+            let detail = json!({
+                "state": change.to,
+                "at": accepted.map_or(now, |accepted| accepted.at),
+                "ready_at": subject.ready_at,
+                "occurred_at": change.occurred_at,
+            });
+            let through = accepted.map(|accepted| &accepted.through);
+            self.metric("recipients_changed", subject, through, detail, moved);
+        }
     }
 
-    /// An event for the metrics store.
-    pub fn metric(&mut self, body: Value) {
-        self.metrics.push(body);
+    /// An event for the metrics store. Equal ones of one message become one, with the recipients of all.
+    pub fn metric(
+        &mut self,
+        kind: &'static str,
+        subject: &Subject,
+        through: Option<&Through>,
+        mut detail: Value,
+        recipients: usize,
+    ) {
+        detail["kind"] = json!(kind);
+        detail["workspace"] = json!(subject.tenant.workspace);
+        detail["project"] = json!(subject.tenant.project);
+        detail["environment"] = json!(subject.tenant.environment);
+        detail["class"] = json!(subject.class);
+        detail["ingress"] = json!(subject.ingress);
+        if let Some(through) = through {
+            detail["account"] = json!(through.account);
+            detail["provider"] = json!(through.provider);
+            detail["reports_delivery"] = json!(through.reports_delivery);
+        }
+        let mut known = self.metrics.iter_mut();
+        match known.find(|known| known.message == subject.message && known.body == detail) {
+            Some(known) => known.recipients += recipients,
+            None => self.metrics.push(Metric {
+                message: subject.message,
+                body: detail,
+                recipients,
+            }),
+        }
     }
 
     fn push(
@@ -171,7 +280,7 @@ impl Journal {
             .iter()
             .map(|event| {
                 args![
-                    EventId::new(now, ids.tail()),
+                    ids.event(),
                     event.message,
                     event.recipient,
                     event.attempt,
@@ -188,14 +297,10 @@ impl Journal {
         .await?;
         let metrics: Vec<[Arg<'_>; 4]> = self
             .metrics
-            .iter()
-            .map(|body| {
-                args![
-                    OutboxId::new(now, ids.tail()),
-                    "metrics",
-                    body.to_string(),
-                    now
-                ]
+            .into_iter()
+            .map(|mut metric| {
+                metric.body["recipients"] = json!(metric.recipients);
+                args![ids.outbox(), METRICS, metric.body.to_string(), now]
             })
             .collect();
         tx.insert("outbox (id, topic, body, created_at)", &metrics)

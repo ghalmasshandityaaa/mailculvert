@@ -16,6 +16,7 @@ use mailculvert_app::{
         NewCredential,
     },
     identity::{Actor, AuditEntry, FirstAdministratorRows, LoginEvent, NewSession, NewUser},
+    operate::{NewSuppressions, Reason, SuppressionStore as _},
     ports::{
         AcceptRequest, Accepted, ClaimRequest, ClaimedJob, DispatchStore as _, Entropy, Lease,
         LeaseRequest, PrepareAttempt, Prepared, RecipientSettlement, SealedPayload, SettleAttempt,
@@ -50,7 +51,7 @@ pub const CHARGING: ChargingRule = ChargingRule {
     failed: Charge::Free,
 };
 
-pub fn at(seconds: i64) -> Timestamp {
+pub const fn at(seconds: i64) -> Timestamp {
     Timestamp::from_micros(NOW.as_micros() + seconds * 1_000_000)
 }
 
@@ -247,6 +248,18 @@ impl Backend {
 }
 
 impl Database<'_> {
+    /// For [`super::custody::connect`].
+    pub fn url(&self) -> String {
+        let name = &self.name;
+        match self.backend {
+            Backend::Sqlite(directory) => {
+                format!("sqlite://{}", directory.path().join(name).display())
+            }
+            #[cfg(feature = "containers")]
+            Backend::Postgres { url, .. } | Backend::MySql { url, .. } => format!("{url}/{name}"),
+        }
+    }
+
     pub async fn connect(&self) -> Db {
         let name = &self.name;
         match self.backend {
@@ -335,12 +348,13 @@ pub fn new_credential(tenant: TenantScope) -> NewCredential {
             name: "credential".to_owned(),
             lookup: format!("lookup-{id}"),
             allowed_senders: vec!["@sender.example".parse().unwrap()],
-            allowed_classes: vec![MessageClass::Transactional],
+            allowed_classes: MessageClass::ALL.to_vec(),
             allowed_networks: vec!["192.0.2.0/24".parse().unwrap()],
             delivery_mode: DeliveryMode::Durable,
             created_at: NOW,
             expires_at: Some(at(1_000_000)),
             revoked_at: None,
+            previous_expires_at: None,
         },
         verifier: [7; 32],
         created_by: Principal::User(new_id!(UserId)),
@@ -507,9 +521,12 @@ impl Site {
             send_at: None,
             expires_at: None,
             idempotency_key: None,
-            content: Content::RawMime(BodyRef {
-                sha256: [1; 32],
-                size: 900,
+            content: Content::RawMime(RawContent {
+                body: BodyRef {
+                    sha256: [1; 32],
+                    size: 900,
+                },
+                authors: "app@sender.example".parse::<EmailAddress>().unwrap().into(),
             }),
         }
     }
@@ -579,7 +596,7 @@ impl Site {
         recipients: &[RecipientId],
         now: Timestamp,
     ) -> Result<(AttemptId, Prepared), mailculvert_app::ports::LeaseError> {
-        let attempt = new_id!(AttemptId);
+        let attempt = AttemptId::new(now, random());
         let decision = self.decision(account);
         let prepared = self
             .store
@@ -595,6 +612,7 @@ impl Site {
                     bytes: 900,
                 },
                 charging: CHARGING,
+                reports_delivery: true,
                 now,
             })
             .await?;
@@ -681,6 +699,12 @@ impl Site {
             ("quota_reservations", "id state", "amount consumed"),
             ("message_events", "id kind detail", "at"),
             ("outbox", "id body", "created_at"),
+            (
+                "recipient_events",
+                "id provider_event_id recipient_id kind",
+                "waiting_until",
+            ),
+            ("suppressions", "id project_key reason", "expires_at"),
         ];
         let mut dump = Vec::new();
         for (table, texts, numbers) in tables {
@@ -736,6 +760,34 @@ impl Site {
             row.int("run_at").unwrap(),
             row.int("attempt_count").unwrap(),
         )
+    }
+
+    /// The address of a stored recipient.
+    pub async fn address(&self, recipient: RecipientId) -> EmailAddress {
+        let sql =
+            "SELECT m.id AS message_id, m.workspace_id, m.project_id, m.envelope_enc, r.position
+                   FROM recipients r JOIN messages m ON m.id = r.message_id WHERE r.id = ?";
+        let row = &self.rows(sql, &args![recipient]).await[0];
+        let message = row.parse("message_id").unwrap();
+        let submission = self.store.open_envelope(row, message).unwrap();
+        let position = usize::try_from(row.int("position").unwrap()).unwrap();
+        submission.parts().recipients.as_slice()[position].clone()
+    }
+
+    /// For the project of the site.
+    pub async fn suppress(&self, address: &EmailAddress) {
+        let new = NewSuppressions {
+            workspace: self.tenant.workspace,
+            project: Some(self.tenant.project),
+            addresses: vec![(new_id!(SuppressionId), address.clone())],
+            reason: Reason::parse("test").unwrap(),
+            expires_at: None,
+            now: NOW,
+        };
+        let added = self
+            .store
+            .add_suppressions(new, entry("suppression.create"));
+        assert_eq!(added.await.unwrap().len(), 1);
     }
 
     pub async fn recipient_states(&self, message: MessageId) -> Vec<RecipientState> {
@@ -835,6 +887,7 @@ pub fn request(parts: SubmissionParts) -> AcceptRequest {
         external_request_id: None,
         external_message_id: Some("<1@client.example>".to_owned()),
         smtp_session_id: Some(new_id!(SmtpSessionId)),
+        client: Some([192, 0, 2, 1].into()),
         parent_message_id: None,
         submission: parts.try_into().unwrap(),
         payload: SealedPayload {
@@ -861,7 +914,7 @@ pub fn new_first_administrator(n: u8) -> FirstAdministratorRows {
             id: user,
             email: format!("admin{n}@example.com"),
             display_name: named("Admin"),
-            password_hash: "hash".to_owned(),
+            password_hash: Some("hash".to_owned()),
         },
         grant: new_id!(GrantId),
         workspace: (new_id!(WorkspaceId), named("Default")),
@@ -875,6 +928,7 @@ pub fn new_first_administrator(n: u8) -> FirstAdministratorRows {
             expires_at: at(3600),
             source: [192, 0, 2, 1].into(),
             user_agent: "test".to_owned(),
+            second_factor: false,
         },
         login: LoginEvent {
             id: new_id!(EventId),

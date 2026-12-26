@@ -111,11 +111,13 @@ fn account(event: &TimelineEvent) -> &str {
 }
 
 fn tell_acceptance(event: &TimelineEvent) -> String {
-    let way = match code(event, "ingress") {
-        Some("smtp") => " over SMTP",
-        Some("rest") => " over the REST API",
-        Some("connector") => " from a connector",
-        Some("test") => " as a test message",
+    let way = match (code(event, "ingress"), code(event, "source_name")) {
+        (Some("smtp"), _) => " over SMTP",
+        (Some("rest"), _) => " over the REST API",
+        (Some("connector"), Some(name)) => &format!(" from the source {name}"),
+        (Some("connector"), None) => " from a connector",
+        (Some("test"), _) => " as a test message",
+        (Some("alert"), _) => " as an alert of the gateway",
         _ => "",
     };
     match code(event, "replay_of") {

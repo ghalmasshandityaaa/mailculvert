@@ -33,6 +33,17 @@ pub trait Harness: Sync {
 
     /// Ends every connection of the gateway from the side of the server.
     fn disconnect(&self) -> BoxFuture<'_, ()>;
+
+    /// An acknowledgement settles everything before it as well, so messages that were finished behind an
+    /// unfinished one are delivered again.
+    fn settles_in_order(&self) -> bool {
+        false
+    }
+
+    /// Whether a count of failed deliveries outlives the gateway. MQTT has nowhere to keep one.
+    fn counts_deliveries(&self) -> bool {
+        true
+    }
 }
 
 /// A valid message. The name also makes its recipient.

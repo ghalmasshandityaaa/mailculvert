@@ -16,7 +16,7 @@ use mailculvert_app::ports::{
 };
 use mailculvert_domain::{
     id::{AttemptId, MessageId},
-    submission::{BodyRef, Content, EmailAddress, EnvelopeSender},
+    submission::{BodyRef, Content, EmailAddress, EnvelopeSender, RawContent},
 };
 use mailculvert_smtp::{
     BoxStream,
@@ -345,9 +345,12 @@ pub async fn send(
         attempt: AttemptId::new(NOW, [1; 10]),
         sender: &EnvelopeSender::Mailbox("a@example.com".parse().unwrap()),
         recipients: &recipients,
-        content: &Content::RawMime(BodyRef {
-            sha256: [0; 32],
-            size: body.plain_size(),
+        content: &Content::RawMime(RawContent {
+            body: BodyRef {
+                sha256: [0; 32],
+                size: body.plain_size(),
+            },
+            authors: "a@example.com".parse::<EmailAddress>().unwrap().into(),
         }),
         body,
         idempotency_key: None,

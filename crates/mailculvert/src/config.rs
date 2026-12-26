@@ -7,6 +7,7 @@ use std::{
     net::SocketAddr,
     num::{NonZeroU16, NonZeroUsize},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use config::{ConfigError, File, FileFormat};
@@ -14,6 +15,7 @@ use ipnet::IpNet;
 use mailculvert_crypto::Secret;
 use mailculvert_domain::submission::DomainName;
 use serde::Deserialize;
+use url::Url;
 
 use crate::Fatal;
 
@@ -32,6 +34,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("smtp_listen", "0.0.0.0:2525"),
     ("smtps_listen", "0.0.0.0:4650"),
     ("public_host", LOCAL_NAME),
+    ("public_url", "http://localhost:8080"),
     ("public_smtp_port", "2525"),
     ("public_smtps_port", "4650"),
     ("disk_reserve_mb", "512"),
@@ -49,12 +52,25 @@ Keys of the TOML file. Each can also be given as a variable, such as MAILCULVERT
   smtp_listen         0.0.0.0:2525     SMTP with STARTTLS
   smtps_listen        0.0.0.0:4650     SMTP with TLS from the start
   public_host         localhost        full name of this gateway, also in its certificate
+  public_url          http://localhost:8080
+                                       address of the dashboard in the browser; passkeys and
+                                       invitations belong to it, and need a name, not an IP address
   public_smtp_port    2525             ports that applications connect to
   public_smtps_port   4650
   tls_certificate     generated        PEM file, read again when it changes
   tls_private_key                      PEM file
-  database_url        SQLite           postgres:// or mysql://
+  database_url        SQLite           postgres:// or mysql://. The certificate of the server must be
+                                       valid for its name, except on this machine. For an authority of
+                                       your own add sslrootcert=FILE (PostgreSQL) or ssl-ca=FILE (MySQL).
+                                       To do without the check, write sslmode=require or
+                                       ssl-mode=REQUIRED
   database_url_file                    file that holds the URL
+  backup_dir          data_dir/backups where backups are written; use another disk if you can
+  metrics_database_url                 the same for the metrics; leave it out for
+                                       a file in data_dir. A move in the dashboard goes before it
+  metrics_database_url_file            file that holds the URL
+  accept_migration                     schema version that an upgrade may bring PostgreSQL or MySQL to,
+                                       once you have a backup
   disk_reserve_mb     512              refuse mail below this free space; 0 turns it off
   workers             32               messages that are routed at the same time
   trusted_proxies     none             networks whose X-Forwarded-* headers are believed
@@ -88,12 +104,17 @@ struct Keys {
     smtp_listen: SocketAddr,
     smtps_listen: SocketAddr,
     public_host: DomainName,
+    public_url: String,
     public_smtp_port: NonZeroU16,
     public_smtps_port: NonZeroU16,
     tls_certificate: Option<PathBuf>,
     tls_private_key: Option<PathBuf>,
     database_url: Option<String>,
     database_url_file: Option<PathBuf>,
+    metrics_database_url: Option<String>,
+    metrics_database_url_file: Option<PathBuf>,
+    backup_dir: Option<PathBuf>,
+    accept_migration: Option<i64>,
     disk_reserve_mb: u32,
     workers: NonZeroUsize,
     #[serde(default)]
@@ -123,11 +144,18 @@ pub struct Config {
     pub smtp_listen: SocketAddr,
     pub smtps_listen: SocketAddr,
     pub public_host: DomainName,
+    /// Where people open the dashboard. Has no path.
+    pub public_url: Url,
     pub public_smtp_port: u16,
     pub public_smtps_port: u16,
     /// `None` for a generated certificate.
     pub certificate: Option<CertificateFiles>,
     pub database: Database,
+    /// Where metrics are, unless they are a file in the data directory.
+    pub metrics_database: Option<Arc<Secret<String>>>,
+    pub backup_dir: PathBuf,
+    /// The schema version that a server database may be changed to.
+    pub accept_migration: Option<i64>,
     pub disk_reserve_bytes: u64,
     pub workers: usize,
     pub trusted_proxies: Vec<IpNet>,
@@ -176,17 +204,24 @@ impl Config {
             (Some(_), None) => return Err(invalid("tls_private_key", "is missing")),
             (None, Some(_)) => return Err(invalid("tls_certificate", "is missing")),
         };
-        let url = match (keys.database_url, keys.database_url_file) {
-            (Some(_), Some(_)) => {
-                return Err(invalid(
-                    "database_url_file",
-                    "cannot be used with database_url",
-                ));
-            }
-            (Some(url), None) => Some(url),
-            (None, Some(path)) => Some(read_secret("database_url_file", &path)?),
-            (None, None) => None,
+        let url = secret_or_file(
+            ("database_url", "database_url_file"),
+            keys.database_url,
+            keys.database_url_file,
+        )?;
+        let metrics = secret_or_file(
+            ("metrics_database_url", "metrics_database_url_file"),
+            keys.metrics_database_url,
+            keys.metrics_database_url_file,
+        )?;
+        let is_server = |url: &String| {
+            let schemes = ["postgres://", "postgresql://", "mysql://"];
+            schemes.iter().any(|scheme| url.starts_with(scheme))
         };
+        if metrics.as_ref().is_some_and(|url| !is_server(url)) {
+            let problem = "must start with postgres:// or mysql://; leave it out for SQLite";
+            return Err(invalid("metrics_database_url", problem));
+        }
         let database = match url {
             None => Database::Sqlite,
             Some(url) if url.starts_with("postgres://") || url.starts_with("postgresql://") => {
@@ -209,6 +244,24 @@ impl Config {
         if keys.data_dir == keys.key_dir {
             return Err(invalid("key_dir", "must not be the data directory"));
         }
+        let backup_dir = keys
+            .backup_dir
+            .unwrap_or_else(|| keys.data_dir.join("backups"));
+        if !backup_dir.is_absolute() {
+            return Err(invalid("backup_dir", "must be an absolute path"));
+        }
+        if backup_dir.starts_with(&keys.key_dir) {
+            return Err(invalid("backup_dir", "must not be in the key directory"));
+        }
+        let public_url = Url::parse(&keys.public_url).ok().filter(|url| {
+            let is_web = matches!(url.scheme(), "http" | "https") && url.has_host();
+            // Anything but the origin would be lost: every link has a path of its own.
+            is_web && url.as_str() == format!("{}/", url.origin().ascii_serialization())
+        });
+        let public_url = public_url.ok_or_else(|| {
+            let problem = "must be an address without a path, such as https://mail.example.com";
+            invalid("public_url", problem)
+        })?;
         Ok(Self {
             data_dir: keys.data_dir,
             key_dir: keys.key_dir,
@@ -216,10 +269,14 @@ impl Config {
             smtp_listen: keys.smtp_listen,
             smtps_listen: keys.smtps_listen,
             public_host: keys.public_host,
+            public_url,
             public_smtp_port: keys.public_smtp_port.get(),
             public_smtps_port: keys.public_smtps_port.get(),
             certificate,
             database,
+            metrics_database: metrics.map(|url| Arc::new(Secret::new(url))),
+            backup_dir,
+            accept_migration: keys.accept_migration,
             disk_reserve_bytes: u64::from(keys.disk_reserve_mb) * 1024 * 1024,
             workers: keys.workers.get(),
             trusted_proxies: keys.trusted_proxies,
@@ -231,6 +288,18 @@ impl Config {
 
 fn invalid(key: &str, problem: &str) -> Fatal {
     Fatal::new(format!("the configuration is not valid: {key} {problem}"))
+}
+
+fn secret_or_file(
+    (key, file_key): (&str, &str),
+    value: Option<String>,
+    file: Option<PathBuf>,
+) -> Result<Option<String>, Fatal> {
+    match (value, file) {
+        (Some(_), Some(_)) => Err(invalid(file_key, &format!("cannot be used with {key}"))),
+        (value, None) => Ok(value),
+        (None, Some(path)) => read_secret(file_key, &path).map(Some),
+    }
 }
 
 fn read_secret(key: &str, path: &Path) -> Result<String, Fatal> {
@@ -282,6 +351,24 @@ mod tests {
     fn read(file: Option<&Path>, variables: &[(&str, &str)]) -> Result<Config, String> {
         let variables = variables.iter().map(|(k, v)| ((*k).into(), (*v).into()));
         Config::read(file, variables).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn the_public_url_is_an_origin() {
+        let read = |url| read(None, &[("MAILCULVERT_PUBLIC_URL", url)]);
+        for good in ["https://mail.example.com", "http://localhost:8080/"] {
+            assert!(read(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "mail.example.com",
+            "ftp://mail.example.com",
+            "https://mail.example.com/app",
+            "https://mail.example.com/?a=b",
+            "https://ann:pw@mail.example.com",
+        ] {
+            let error = read(bad).err().unwrap();
+            assert!(error.contains("public_url"), "{bad}: {error}");
+        }
     }
 
     #[test]
@@ -342,6 +429,11 @@ mod tests {
                 "MAILCULVERT_DATABASE_URL",
                 "oracle://u:hunter2@h",
                 "database_url",
+            ),
+            (
+                "MAILCULVERT_METRICS_DATABASE_URL",
+                "sqlite:hunter2.db",
+                "metrics_database_url",
             ),
             (
                 "MAILCULVERT_DATABASE_URL_FILE",

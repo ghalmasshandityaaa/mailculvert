@@ -305,7 +305,7 @@ async fn size_is_limited_as_declared_and_as_sent() {
     let mut client = fixture.signed_in().await;
     assert!(client.ask("EHLO app", 250).await.contains("SIZE 100\r\n"));
     client.ask("MAIL FROM:<a@example.com> SIZE=101", 552).await;
-    let exact = format!("From: a\r\n\r\n{}\r\n", "x".repeat(100 - 13));
+    let exact = format!("From: a@example.com\r\n\r\n{}\r\n", "x".repeat(100 - 25));
     for (content, code) in [(exact.clone(), 250), (format!("{exact}\r\n"), 552)] {
         // A false declaration does not help.
         client.ask("MAIL FROM:<a@example.com> SIZE=100", 250).await;
@@ -369,7 +369,7 @@ async fn the_body_arrives_unchanged_behind_one_received_header() {
     assert_eq!(message.body, expected);
     let summary = message.summary.as_ref().unwrap();
     assert_eq!(summary.size, expected.len() as u64);
-    assert_eq!(summary.message_id.as_deref(), Some("<id@example.com>"));
+    assert_eq!(summary.scan.message_id(), Some("<id@example.com>"));
     assert!(summary.has_eight_bit);
     assert!(
         message
@@ -562,6 +562,75 @@ async fn an_idle_or_trickling_client_is_cut_off() {
     }
     client.expect(421).await;
     assert_eq!(started.elapsed().as_secs(), 300);
+}
+
+/// Neither harmless commands nor a restart of the session buy more time.
+#[tokio::test(start_paused = true)]
+async fn a_session_must_sign_in_in_time() {
+    let fixture = fixture_with(|config, _| config.sign_in_timeout = Duration::from_secs(20));
+    let started = Instant::now();
+    let mut client = fixture.plain().await;
+    client.ask("EHLO app", 250).await;
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        client.ask("NOOP", 250).await;
+    }
+    client.ask("STARTTLS", 220).await;
+    let session = client.session.take();
+    let mut client = Client::new(fixture.handshake(client.stream).await, session);
+    loop {
+        client.send("EHLO app\r\n").await;
+        let reply = client.reply().await.unwrap();
+        if reply.starts_with("421") {
+            break;
+        }
+        assert!(started.elapsed() <= Duration::from_secs(20), "{reply}");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    client.expect_closed().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(23),
+        "{:?}",
+        started.elapsed()
+    );
+
+    // In the middle of a sign-in, and without a single byte.
+    let started = Instant::now();
+    let mut client = fixture.tls().await;
+    client.ask("EHLO app", 250).await;
+    client.ask("AUTH LOGIN", 334).await;
+    client.expect(421).await;
+    assert_eq!(started.elapsed().as_secs(), 20);
+
+    // Who has signed in keeps the usual time.
+    let mut client = fixture.signed_in().await;
+    tokio::time::sleep(Duration::from_secs(100)).await;
+    client.ask("NOOP", 250).await;
+}
+
+/// A client that never stops sending is never waited for, so waiting must not be what ends it.
+#[tokio::test]
+async fn a_flood_of_commands_does_not_outlast_the_time_to_sign_in() {
+    let fixture = fixture_with(|config, _| config.sign_in_timeout = Duration::from_millis(300));
+    let mut client = fixture.plain().await;
+    let session = client.session.take().unwrap();
+    let (mut read, mut write) = tokio::io::split(client.stream);
+    let batch = "NOOP\r\n".repeat(1000);
+    let flood = tokio::spawn(async move {
+        while tokio::io::AsyncWriteExt::write_all(&mut write, batch.as_bytes())
+            .await
+            .is_ok()
+        {}
+    });
+    let drain = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut read, &mut tokio::io::sink()).await;
+    });
+    tokio::time::timeout(Duration::from_secs(10), session)
+        .await
+        .unwrap()
+        .unwrap();
+    drain.await.unwrap();
+    flood.await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

@@ -3,7 +3,8 @@
 use mailculvert_crypto::Secret;
 use serde_json::{Map, Value};
 
-use super::{outbox, rabbitmq};
+use super::{jetstream, mqtt, nats, webhook};
+use super::{kafka, outbox, rabbitmq, redis, sqs};
 use crate::{admin::SecretSettings, identity::FieldError};
 
 const MAX_TEXT: usize = 255;
@@ -58,6 +59,13 @@ pub struct SourceForm {
 /// One line per kind, in the order the dashboard shows them.
 pub const SOURCES: &[SourceForm] = &[
     rabbitmq::FORM,
+    nats::FORM,
+    jetstream::FORM,
+    mqtt::FORM,
+    webhook::FORM,
+    kafka::FORM,
+    redis::FORM,
+    sqs::FORM,
     outbox::POSTGRES,
     outbox::MYSQL,
     outbox::SQLITE,
@@ -179,6 +187,17 @@ impl SourceForm {
         }
     }
 
+    /// Says when a source with these settings loses messages. `None` if it keeps them.
+    pub fn loss_warning(&self, settings: &Map<String, Value>) -> Option<&'static str> {
+        match self.kind {
+            "nats" => Some(nats::LOSS),
+            "mqtt" if matches!(self.read(settings, "qos"), Ok(Some(qos)) if qos == "0") => {
+                Some(mqtt::LOSS)
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn place(&self, settings: &Map<String, Value>) -> Vec<Option<String>> {
         let value = |name: &&str| self.read(settings, name).ok().flatten();
         self.place
@@ -187,16 +206,13 @@ impl SourceForm {
             .collect()
     }
 
-    /// Checks the settings and the secrets that were given. The errors never repeat a value or an unknown
-    /// name, because a secret may have been put into the wrong place.
+    /// The errors never repeat a value or an unknown name, because a secret may have been put into the wrong place.
     pub(super) fn check(
         &self,
         settings: &Map<String, Value>,
-        mut secrets: Vec<(String, Secret<String>)>,
         errors: &mut Vec<FieldError>,
-    ) -> (Map<String, Value>, SecretSettings) {
+    ) -> Map<String, Value> {
         let mut checked = Map::new();
-        let mut kept = SecretSettings::new();
         for field in self.fields.iter().filter(|field| !field.secret) {
             let path = format!("settings.{}", field.name);
             match settings.get(field.name) {
@@ -206,19 +222,6 @@ impl SourceForm {
                 Some(_) => errors.push(FieldError::new(path, "invalid", field.expectation())),
                 None if field.required => errors.push(missing(path)),
                 None => {}
-            }
-        }
-        for field in self.fields.iter().filter(|field| field.secret) {
-            let Some(at) = secrets.iter().position(|(name, _)| name == field.name) else {
-                continue;
-            };
-            let secret = secrets.swap_remove(at).1;
-            let text = secret.expose();
-            if text.is_empty() || text.len() > MAX_SECRET || text.contains(char::is_control) {
-                let path = format!("secrets.{}", field.name);
-                errors.push(FieldError::new(path, "invalid", "This is not valid."));
-            } else {
-                kept.push((field.name, secret));
             }
         }
         let mut taken = Vec::with_capacity(self.distinct.len());
@@ -249,14 +252,37 @@ impl SourceForm {
                 "There is a setting that this kind of source does not have. Secrets go into secrets.",
             ));
         }
-        if !secrets.is_empty() {
-            errors.push(FieldError::new(
-                "secrets",
-                "unknown_field",
-                "There is a secret that this kind of source does not have.",
-            ));
+        checked
+    }
+
+    /// Those that are valid, in the order of the form.
+    pub(super) fn check_secrets(
+        &self,
+        mut secrets: Vec<(String, Secret<String>)>,
+        errors: &mut Vec<FieldError>,
+    ) -> SecretSettings {
+        let mut valid = SecretSettings::new();
+        for field in self.fields.iter().filter(|field| field.secret) {
+            let Some(at) = secrets.iter().position(|(name, _)| name == field.name) else {
+                continue;
+            };
+            let secret = secrets.swap_remove(at).1;
+            let text = secret.expose();
+            if text.is_empty() || text.len() > MAX_SECRET || text.contains(char::is_control) {
+                let path = format!("secrets.{}", field.name);
+                errors.push(FieldError::new(path, "invalid", "This is not valid."));
+            } else {
+                valid.push((field.name, secret));
+            }
         }
-        (checked, kept)
+        valid
+    }
+
+    /// The name as the form has it, if this is one of its secrets.
+    pub(super) fn secret_name(&self, name: &str) -> Option<&'static str> {
+        let mut fields = self.fields.iter();
+        let field = fields.find(|field| field.secret && field.name == name);
+        field.map(|field| field.name)
     }
 
     pub(super) fn require_secrets(&self, given: &[String], errors: &mut Vec<FieldError>) {

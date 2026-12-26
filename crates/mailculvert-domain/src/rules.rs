@@ -74,9 +74,14 @@ impl SenderPattern {
         let EnvelopeSender::Mailbox(sender) = sender else {
             return false;
         };
+        self.matches_address(sender)
+    }
+
+    /// Ignores ASCII case like [`SenderPattern::matches`].
+    pub fn matches_address(&self, address: &EmailAddress) -> bool {
         match self {
-            Self::Address(address) => address.as_str().eq_ignore_ascii_case(sender.as_str()),
-            Self::Domain(domain) => domain.as_str() == sender.domain(),
+            Self::Address(own) => own.as_str().eq_ignore_ascii_case(address.as_str()),
+            Self::Domain(domain) => domain.as_str() == address.domain(),
         }
     }
 }

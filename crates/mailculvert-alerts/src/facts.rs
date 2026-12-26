@@ -28,6 +28,7 @@ pub enum Subject {
     Storage,
     AuditChain,
     Metrics,
+    Backup,
 }
 
 impl Subject {
@@ -43,7 +44,8 @@ impl Subject {
             | Self::Disk
             | Self::Storage
             | Self::AuditChain
-            | Self::Metrics => Permission::MetricsRead,
+            | Self::Metrics
+            | Self::Backup => Permission::MetricsRead,
         }
     }
 }
@@ -186,6 +188,14 @@ pub struct BudgetFact {
     pub budget: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct BackupFact {
+    /// The latest attempt failed.
+    pub failed: bool,
+    /// There is a schedule, and the last good backup is older than it allows.
+    pub overdue: bool,
+}
+
 /// A subject that is missing from a list that is there counts as healthy.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
@@ -205,4 +215,5 @@ pub struct Snapshot {
     /// The end of the newest complete interval in the metrics store.
     pub metrics_until: Option<Timestamp>,
     pub budgets: Option<Vec<BudgetFact>>,
+    pub backup: Option<BackupFact>,
 }

@@ -3,6 +3,7 @@
 use std::{error::Error, num::NonZeroU32};
 
 use mailculvert_app::{
+    header::{HeaderScanner, Scan},
     ports::{AccountRecord, TransportKind},
     submit::{Envelope, Submitter},
 };
@@ -10,8 +11,8 @@ use mailculvert_domain::{
     id::{AccountId, CredentialId, LimitId, PolicyId, PoolId, ProjectId, RequestId, WorkspaceId},
     quota::{Limit, LimitOwner, Period, Provider, Unit},
     routing::{
-        AccountKind, AttemptLimits, Fallback, Member, Policy, PolicyDraft, Pool, Sampling,
-        Strategy, Target,
+        AccountIdentity, AccountKind, AttemptLimits, Fallback, Member, Policy, PolicyDraft, Pool,
+        Sampling, Strategy, Target,
     },
     rules::{Action, Name},
     state::{AccountState, AttemptOutcome},
@@ -43,6 +44,14 @@ pub fn pool_id(n: u8) -> PoolId {
     PoolId::new(START, [n; 10])
 }
 
+/// `example.com`, for everybody who may use the account.
+pub fn identity() -> Fallible<AccountIdentity> {
+    Ok(AccountIdentity {
+        pattern: "@example.com".parse()?,
+        workspaces: None,
+    })
+}
+
 /// An enabled account for everybody, sending for `example.com`.
 pub fn account(n: u8, max_concurrency: u32) -> Fallible<AccountRecord> {
     Ok(AccountRecord {
@@ -53,8 +62,9 @@ pub fn account(n: u8, max_concurrency: u32) -> Fallible<AccountRecord> {
         state: AccountState::Enabled,
         version: 1,
         workspaces: None,
-        senders: vec!["@example.com".parse()?],
+        senders: vec![identity()?],
         max_concurrency,
+        takes_events: false,
         limits: Vec::new(),
         cost: None,
         free_allowance: 0,
@@ -129,12 +139,21 @@ pub fn submitter(tenant: TenantScope) -> Fallible<Submitter> {
     })
 }
 
+/// The header of a message from this address. The bodies of most tests are no complete messages.
+pub fn scan(from: &str) -> Fallible<Scan> {
+    let mut header = HeaderScanner::new(1000, 1);
+    let scanned = header.push(format!("From: {from}\r\n\r\n").as_bytes());
+    let scanned = scanned.and_then(|()| header.finish());
+    Ok(scanned.map_err(|fault| format!("{fault:?}"))?)
+}
+
 pub fn envelope(class: MessageClass, recipients: &[&str]) -> Fallible<Envelope> {
     let recipients: Result<Vec<EmailAddress>, _> = recipients.iter().map(|r| r.parse()).collect();
     Ok(Envelope {
         request_id: RequestId::new(START, [1; 10]),
         external_request_id: None,
         smtp_session_id: None,
+        client: None,
         sender: EnvelopeSender::Mailbox("app@example.com".parse()?),
         recipients: recipients?,
         class,

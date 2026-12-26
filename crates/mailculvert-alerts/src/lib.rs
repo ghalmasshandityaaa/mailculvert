@@ -26,8 +26,9 @@ pub use channel::{
 };
 pub use config::{Channel, Concern, Configuration, Member, RoleChoice, SendingServer, Target};
 pub use facts::{
-    About, AccountFact, BudgetFact, ConnectorFact, CredentialFact, DeadLetterFact, DiskFact,
-    FailureFact, QueueFact, QuotaFact, RouteFact, Snapshot, Subject, UnknownFact, View, Viewer,
+    About, AccountFact, BackupFact, BudgetFact, ConnectorFact, CredentialFact, DeadLetterFact,
+    DiskFact, FailureFact, QueueFact, QuotaFact, RouteFact, Snapshot, Subject, UnknownFact, View,
+    Viewer,
 };
 pub use incident::{EventKind, Incident, IncidentEvent, IncidentState};
 pub use maintenance::{Maintenance, Schedule};

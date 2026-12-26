@@ -14,8 +14,8 @@ use mail_builder::headers::{
 use mailculvert_domain::{
     id::MessageId,
     submission::{
-        BodyRef, Content, DomainName, EmailAddress, HeaderMailbox, Origin, StructuredBody,
-        StructuredContent, SubmissionParts,
+        BodyRef, Content, DomainName, EmailAddress, HeaderMailbox, Origin, RawContent,
+        StructuredBody, StructuredContent, SubmissionParts,
     },
 };
 
@@ -45,7 +45,7 @@ pub(crate) fn header(
     let date = Date::new(parts.received_at.as_micros().div_euclid(1_000_000)).to_rfc822();
     let with = match parts.origin {
         Origin::Rest { .. } | Origin::Test { .. } => "with HTTP ",
-        Origin::Smtp { .. } | Origin::Connector { .. } => "",
+        Origin::Smtp { .. } | Origin::Connector { .. } | Origin::Alert { .. } => "",
     };
     let id = message_id(message, &content.from.address);
     let mut out = format!(
@@ -528,9 +528,12 @@ impl Rendering {
                 end: end.into(),
             }),
             size,
-            content: Content::RawMime(BodyRef {
-                sha256,
-                size: stored_size,
+            content: Content::RawMime(RawContent {
+                body: BodyRef {
+                    sha256,
+                    size: stored_size,
+                },
+                authors: content.from.address.clone().into(),
             }),
         })
     }

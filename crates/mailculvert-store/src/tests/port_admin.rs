@@ -398,6 +398,10 @@ pub async fn a_test_message_never_reaches_a_capture_account_in_production(backen
         .session(1, BuiltinRole::SuperAdmin, Scope::Instance)
         .await;
     let account = world.tested(&owner, Scope::Instance, mailpit()).await;
+    // Both workspaces may use the account, and the first one its sender.
+    let users = format!(r#"["{}"]"#, fixture::tenant(1).workspace);
+    let give = "UPDATE account_senders SET workspaces = ? WHERE account_id = ?";
+    exec(&world.store, give, &args![users, account.id]).await;
     let send = async |n, environment, from: &str| {
         let tenant = TenantScope {
             environment,
@@ -422,8 +426,9 @@ pub async fn a_test_message_never_reaches_a_capture_account_in_production(backen
     assert!(send(1, Environment::Development, good).await.is_ok());
     let refused = send(1, Environment::Production, good).await;
     assert_eq!(paths(refused.unwrap_err()), ["environment"]);
-    let refused = send(1, Environment::Staging, "test@example.org").await;
-    assert_eq!(paths(refused.unwrap_err()), ["from"]);
+    let unknown = send(1, Environment::Staging, "test@example.org").await;
+    assert_eq!(send(2, Environment::Staging, good).await, unknown);
+    assert_eq!(paths(unknown.unwrap_err()), ["from"]);
 }
 
 pub async fn everybody_sees_only_projects_with_a_grant(backend: &Backend) {

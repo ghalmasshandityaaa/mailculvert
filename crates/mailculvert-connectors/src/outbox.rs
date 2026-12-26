@@ -40,7 +40,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     connectors::{Shared, step},
-    message::max_source_size,
     settings::{Server, Settings, TLS_FAILED},
     source::{Arrival, Client, Outcome, Payload, Receipt, Refusal, Session, SourceError},
 };
@@ -116,14 +115,13 @@ pub(crate) fn client(source: &StoredSource, shared: &Shared) -> Outcome<Box<dyn 
         (place, identity)
     };
     identity.push(names.table.clone());
-    let max_size = source.record.max_size.min(shared.config.max_size);
     Ok(Box::new(Outbox {
         place,
         names,
         identity,
         poll: Duration::from_secs(settings.number("poll_seconds")?),
         claim: Duration::from_secs(settings.number("claim_seconds")?),
-        max_payload: i64::try_from(max_source_size(max_size)).unwrap_or(i64::MAX),
+        max_payload: i64::try_from(shared.limit(&source.record)).unwrap_or(i64::MAX),
     }))
 }
 

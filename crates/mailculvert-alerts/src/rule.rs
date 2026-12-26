@@ -81,6 +81,8 @@ pub enum Condition {
     BudgetReached {
         percent: u16,
     },
+    /// The latest backup failed, or a scheduled one is overdue.
+    BackupTrouble,
 }
 
 /// A [`Condition`] without its thresholds.
@@ -102,6 +104,7 @@ pub enum ConditionKind {
     AuditChainBroken,
     MetricsGap,
     BudgetReached,
+    BackupTrouble,
 }
 
 impl ConditionKind {
@@ -122,6 +125,7 @@ impl ConditionKind {
             Self::AuditChainBroken => "The audit trail does not verify",
             Self::MetricsGap => "Metrics are missing",
             Self::BudgetReached => "A budget is reached",
+            Self::BackupTrouble => "Backups are missing",
         }
     }
 
@@ -130,7 +134,10 @@ impl ConditionKind {
     pub const fn affects_delivery(self) -> bool {
         !matches!(
             self,
-            Self::ConnectorTrouble | Self::AuditChainBroken | Self::MetricsGap
+            Self::ConnectorTrouble
+                | Self::AuditChainBroken
+                | Self::MetricsGap
+                | Self::BackupTrouble
         )
     }
 }
@@ -202,6 +209,7 @@ impl Condition {
             Self::AuditChainBroken => ConditionKind::AuditChainBroken,
             Self::MetricsGap { .. } => ConditionKind::MetricsGap,
             Self::BudgetReached { .. } => ConditionKind::BudgetReached,
+            Self::BackupTrouble => ConditionKind::BackupTrouble,
         }
     }
 
@@ -229,7 +237,8 @@ impl Condition {
             | Self::DiskReserveNear { .. }
             | Self::StorageUnavailable
             | Self::CredentialTrouble { .. }
-            | Self::AuditChainBroken => true,
+            | Self::AuditChainBroken
+            | Self::BackupTrouble => true,
         }
     }
 
@@ -396,6 +405,16 @@ impl Condition {
                     reached.then(|| format!("{} % spent", share(f.spent, f.budget, 100)))
                 },
             ),
+            Self::BackupTrouble => {
+                let backup = facts.backup?;
+                let detail = if backup.failed {
+                    "the latest one failed"
+                } else {
+                    "the last good one is older than the schedule allows"
+                };
+                let holds = backup.failed || backup.overdue;
+                Some(single(holds, Subject::Backup, "Backups", detail.to_owned()))
+            }
         }
     }
 }
@@ -559,6 +578,13 @@ pub fn default_rules() -> Vec<Rule> {
             Condition::BudgetReached { percent: 100 },
             0,
             HOUR,
+        ),
+        (
+            "Backup missing",
+            Warning,
+            Condition::BackupTrouble,
+            0,
+            5 * MINUTE,
         ),
     ];
     let rules = list.into_iter().zip(1..).filter_map(|(rule, n)| {

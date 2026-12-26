@@ -834,6 +834,7 @@ mod tests {
         api: Arc<Server>,
         clock: Arc<TestClock>,
         saved: Arc<StdMutex<Vec<String>>>,
+        registry: ProviderRegistry,
     }
 
     /// An account whose token endpoint gives the answers in order and repeats the last.
@@ -874,6 +875,7 @@ mod tests {
             api,
             clock,
             saved,
+            registry,
         }
     }
 
@@ -990,6 +992,19 @@ mod tests {
             "{}",
             requests[1]
         );
+    }
+
+    /// Such as an account test beside the dispatcher.
+    #[tokio::test]
+    async fn two_transports_of_an_account_share_one_token() {
+        let rotated = r#"{"access_token":"t1","expires_in":3600,"refresh_token":"rotated-2"}"#;
+        let mut gateway = oauth_gateway(&[(200, rotated.to_owned()), issued("t2")], sent).await;
+        assert_eq!(send(&gateway).await, (Outcome::Accepted, 1));
+        let second = gateway.registry.connect(account_id(), 1).await.unwrap();
+        let first = std::mem::replace(&mut gateway.transport, second);
+        assert_eq!(send(&gateway).await, (Outcome::Accepted, 1));
+        assert_eq!(gateway.tokens.requests().len(), 1);
+        drop(first);
     }
 
     /// A key made for this run, as the JSON file of Google holds it, and its public half.

@@ -84,7 +84,9 @@ pub fn header_block(data: &[u8]) {
     };
     let result = scan(cut);
     assert_eq!(result, scan(content.len().max(1)));
-    if let Ok(Some(id)) = result {
+    if let Ok(scan) = &result
+        && let Some(id) = scan.message_id()
+    {
         assert!(
             id.starts_with('<') && id.ends_with('>') && id.bytes().all(|b| b.is_ascii_graphic())
         );
@@ -99,7 +101,7 @@ mod tests {
     fn input() -> impl Strategy<Value = Vec<u8>> {
         let part = prop_oneof![
             4 => select(vec![
-                &b"\r\n"[..], b"\n", b"\r", b".", b" ", b":", b"From: a", b"Message-ID: <a@b>",
+                &b"\r\n"[..], b"\n", b"\r", b".", b" ", b":", b"From: a@b.example", b"Message-ID: <a@b>",
                 b"MAIL FROM:<", b"\"", b"\\", b">", b"SIZE=", b"AUTH PLAIN ", b"EHLO ", b"Received: x",
             ]).prop_map(<[u8]>::to_vec),
             1 => vec(any::<u8>(), 0..40),

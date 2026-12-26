@@ -1061,7 +1061,10 @@ async fn eight_bit_content_goes_only_to_an_account_that_takes_it() {
         .write("Subject: x\r\n\r\ncafé\r\n".as_bytes())
         .await
         .unwrap();
-    draft.finish(None).await.unwrap();
+    draft
+        .finish(fixture::scan("app@example.com").unwrap())
+        .await
+        .unwrap();
     let seven_bit = world.send(TRANSACTIONAL, &[BOB]).await;
     assert_eq!(world.settled(seven_bit).await.state, JobState::Done);
     let other = world
@@ -1098,7 +1101,10 @@ async fn a_test_message_stays_on_its_account() {
             let draft = world.front.submit(submitter, envelope, b"").await;
             let mut draft = draft.ok().unwrap();
             draft.write(common::BODY).await.unwrap();
-            draft.finish(None).await.unwrap();
+            draft
+                .finish(fixture::scan("app@example.com").unwrap())
+                .await
+                .unwrap();
             let message = world.store.jobs()[0].message;
             let job = world.at_rest(message).await;
             let (state, attempts) = if lasting {

@@ -14,6 +14,7 @@ use super::support::{
 };
 use crate::{
     BacklogLimit, Count, Dimension, Measure, Metrics, Note, Outbox as _, Query, Retention, Step,
+    Trouble,
     catalogue::Counter,
     consumer::{Consumer, Progress},
     event::{MetricEvent, Trigger},
@@ -426,6 +427,13 @@ pub async fn an_outage_leaves_a_gap_and_a_bounded_outbox(backend: &Backend) {
         assert_eq!(backlog.events, 31, "30 events and the gap, round {i}");
         assert!(metrics.store().is_none());
     }
+    let gone = |_| -> mailculvert_app::ports::BoxFuture<'static, _> {
+        Box::pin(async { Err(crate::lost()) })
+    };
+    let run = metrics.run(gone, stop.clone());
+    let _ = tokio::time::timeout(Duration::from_millis(500), run).await;
+    let trouble = metrics.trouble().map(|(_, what)| what);
+    assert_eq!(trouble, Some(Trouble::Lost));
 
     is_up.store(true, Ordering::SeqCst);
     clock.set(seconds(start, 7200));
@@ -444,6 +452,7 @@ pub async fn an_outage_leaves_a_gap_and_a_bounded_outbox(backend: &Backend) {
     };
     let store = tokio::time::timeout(Duration::from_secs(60), run);
     let store = store.await.unwrap();
+    assert_eq!(metrics.trouble(), None);
     let ten_minutes = Step::Minutes(10.try_into().unwrap());
     let measure = Measure::Count(Count::AcceptedMessages);
     let range = start..seconds(start, 6000);

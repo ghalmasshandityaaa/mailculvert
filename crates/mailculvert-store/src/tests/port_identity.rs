@@ -7,7 +7,7 @@ use mailculvert_app::ports::Clock as _;
 use mailculvert_crypto::Secret;
 use mailculvert_domain::{
     error::{DomainError, ErrorCode},
-    id::{RequestId, UserId},
+    id::{GrantId, RequestId, RoleId, UserId},
     permission::{BuiltinRole, Permission, Scope},
 };
 use mailculvert_testkit::fixture;
@@ -112,14 +112,17 @@ pub async fn a_code_expires_and_a_new_one_replaces_it(backend: &Backend) {
     assert!(world.setup(&fresh).await.is_ok());
 }
 
+/// Wrong in its last character.
+fn near_miss(code: &str) -> String {
+    let last = if code.ends_with('0') { "1" } else { "0" };
+    code[..code.len() - 1].to_owned() + last
+}
+
 pub async fn five_wrong_attempts_invalidate_a_code(backend: &Backend) {
     let world = world(backend).await;
     let code = world.code().await;
-    let mut guess = code.clone();
-    guess.pop();
-    guess.push(if code.ends_with('0') { '1' } else { '0' });
     for _ in 0..4 {
-        assert_bad_code(world.setup(&guess).await);
+        assert_bad_code(world.setup(&near_miss(&code)).await);
     }
     let four = world.setup(&code).await;
     assert!(four.is_ok(), "four wrong attempts leave the fifth");
@@ -127,7 +130,7 @@ pub async fn five_wrong_attempts_invalidate_a_code(backend: &Backend) {
     let world = self::world(backend).await;
     let code = world.code().await;
     for _ in 0..5 {
-        assert_bad_code(world.setup(&guess).await);
+        assert_bad_code(world.setup(&near_miss(&code)).await);
     }
     assert_bad_code(world.setup(&code).await);
 }
@@ -278,7 +281,11 @@ pub async fn a_verification_lasts_ten_minutes(backend: &Backend) {
         let password = secret(password);
         let identity = &world.identity;
         let session = &signed_in.session;
-        async move { identity.verify(session, password, &visit(1)).await }
+        async move {
+            identity
+                .verify(session, Some(password), None, &visit(1))
+                .await
+        }
     };
     assert!(verify("wrong").await.is_err());
     assert_eq!(recent().await, Err(Refusal::VerificationRequired));
@@ -302,7 +309,11 @@ pub async fn setups_that_race_on_the_store_make_one_administrator(backend: &Back
     let store = &world.store;
     let replaced = store.replace_setup_code(code, entry("setup_code.create"));
     replaced.await.unwrap();
-    let attempts = (0..8).map(|_| store.attempt_setup_code(fixture::START, 5));
+    for _ in 0..8 {
+        let junk = store.attempt_setup_code("another", fixture::START, 5);
+        assert!(junk.await.unwrap().is_none());
+    }
+    let attempts = (0..8).map(|_| store.attempt_setup_code("lookup", fixture::START, 5));
     let attempts = futures_util::future::join_all(attempts).await;
     let allowed = attempts.iter().filter(|a| a.as_ref().unwrap().is_some());
     assert_eq!(
@@ -353,19 +364,27 @@ pub async fn a_session_carries_every_grant(backend: &Backend) {
     world.add("ann@example.com").await;
     let tenant = fixture::tenant(1);
     world.add_project(tenant, "One").await;
+    let role = RoleId::new(fixture::START, [1; 10]);
+    let grant = GrantId::new(fixture::START, [16; 10]);
     exec(
         &world.store,
         "INSERT INTO custom_roles (id, workspace_id, name, permissions, version)
-         VALUES ('rol_x', ?, 'reader', '[\"message.read_sensitive\"]', 1)",
-        &args![tenant.workspace],
+         VALUES (?, ?, 'reader', '[\"message.read_sensitive\"]', 1)",
+        &args![role, tenant.workspace],
     )
     .await;
     let user = UserId::new(fixture::START, [15; 10]);
     exec(
         &world.store,
         "INSERT INTO role_grants (id, principal_kind, principal_id, role, workspace_id, granted_by, created_at,
-           expires_at) VALUES ('grn_x', 'user', ?, 'rol_x', ?, 'console', 0, ?)",
-        &args![user, tenant.workspace, fixture::START.plus(MINUTE)],
+           expires_at) VALUES (?, 'user', ?, ?, ?, 'console', 0, ?)",
+        &args![
+            grant,
+            user,
+            role,
+            tenant.workspace,
+            fixture::START.plus(MINUTE)
+        ],
     )
     .await;
     let signed_in = world.sign_in("ann@example.com", PASSWORD, None, 1).await;

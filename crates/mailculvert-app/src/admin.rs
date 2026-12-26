@@ -21,15 +21,18 @@ use mailculvert_domain::{
         AccountId, AttemptId, CredentialId, EventId, MessageId, PolicyId, ProjectId, RecipientId,
         RequestId, SubmissionId, WorkspaceId,
     },
-    permission::{Principal, Resource, Scope},
+    permission::{Denied, Principal, Resource, Scope},
     quota::Provider,
-    routing::{AccountKind, Cost, Policy},
+    routing::{AccountIdentity, AccountKind, Cost, Policy},
     rules::{Name, Problems, SenderPattern},
     state::{
         AccountState, AttemptOutcome, AttemptPhase, BreakerState, InvalidTransition, MessageState,
         RecipientState,
     },
-    submission::{DeliveryMode, EmailAddress, EnvelopeSender, MessageClass, TenantScope},
+    submission::{
+        DeliveryMode, DomainName, EmailAddress, EnvelopeSender, Environment, MessageClass,
+        TenantScope,
+    },
     time::Timestamp,
 };
 
@@ -39,12 +42,14 @@ use crate::{
     runtime::Providers,
 };
 
-pub(crate) use accounts::parse_name;
 pub use accounts::{ALLOW_INTERNAL, AccountDraft, TestReport};
+pub(crate) use accounts::{default_policy, parse_name, try_account};
 pub use changes::{Change, Changes, Signal, Subject, Subscription};
+pub(crate) use credentials::parse_networks;
 pub use credentials::{CredentialAccess, CredentialDraft, Issued};
 pub use messages::{TestDraft, may_reveal};
 pub use projects::SetupState;
+pub(crate) use projects::projects_around;
 pub use providers::{Field, FieldKind, PROVIDERS, ProviderManifest};
 pub use timeline::TimelineEntry;
 
@@ -63,10 +68,20 @@ pub enum ChangeError {
     Refused(#[from] InvalidTransition),
     #[error("no other account is enabled")]
     LastAccount,
+    #[error("no other project is in use")]
+    LastProject,
     #[error("the policy is not valid: {0}")]
     Policy(Problems),
     #[error("more would be given back than was used")]
     BelowZero,
+    /// Whoever acts lacks a right that the change needs.
+    #[error(transparent)]
+    Denied(#[from] Denied),
+    #[error("no super administrator could sign in any more")]
+    LastAdministrator,
+    /// Something else still depends on it. The text says what.
+    #[error("{0}")]
+    Conflict(&'static str),
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -85,6 +100,10 @@ impl From<ChangeError> for Refusal {
                 "This gives back more than was used.",
             )]),
             ChangeError::LastAccount => Self::LastAccount,
+            ChangeError::LastProject => Self::LastProject,
+            ChangeError::Denied(denied) => ErrorCode::from(denied).into(),
+            ChangeError::LastAdministrator => Self::LastAdministrator,
+            ChangeError::Conflict(reason) => Self::Blocked(reason),
             ChangeError::Store(error) => error.into(),
         }
     }
@@ -106,6 +125,11 @@ pub struct Project {
     pub id: ProjectId,
     pub workspace: WorkspaceId,
     pub name: String,
+    /// Those in use.
+    pub environments: Vec<Environment>,
+    /// Also when its workspace is archived.
+    pub archived_at: Option<Timestamp>,
+    pub version: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +142,54 @@ pub struct AccountSender {
 
 /// Secret settings by field name. The store encrypts them; nothing reads them back but a transport.
 pub type SecretSettings = Vec<(&'static str, Secret<String>)>;
+
+/// Secrets as a client changes them, by field name. `None` removes the one that is stored.
+pub type SecretChanges = Vec<(String, Option<Secret<String>>)>;
+
+/// What becomes of the secrets of something that is edited.
+#[derive(Default)]
+pub struct SortedSecrets {
+    pub new: Vec<(String, Secret<String>)>,
+    /// Names of stored ones that stay.
+    pub kept: Vec<String>,
+    pub errors: Vec<FieldError>,
+}
+
+/// A stored secret stays while the settings do. It never follows them to another server, where whoever changed
+/// them could read it, and it is never dropped without being told to: then it must be entered or removed.
+pub fn sort_secrets(
+    changes: SecretChanges,
+    stored: &[String],
+    settings_are_same: bool,
+    is_known: impl Fn(&str) -> bool,
+) -> SortedSecrets {
+    let mut sorted = SortedSecrets::default();
+    for name in stored {
+        if changes.iter().any(|(named, _)| named == name) {
+            continue;
+        }
+        if settings_are_same {
+            sorted.kept.push(name.clone());
+        } else {
+            sorted.errors.push(FieldError::new(
+                format!("secrets.{name}"),
+                "secret_required",
+                "Enter this again, or remove it: it is stored for the settings so far.",
+            ));
+        }
+    }
+    // The name is not repeated: a secret may have been put there.
+    if !changes.iter().all(|(name, _)| is_known(name)) {
+        sorted.errors.push(FieldError::new(
+            "secrets",
+            "unknown_field",
+            "There is a secret that does not belong to this kind.",
+        ));
+    }
+    let new = changes.into_iter().filter(|(name, _)| is_known(name));
+    sorted.new = new.filter_map(|(name, new)| Some((name, new?))).collect();
+    sorted
+}
 
 #[derive(Debug)]
 pub struct NewAccount {
@@ -148,11 +220,14 @@ pub struct Account {
     pub settings: serde_json::Value,
     /// Names only.
     pub secrets_set: Vec<String>,
-    pub senders: Vec<(SenderPattern, Option<Timestamp>)>,
+    /// Each with when it was verified.
+    pub senders: Vec<(AccountIdentity, Option<Timestamp>)>,
     pub max_concurrency: u32,
     /// Per message or recipient, whichever the provider charges for.
     pub cost: Option<Cost>,
     pub version: i64,
+    /// When its provider last reported something.
+    pub last_event_at: Option<Timestamp>,
 }
 
 impl Account {
@@ -214,6 +289,18 @@ pub struct Credential {
     pub created_at: Timestamp,
     pub expires_at: Option<Timestamp>,
     pub revoked_at: Option<Timestamp>,
+    /// After a rotation: how long the secret before still works.
+    pub previous_expires_at: Option<Timestamp>,
+}
+
+/// A new secret for a credential. Its identifier stays, and with it the limits, routing rules and waiting
+/// messages that name it.
+#[derive(Clone, Debug)]
+pub struct NewSecret {
+    pub lookup: String,
+    pub verifier: [u8; 32],
+    /// The secret so far works until then.
+    pub previous_expires_at: Timestamp,
 }
 
 impl Credential {
@@ -232,11 +319,19 @@ pub struct MessageFilter {
     pub class: Option<MessageClass>,
     /// Messages with an attempt through this account.
     pub account: Option<AccountId>,
+    /// Messages with an attempt that ended like this, through `account` if that is set.
+    pub outcome: Option<AttemptOutcome>,
+    /// That attempt began at or after. Counts only together with `account` or `outcome`.
+    pub attempt_from: Option<Timestamp>,
+    /// That attempt began before. As for `attempt_from`.
+    pub attempt_to: Option<Timestamp>,
+    /// Of a recipient.
+    pub domain: Option<DomainName>,
     /// Accepted at or after.
     pub from: Option<Timestamp>,
     /// Accepted before.
     pub to: Option<Timestamp>,
-    /// A complete message, submission, request or upstream identifier.
+    /// A complete message, submission, request, SMTP session or upstream identifier.
     pub query: Option<String>,
     pub recipient: Option<EmailAddress>,
 }
@@ -349,6 +444,13 @@ pub trait AdminStore: Send + Sync + 'static {
         after: Option<AccountId>,
         limit: u32,
     ) -> Reading<'a, Vec<Account>>;
+    /// The same, with the accounts that the instance shares with a workspace of these scopes.
+    fn available_accounts<'a>(
+        &'a self,
+        scopes: &'a [Scope],
+        after: Option<AccountId>,
+        limit: u32,
+    ) -> Reading<'a, Vec<Account>>;
     fn account<'a>(&'a self, scopes: &'a [Scope], id: AccountId) -> Reading<'a, Option<Account>>;
     /// The account, if mail of this workspace may go through it: its own, or shared with it.
     fn usable_account(&self, workspace: WorkspaceId, id: AccountId)
@@ -392,8 +494,18 @@ pub trait AdminStore: Send + Sync + 'static {
         now: Timestamp,
         audit: AuditEntry,
     ) -> Changing<'_, ()>;
+    /// Fails with `Conflict` for a credential that has expired or is revoked. A secret from an earlier
+    /// rotation stops working at once.
+    fn rotate_credential(
+        &self,
+        scope: Scope,
+        id: CredentialId,
+        secret: NewSecret,
+        audit: AuditEntry,
+    ) -> Changing<'_, Credential>;
     /// By the public half, with the verifier, whatever state the credential is in. `None` when its
-    /// project or workspace is archived. This is what establishes a tenant, so it takes no scope.
+    /// project or workspace is archived. For the secret before a rotation, the credential ends when that
+    /// secret does. This is what establishes a tenant, so it takes no scope.
     fn login<'a>(&'a self, lookup: &'a str) -> Reading<'a, Option<(Credential, Vec<u8>)>>;
 
     /// Newest first.
@@ -461,7 +573,8 @@ impl Administration {
 }
 
 /// Whether a credential may be used from `source`.
-fn allows_source(networks: &[IpNet], source: IpAddr) -> bool {
+/// An empty list allows every address.
+pub fn allows_source(networks: &[IpNet], source: IpAddr) -> bool {
     let source = source.to_canonical();
     networks.is_empty() || networks.iter().any(|network| network.contains(&source))
 }

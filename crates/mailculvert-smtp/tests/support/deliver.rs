@@ -7,7 +7,7 @@ use mailculvert_app::ports::{
 };
 use mailculvert_domain::{
     id::{AttemptId, MessageId},
-    submission::{BodyRef, Content, EmailAddress, EnvelopeSender},
+    submission::{BodyRef, Content, EmailAddress, EnvelopeSender, RawContent},
 };
 use mailculvert_smtp::{
     client::{Login, Security, SmtpAccount, SmtpTransport, UncheckedConnector},
@@ -68,9 +68,12 @@ pub async fn deliver(
     recipients: &[EmailAddress],
     body: &dyn PayloadSource,
 ) -> SendReport {
-    let content = Content::RawMime(BodyRef {
-        sha256: [0; 32],
-        size: body.plain_size(),
+    let content = Content::RawMime(RawContent {
+        body: BodyRef {
+            sha256: [0; 32],
+            size: body.plain_size(),
+        },
+        authors: "a@example.com".parse::<EmailAddress>().unwrap().into(),
     });
     let sender = EnvelopeSender::Mailbox("a@example.com".parse().unwrap());
     let message = OutboundMessage {

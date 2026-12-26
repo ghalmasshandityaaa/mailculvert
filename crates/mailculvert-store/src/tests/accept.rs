@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use mailculvert_app::ports::Accepted;
 use mailculvert_domain::{
-    id::{CredentialId, ProjectId, SourceId, UserId},
+    id::{ProjectId, SourceId, UserId},
     submission::{DeliveryMode, Origin, SubmissionParts, TenantScope},
 };
 use tokio::task::JoinSet;
@@ -69,6 +69,51 @@ pub async fn keys_are_separate_per_project_and_expire(backend: &Backend) {
     let mut late = request(late);
     late.fingerprint = [9; 32];
     assert!(created(first.accept(late).await));
+}
+
+/// A session can be open for hours after its sign-in.
+pub async fn a_credential_that_allows_less_by_now_is_refused(backend: &Backend) {
+    let site = site(backend).await;
+    let submit = async || site.accept(request(site.parts(1))).await;
+    for (change, back) in [
+        (
+            "UPDATE credentials SET revoked_at = 1",
+            "UPDATE credentials SET revoked_at = NULL",
+        ),
+        (
+            "UPDATE credentials SET expires_at = 1",
+            "UPDATE credentials SET expires_at = NULL",
+        ),
+        (
+            r#"UPDATE credentials SET allowed_networks = '["198.51.100.0/24"]'"#,
+            r#"UPDATE credentials SET allowed_networks = '["192.0.2.0/24"]'"#,
+        ),
+        (
+            r#"UPDATE credentials SET allowed_classes = '["otp"]'"#,
+            r#"UPDATE credentials SET allowed_classes = '["transactional"]'"#,
+        ),
+        (
+            r#"UPDATE credentials SET allowed_senders = '["x@sender.example"]'"#,
+            r#"UPDATE credentials SET allowed_senders = '["@sender.example"]'"#,
+        ),
+    ] {
+        let before = site.count("messages").await;
+        site.run(change, &[]).await;
+        assert!(matches!(submit().await, Accepted::NotAllowed), "{change}");
+        for table in ["messages", "submissions", "jobs", "payloads"] {
+            assert_eq!(site.count(table).await, before, "{change}: {table}");
+        }
+        site.run(back, &[]).await;
+        assert!(matches!(submit().await, Accepted::Created { .. }), "{back}");
+    }
+
+    // The first answer was lost, and the credential is gone by now: the message exists all the same.
+    let first = request(with_key(&site, "order-1"));
+    let id = first.message_id;
+    site.accept(first).await;
+    site.run("UPDATE credentials SET revoked_at = 1", &[]).await;
+    let again = site.accept(request(with_key(&site, "order-1"))).await;
+    assert!(matches!(again, Accepted::Existing { message_id, .. } if message_id == id));
 }
 
 pub async fn connector_position_is_accepted_once(backend: &Backend) {
@@ -152,7 +197,7 @@ pub async fn synchronous_job_is_born_leased(backend: &Backend) {
     let parts = SubmissionParts {
         mode: DeliveryMode::Synchronous,
         origin: Origin::Rest {
-            credential: new_id!(CredentialId),
+            credential: site.credential,
         },
         ..site.parts(1)
     };

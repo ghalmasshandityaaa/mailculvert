@@ -198,6 +198,11 @@ async fn raw_mail_follows_the_same_rules_as_smtp() {
             403,
             "policy_denied",
         ),
+        (
+            RAW.replace("Subject: Hi", "Sender: ceo@example.org"),
+            403,
+            "from_not_authorized",
+        ),
         (RAW.replace("\r\n", "\n"), 422, malformed),
         (RAW.replace("From", "Fram"), 422, malformed),
         (
@@ -309,13 +314,4 @@ async fn a_failed_store_says_whether_the_message_may_exist() {
     let reply = reply.problem(503, "storage_unavailable");
     let detail = reply.json()["detail"].as_str().unwrap().to_owned();
     assert!(detail.contains("Idempotency-Key"), "{detail}");
-}
-
-#[tokio::test]
-async fn submission_can_be_turned_off_alone() {
-    let site = site_with(|config| config.rest_submission = false, None).await;
-    let app = site.application(site.api_key(1, 1, |_| {}));
-    let reply = app.post("/v1/messages", &mail("ann@example.net")).await;
-    reply.problem(404, "not_found");
-    app.get("/api/v1/setup").await.is(200);
 }

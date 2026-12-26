@@ -20,6 +20,7 @@ const fn weight(class: MessageClass) -> i64 {
 }
 
 pub(crate) struct Slots {
+    workers: usize,
     all: Arc<Semaphore>,
     /// Smaller than `all`: the difference is reserved for urgent classes.
     bulk: Arc<Semaphore>,
@@ -46,10 +47,17 @@ impl Slots {
     pub fn new(workers: usize) -> Self {
         let workers = workers.clamp(2, Semaphore::MAX_PERMITS);
         Self {
+            workers,
             all: Arc::new(Semaphore::new(workers)),
             bulk: Arc::new(Semaphore::new(workers - (workers / 4).max(1))),
             freed: Arc::new(Notify::new()),
         }
+    }
+
+    /// How many are taken, and how many there are.
+    pub fn usage(&self) -> (usize, usize) {
+        let free = self.all.available_permits();
+        (self.workers.saturating_sub(free), self.workers)
     }
 
     fn free(&self) -> (usize, usize) {

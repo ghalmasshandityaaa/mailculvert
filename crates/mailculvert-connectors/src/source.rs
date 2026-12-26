@@ -69,6 +69,13 @@ pub trait Session: Send + Sync {
     /// How many messages wait at the source, if it can tell.
     fn lag(&self) -> BoxFuture<'_, Outcome<Option<u64>>>;
 
+    /// Messages that the session knows are lost, since the last call. `last` says that nothing will be
+    /// received or settled any more, so that what is still in the session is lost too, if nothing keeps it.
+    fn lost(&self, last: bool) -> u64 {
+        let _ = last;
+        0
+    }
+
     /// Called when no receipt is in use any more. Whatever was not settled goes back to the source.
     fn close(self: Box<Self>) -> BoxFuture<'static, ()>;
 }
@@ -90,6 +97,25 @@ pub struct Payload {
     pub body: Vec<u8>,
 }
 
+impl Payload {
+    /// Copies a message that the client library or the receipt keeps, unless it is too large to be read.
+    pub fn copy(envelope: Option<&[u8]>, body: &[u8], limit: u64) -> Result<Self, Refusal> {
+        check_size(envelope.map_or(0, <[u8]>::len) + body.len(), limit)?;
+        Ok(Self {
+            envelope: envelope.map(<[u8]>::to_vec),
+            body: body.to_vec(),
+        })
+    }
+}
+
+/// Before anything is copied or parsed.
+pub fn check_size(size: usize, limit: u64) -> Result<(), Refusal> {
+    match size as u64 > limit {
+        true => Err(ErrorCode::MessageTooLarge.into()),
+        false => Ok(()),
+    }
+}
+
 /// Tells the source what became of one message. Exactly one of `accept`, `refuse`, `retry` and `release`
 /// ends it; dropping it without any must lead to a redelivery.
 ///
@@ -101,6 +127,12 @@ pub trait Receipt: Send {
     /// Whether `refuse` keeps the message at the source for people to look at. If not, the runner
     /// quarantines its description first and then calls `accept`.
     fn keeps_refused(&self) -> bool;
+
+    /// Called before `accept` for a refused message that the source does not keep, so that whoever waits
+    /// for an answer gets the right one.
+    fn refusing(&mut self, refusal: Refusal) {
+        let _ = refusal;
+    }
 
     /// Moves the message to where the source keeps refused ones. `false` when that place does not take it,
     /// and then the message must still be at the source.

@@ -409,6 +409,12 @@ async fn a_test_message_never_reaches_a_capture_account_in_production() {
         .session(1, BuiltinRole::SuperAdmin, Scope::Instance)
         .await;
     let account = world.tested(&owner, Scope::Instance, mailpit()).await;
+    // Both workspaces may use the account, and the first one its sender.
+    {
+        let mut rows = world.store.rows();
+        let sender = &mut rows.accounts.get_mut(&account.id).unwrap().senders[0].0;
+        sender.workspaces = Some([fixture::tenant(1).workspace].into());
+    }
     let send = async |n, environment, from: &str| {
         let tenant = TenantScope {
             environment,
@@ -433,8 +439,9 @@ async fn a_test_message_never_reaches_a_capture_account_in_production() {
     assert!(send(1, Environment::Development, good).await.is_ok());
     let refused = send(1, Environment::Production, good).await;
     assert_eq!(paths(refused.unwrap_err()), ["environment"]);
-    let refused = send(1, Environment::Staging, "test@example.org").await;
-    assert_eq!(paths(refused.unwrap_err()), ["from"]);
+    let unknown = send(1, Environment::Staging, "test@example.org").await;
+    assert_eq!(send(2, Environment::Staging, good).await, unknown);
+    assert_eq!(paths(unknown.unwrap_err()), ["from"]);
 }
 
 #[tokio::test(start_paused = true)]

@@ -49,6 +49,10 @@ pub enum QuotaError {
 pub struct Zone(TimeZone);
 
 impl Zone {
+    pub const fn utc() -> Self {
+        Self(TimeZone::UTC)
+    }
+
     pub fn as_str(&self) -> &str {
         self.0.iana_name().unwrap_or_default()
     }

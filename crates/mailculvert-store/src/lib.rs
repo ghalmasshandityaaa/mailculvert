@@ -5,26 +5,45 @@
 
 mod accept;
 mod admin;
+mod alerts;
+mod archive;
 mod audit;
+mod catalog;
 mod cipher;
+mod copy;
 mod db;
 mod dialect;
+mod directory;
 mod dispatch;
 mod error;
+mod events;
+mod facts;
 mod identity;
+mod insight;
 mod instance;
 mod journal;
+mod keeper;
 mod keys;
 mod limits;
+mod locate;
 mod migrate;
+mod moves;
 mod operate;
+mod outbox;
 mod policies;
+mod probe;
 mod quota;
 mod read;
+mod recipients;
 mod recover;
+mod restore;
+mod role;
+mod rotate;
 mod routing;
 mod scope;
+mod sources;
 mod suppressions;
+mod tenancy;
 #[cfg(test)]
 mod tests;
 mod upkeep;
@@ -39,11 +58,20 @@ use mailculvert_crypto::Keyring;
 use mailculvert_domain::{submission::MessageClass, time::Timestamp};
 
 pub use admin::AccountConnection;
+pub use archive::{ArchiveError, HasRoom, Manifest, Totals, verify_backup};
 pub use audit::AuditCheck;
-pub use db::Db;
+pub use copy::ReadBody;
+pub use db::{ConnectError, Db};
+pub use facts::AlertFacts;
 pub use instance::Instance;
+pub use keeper::{BackupPlace, Keeper, back_up_before_upgrade};
 pub use keys::KeyUsage;
-pub use migrate::MigrateError;
+pub use locate::{LocateError, Located, locate};
+pub use migrate::{MigrateError, Upgrade};
+pub use moves::{Connect, Mover, MoverConfig, undo_switch};
+pub use restore::{RestoreError, Restored, restore};
+pub use role::{Next, Role, RoleRow, next};
+pub use rotate::Rotation;
 
 /// The SQL layer, shared with the metrics store, which has a database of its own.
 pub mod sql {
@@ -55,7 +83,6 @@ pub mod sql {
     };
 }
 
-use dialect::{Tx, args};
 use error::Fault;
 use journal::Ids;
 
@@ -65,8 +92,6 @@ pub struct Store {
     db: Db,
     keyring: Arc<Keyring>,
     entropy: Arc<dyn Entropy>,
-    /// The epoch this process started with. A different one in the database means it was replaced.
-    epoch: i64,
     /// The lane that was served last in each class. The next claim starts behind it, so that a project
     /// with a long backlog cannot keep the others waiting.
     last_served: Arc<Mutex<HashMap<MessageClass, String>>>,
@@ -79,35 +104,21 @@ impl Store {
         keyring: Arc<Keyring>,
         entropy: Arc<dyn Entropy>,
     ) -> Result<Self, StoreError> {
-        let epoch = stored_epoch(&mut db.read().await?, "").await?;
+        let place = RoleRow::load(&mut db.read().await?).await?;
+        if place.role != Role::Active {
+            return Err(StoreError::Retired);
+        }
         Ok(Self {
-            db,
+            db: db.fenced(place.epoch),
             keyring,
             entropy,
-            epoch,
             last_served: Arc::default(),
         })
-    }
-
-    /// Fails when the database was replaced after this process opened it. The shared lock makes a
-    /// replacement wait for the transactions that passed this check.
-    async fn check_epoch(&self, tx: &mut Tx) -> Result<(), Fault> {
-        if stored_epoch(tx, " {SHARE}").await? == self.epoch {
-            Ok(())
-        } else {
-            Err(StoreError::Retired.into())
-        }
     }
 
     fn ids(&self, now: Timestamp) -> Ids<'_> {
         Ids::new(&*self.entropy, now)
     }
-}
-
-async fn stored_epoch(tx: &mut Tx, lock: &'static str) -> Result<i64, Fault> {
-    let sql = format!("SELECT value FROM meta WHERE name = ?{lock}");
-    let row = tx.row(sql, &args!["store_epoch"]).await?;
-    row.ok_or(Fault::corrupt("store_epoch"))?.parse("value")
 }
 
 fn sha256(data: &[u8]) -> [u8; 32] {

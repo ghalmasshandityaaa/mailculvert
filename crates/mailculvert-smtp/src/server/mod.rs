@@ -14,6 +14,7 @@ use std::{
 };
 
 use ipnet::IpNet;
+use mailculvert_app::header::Scan;
 use mailculvert_app::ports::{Clock, Entropy, Reply};
 use mailculvert_domain::{
     error::DomainError,
@@ -68,6 +69,9 @@ pub struct ServerConfig {
     /// Messages with this many `Received` headers are loops. RFC 5321 section 6.3 asks for 100.
     pub max_hops: usize,
     pub tls_timeout: Duration,
+    /// From the connection to a successful sign-in, whatever the client sends in between. A place is
+    /// taken all that time, and nobody knows yet by whom.
+    pub sign_in_timeout: Duration,
     /// For one complete command, and for the client to take a reply.
     pub command_timeout: Duration,
     /// Between two pieces of message data.
@@ -97,6 +101,7 @@ impl ServerConfig {
             auth_failure_delay: Duration::from_secs(2),
             max_hops: 100,
             tls_timeout: Duration::from_secs(30),
+            sign_in_timeout: MINUTE,
             command_timeout: 5 * MINUTE,
             data_timeout: 3 * MINUTE,
             message_timeout: 30 * MINUTE,
@@ -160,8 +165,7 @@ pub struct SessionInfo {
 pub struct BodySummary {
     /// Bytes from the client, without the `Received` header.
     pub size: u64,
-    /// The client's `Message-ID` with its angle brackets, if it is well-formed.
-    pub message_id: Option<String>,
+    pub scan: Scan,
     pub has_eight_bit: bool,
 }
 
@@ -257,6 +261,11 @@ impl<A: Authenticator, S: SubmissionSink> Server<A, S> {
             clock,
             entropy,
         }
+    }
+
+    /// How many sessions are open, over all listeners.
+    pub fn sessions(&self) -> usize {
+        self.gate.sessions()
     }
 
     /// Accepts connections until `shutdown`, then waits for running transactions within the grace

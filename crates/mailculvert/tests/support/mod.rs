@@ -24,7 +24,7 @@ use reqwest::{Client, Method, StatusCode};
 use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
 use serde_json::{Value, json};
 use testcontainers::{
-    ContainerAsync, GenericImage, ImageExt,
+    ContainerAsync, ContainerRequest, GenericImage, ImageExt,
     core::{IntoContainerPort, WaitFor},
     runners::AsyncRunner,
 };
@@ -46,13 +46,21 @@ pub const BODY: &str = "canary-body";
 
 const PATIENCE: Duration = Duration::from_secs(60);
 
-pub async fn eventually<T>(what: &str, mut check: impl AsyncFnMut() -> Option<T>) -> T {
+pub async fn eventually<T>(what: &str, check: impl AsyncFnMut() -> Option<T>) -> T {
+    within(PATIENCE, what, check).await
+}
+
+pub async fn within<T>(
+    patience: Duration,
+    what: &str,
+    mut check: impl AsyncFnMut() -> Option<T>,
+) -> T {
     let started = Instant::now();
     loop {
         if let Some(found) = check().await {
             return found;
         }
-        assert!(started.elapsed() < PATIENCE, "gave up waiting for {what}");
+        assert!(started.elapsed() < patience, "gave up waiting for {what}");
         sleep(Duration::from_millis(20)).await;
     }
 }
@@ -66,6 +74,8 @@ pub struct Installation {
     output: Arc<Mutex<String>>,
     /// While it is set, nobody reads the output of the processes.
     pub stalled: Arc<AtomicBool>,
+    /// Stands in for /etc/hosts, in a mount namespace of its own.
+    pub hosts: Option<PathBuf>,
     /// Must not appear in the output.
     pub secrets: Vec<String>,
 }
@@ -84,6 +94,7 @@ impl Installation {
             settings: HashMap::new(),
             output: Arc::default(),
             stalled: Arc::default(),
+            hosts: None,
             secrets: [PASSWORD, ADMIN, SENDER, RECIPIENT, SUBJECT, BODY, "canary"]
                 .map(str::to_owned)
                 .into(),
@@ -103,15 +114,30 @@ impl Installation {
             .insert(format!("MAILCULVERT_{key}"), value.into());
     }
 
-    fn command(&self, argument: &str) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_mailculvert"));
-        command.env_clear().envs(&self.settings).arg(argument);
+    /// A variable that does not belong to the gateway.
+    pub fn set_variable(&mut self, name: &str, value: impl Into<OsString>) {
+        self.settings.insert(name.to_owned(), value.into());
+    }
+
+    /// The arguments are separated by spaces.
+    fn command(&self, arguments: &str) -> Command {
+        const PROGRAM: &str = env!("CARGO_BIN_EXE_mailculvert");
+        let mut command = Command::new(PROGRAM);
+        if let Some(hosts) = &self.hosts {
+            // Every step replaces the one before, so the process stays the child of the test.
+            command = Command::new("/usr/bin/unshare");
+            let mount = "/bin/mount --bind \"$0\" /etc/hosts && exec \"$@\"";
+            command.args(["-rm", "/bin/sh", "-c", mount]).arg(hosts);
+            command.arg(PROGRAM);
+        }
+        command.env_clear().envs(&self.settings);
+        command.args(arguments.split(' '));
         command
     }
 
     /// Runs a command to its end.
-    pub fn run(&self, argument: &str) -> Output {
-        self.command(argument).output().unwrap()
+    pub fn run(&self, arguments: &str) -> Output {
+        self.command(arguments).output().unwrap()
     }
 
     /// Expects that the server refuses to start, and returns what it says about that.
@@ -160,9 +186,11 @@ impl Installation {
                 .filter_map(|line| serde_json::from_str(line).ok());
             let events: Vec<Value> = events.collect();
             events.iter().find(|e| e["event"] == "process.ready")?;
+            // An input that is switched off opens no listener.
             let address = |key: &str| -> SocketAddr {
-                let opened = events.iter().find(|e| e["key"] == key).unwrap();
-                opened["address"].as_str().unwrap().parse().unwrap()
+                let opened = events.iter().find(|e| e["key"] == key);
+                let address = opened.map_or("0.0.0.0:0", |e| e["address"].as_str().unwrap());
+                address.parse().unwrap()
             };
             Some([
                 address("http_listen"),
@@ -198,6 +226,15 @@ impl Installation {
         for secret in &self.secrets {
             let line = output.lines().find(|line| line.contains(secret.as_str()));
             assert_eq!(line, None, "{secret:?} was logged");
+        }
+    }
+}
+
+impl Drop for Installation {
+    /// What the program said explains a test that failed.
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = fs::write(self.directory.join("output.log"), self.output());
         }
     }
 }
@@ -245,13 +282,13 @@ impl Gateway {
 
 #[derive(Clone)]
 pub struct Session {
-    cookie: String,
-    csrf: String,
+    pub cookie: String,
+    pub csrf: String,
 }
 
 pub struct Api {
-    client: Client,
-    base: String,
+    pub client: Client,
+    pub base: String,
     pub session: Option<Session>,
 }
 
@@ -265,6 +302,16 @@ impl Api {
     }
 
     pub async fn call(&mut self, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
+        self.try_call(method, path, body).await.unwrap()
+    }
+
+    /// Fails when the gateway ends the connection, such as when it starts again.
+    pub async fn try_call(
+        &mut self,
+        method: Method,
+        path: &str,
+        body: Value,
+    ) -> reqwest::Result<(StatusCode, Value)> {
         let mut request = self
             .client
             .request(method.clone(), format!("{}{path}", self.base));
@@ -279,19 +326,18 @@ impl Api {
                 .header("cookie", &session.cookie)
                 .header("x-csrf-token", &session.csrf);
         }
-        let response = request.send().await.unwrap();
+        let response = request.send().await?;
         let status = response.status();
         let cookie = response.headers().get("set-cookie").map(|cookie| {
             let pair = cookie.to_str().unwrap().split(';').next().unwrap();
             pair.to_owned()
         });
-        let body: Value =
-            serde_json::from_slice(&response.bytes().await.unwrap()).unwrap_or_default();
+        let body: Value = serde_json::from_slice(&response.bytes().await?).unwrap_or_default();
         if let Some(cookie) = cookie {
             let csrf = body["csrf_token"].as_str().unwrap().to_owned();
             self.session = Some(Session { cookie, csrf });
         }
-        (status, body)
+        Ok((status, body))
     }
 
     pub async fn get(&mut self, path: &str) -> Value {
@@ -306,6 +352,59 @@ impl Api {
         body
     }
 
+    /// A `PUT` for this version.
+    pub async fn change(&mut self, url: &str, version: &Value, body: Value) -> Value {
+        let request = self.client.put(url).header("origin", &self.base);
+        let request = request
+            .header("if-match", format!("\"{version}\""))
+            .json(&body);
+        let reply = self.signed(request).send().await.unwrap();
+        let status = reply.status();
+        let body: Value = reply.json().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{url}: {body}");
+        body
+    }
+
+    fn signed(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let session = self.session.as_ref().unwrap();
+        request
+            .header("cookie", &session.cookie)
+            .header("x-csrf-token", &session.csrf)
+    }
+
+    /// The headers and the text of a file.
+    pub async fn download(&self, url: &str) -> (String, String) {
+        let reply = self.signed(self.client.get(url)).send().await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK, "{url}");
+        (
+            format!("{:?}", reply.headers()),
+            reply.text().await.unwrap(),
+        )
+    }
+
+    /// An event stream that is read when somebody asks for what it said.
+    pub async fn stream(&self, url: &str) -> EventStream {
+        let reply = self.signed(self.client.get(url)).send().await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        EventStream(reply)
+    }
+
+    /// Changes inputs or alerts, based on this version.
+    pub async fn patch(&mut self, path: &str, version: &Value, changes: Value) -> (u16, Value) {
+        let session = self.session.as_ref().unwrap();
+        let request = self
+            .client
+            .patch(format!("{}{path}", self.base))
+            .header("origin", &self.base)
+            .header("cookie", &session.cookie)
+            .header("x-csrf-token", &session.csrf)
+            .header("if-match", format!("\"{version}\""))
+            .json(&json!({ "changes": changes }));
+        let response = request.send().await.unwrap();
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap())
+    }
+
     /// All pages of a list.
     pub async fn list(&mut self, path: &str) -> Vec<Value> {
         let mut items = Vec::new();
@@ -318,6 +417,18 @@ impl Api {
             };
             cursor = format!("&cursor={next}");
         }
+    }
+}
+
+pub struct EventStream(reqwest::Response);
+
+impl EventStream {
+    pub async fn heard(&mut self) -> String {
+        let mut heard = String::new();
+        while let Ok(Ok(Some(part))) = timeout(Duration::from_millis(200), self.0.chunk()).await {
+            heard.push_str(&String::from_utf8_lossy(&part));
+        }
+        heard
     }
 }
 
@@ -406,7 +517,7 @@ async fn ask<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-fn base64(data: &[u8]) -> String {
+pub fn base64(data: &[u8]) -> String {
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut text = String::new();
     for chunk in data.chunks(3) {
@@ -431,7 +542,10 @@ impl Smtp {
         ask(&mut plain, "").await?;
         ask(&mut plain, "EHLO client\r\n").await?;
         let ready = ask(&mut plain, "STARTTLS\r\n").await?;
-        assert!(ready.starts_with("220"), "{ready}");
+        // 421 from a gateway that is just shutting down.
+        if !ready.starts_with("220") {
+            return Err(std::io::Error::other(ready));
+        }
         let mut this = Self(Lines::new(encrypt(plain.into_inner(), certificate).await?));
         this.ask("EHLO client").await?;
         Ok(this)
@@ -454,12 +568,21 @@ impl Smtp {
     }
 
     pub async fn sign_in(&mut self, login: &Login) -> std::io::Result<()> {
+        self.try_sign_in(login).await.unwrap();
+        Ok(())
+    }
+
+    /// Fails while the gateway cannot answer, such as in the pause of a move.
+    pub async fn try_sign_in(&mut self, login: &Login) -> std::io::Result<()> {
         let secret = format!("\0{}\0{}", login.username, login.password);
         let reply = self
             .ask(&format!("AUTH PLAIN {}", base64(secret.as_bytes())))
             .await?;
-        assert!(reply.starts_with("235"), "{reply}");
-        Ok(())
+        if reply.starts_with("235") {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(reply))
+        }
     }
 
     /// Sends one message and returns the reply after the final dot.
@@ -516,16 +639,30 @@ pub struct Mailpit {
 
 impl Mailpit {
     pub async fn start() -> Self {
-        let container = GenericImage::new("axllent/mailpit", "v1.35.1")
+        Self::start_with(|request| request).await
+    }
+
+    /// On these ports of the host, which it has again after it was stopped.
+    pub async fn start_on(smtp: u16, http: u16) -> Self {
+        let on = |request: ContainerRequest<GenericImage>| {
+            request
+                .with_mapped_port(smtp, 1025.tcp())
+                .with_mapped_port(http, 8025.tcp())
+        };
+        Self::start_with(on).await
+    }
+
+    async fn start_with(
+        change: impl FnOnce(ContainerRequest<GenericImage>) -> ContainerRequest<GenericImage>,
+    ) -> Self {
+        let request = GenericImage::new("axllent/mailpit", "v1.35.1")
             .with_exposed_port(1025.tcp())
             .with_exposed_port(8025.tcp())
             .with_wait_for(WaitFor::message_on_either_std("accessible via"))
             // It would delete older messages.
             .with_env_var("MP_MAX_MESSAGES", "0")
-            .with_startup_timeout(PATIENCE)
-            .start()
-            .await
-            .unwrap();
+            .with_startup_timeout(PATIENCE);
+        let container = change(request).start().await.unwrap();
         let local = |port| SocketAddr::from(([127, 0, 0, 1], port));
         let this = Self {
             smtp: local(container.get_host_port_ipv4(1025).await.unwrap()),
@@ -556,6 +693,17 @@ impl Mailpit {
             let token = token.strip_suffix("@example.com").unwrap().to_owned();
             let id = message["ID"].as_str().unwrap().to_owned();
             found.entry(token).or_default().push(id);
+        }
+        found
+    }
+
+    /// How often each subject arrived.
+    pub async fn subjects(&self) -> HashMap<String, u32> {
+        let list: Value = serde_json::from_slice(&self.get("messages?limit=100000").await).unwrap();
+        let mut found = HashMap::new();
+        for message in list["messages"].as_array().unwrap() {
+            let subject = message["Subject"].as_str().unwrap().to_owned();
+            *found.entry(subject).or_default() += 1;
         }
         found
     }

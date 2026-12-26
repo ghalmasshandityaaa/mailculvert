@@ -39,9 +39,11 @@ use crate::{
     db::{End, transact},
     dialect::{Arg, Row, Tx, args, marks},
     error::Fault,
-    journal::{Journal, ReplyCodes},
+    journal::{Journal, ReplyCodes, Subject, Through},
     quota,
+    recipients::{self, Acceptance, Change},
     recover::LEASE_EXPIRED,
+    role::{Gate, RoleRow},
     routing::serves,
     signed,
 };
@@ -53,26 +55,23 @@ pub(crate) const NEVER: Timestamp = Timestamp::from_micros(i64::MAX);
 /// A job row that this transaction has locked.
 pub(crate) struct Job {
     pub id: JobId,
-    pub message: MessageId,
-    pub tenant: TenantScope,
+    pub subject: Subject,
     pub credential: Option<CredentialId>,
-    pub class: MessageClass,
     pub state: JobState,
     pub fence: i64,
     pub attempt_count: i64,
     pub run_at: Timestamp,
     pub expires_at: Timestamp,
     pub requested: Option<OperatorOrder>,
-    size: i64,
 }
 
 impl Job {
     pub async fn load(tx: &mut Tx, id: JobId) -> Result<Self, Fault> {
         let row = tx
             .row(
-                "SELECT j.message_id, j.class, j.state, j.fence, j.attempt_count, j.run_at, j.expires_at,
-                   j.requested_order,
-                   m.workspace_id, m.project_id, m.environment, m.size_bytes, s.credential_id
+                "SELECT j.message_id, j.class, j.state, j.fence, j.attempt_count, j.ready_at, j.run_at,
+                   j.expires_at, j.requested_order, m.workspace_id, m.project_id, m.environment, s.credential_id,
+                   s.ingress
                  FROM jobs j JOIN messages m ON m.id = j.message_id JOIN submissions s ON s.id = m.submission_id
                  WHERE j.id = ?",
                 &args![id],
@@ -81,17 +80,20 @@ impl Job {
             .ok_or(Fault::corrupt("job"))?;
         Ok(Self {
             id,
-            message: row.parse("message_id")?,
-            tenant: tenant(&row)?,
+            subject: Subject {
+                message: row.parse("message_id")?,
+                tenant: tenant(&row)?,
+                class: row.parse("class")?,
+                ingress: row.text("ingress")?.to_owned().into(),
+                ready_at: row.time("ready_at")?,
+            },
             credential: row.opt_parse("credential_id")?,
-            class: row.parse("class")?,
             state: row.parse("state")?,
             fence: row.int("fence")?,
             attempt_count: row.int("attempt_count")?,
             run_at: row.time("run_at")?,
             expires_at: row.time("expires_at")?,
             requested: row.opt_parse("requested_order")?,
-            size: row.int("size_bytes")?,
         })
     }
 
@@ -120,9 +122,11 @@ pub(crate) fn tenant(row: &Row) -> Result<TenantScope, Fault> {
 pub(crate) struct Attempt {
     pub id: AttemptId,
     pub lifecycle: AttemptLifecycle,
-    account: AccountId,
+    pub through: Through,
     ordinal: i64,
     fence: i64,
+    cause: String,
+    due_at: Option<Timestamp>,
     started_at: Timestamp,
 }
 
@@ -130,8 +134,10 @@ impl Attempt {
     pub async fn latest(tx: &mut Tx, job: JobId) -> Result<Option<Self>, Fault> {
         let row = tx
             .row(
-                "SELECT id, account_id, ordinal, fence, phase, outcome, started_at FROM attempts
-                 WHERE job_id = ? ORDER BY ordinal DESC LIMIT 1",
+                "SELECT a.id, a.account_id, c.provider, a.reports_delivery, a.ordinal, a.fence, a.cause, a.due_at,
+                   a.phase, a.outcome, a.started_at
+                 FROM attempts a JOIN accounts c ON c.id = a.account_id
+                 WHERE a.job_id = ? ORDER BY a.ordinal DESC LIMIT 1",
                 &args![job],
             )
             .await?;
@@ -141,9 +147,11 @@ impl Attempt {
             id: row.parse("id")?,
             lifecycle: AttemptLifecycle::from_storage(phase, row.opt_parse("outcome")?)
                 .map_err(|_| Fault::corrupt("attempt phase"))?,
-            account: row.parse("account_id")?,
+            through: Through::read(&row)?,
             ordinal: row.int("ordinal")?,
             fence: row.int("fence")?,
+            cause: row.text("cause")?.to_owned(),
+            due_at: row.opt_time("due_at")?,
             started_at: row.time("started_at")?,
         }))
     }
@@ -235,29 +243,25 @@ pub(crate) async fn close_attempt(
     );
 
     // Most attempts end the same way for every recipient, so equal results share their statements.
-    let mut groups: Vec<(&Achieved, Vec<Arg<'_>>)> = Vec::new();
+    let mut groups: Vec<(&Achieved, Vec<(RecipientId, RecipientState)>)> = Vec::new();
     for one in achieved {
         let same = |other: &Achieved| {
             (other.outcome, other.to, &other.codes) == (one.outcome, one.to, &one.codes)
         };
+        let left = (one.recipient, one.from);
         match groups.iter_mut().find(|(first, _)| same(first)) {
-            Some((_, ids)) => ids.push(one.recipient.into()),
-            None => groups.push((one, vec![one.recipient.into()])),
-        }
-        if one.from != one.to {
-            journal.recipient(
-                one.recipient,
-                Some(attempt.id),
-                (one.from, one.to),
-                Some(one.outcome.as_str()),
-                &one.codes,
-            );
+            Some((_, recipients)) => recipients.push(left),
+            None => groups.push((one, vec![left])),
         }
     }
-    for (first, ids) in groups {
-        let accepted = first.outcome == RecipientOutcome::Accepted;
-        for ids in ids.chunks(500) {
-            let marks = marks(ids.len());
+    let acceptance = Acceptance {
+        attempt: attempt.id,
+        through: attempt.through.clone(),
+        at: now,
+    };
+    for (first, mut recipients) in groups {
+        for recipients in recipients.chunks(500) {
+            let marks = marks(recipients.len());
             let mut args = args![
                 first.outcome.as_str(),
                 first.codes.smtp,
@@ -265,7 +269,7 @@ pub(crate) async fn close_attempt(
                 attempt.id
             ]
             .to_vec();
-            args.extend_from_slice(ids);
+            args.extend(recipients.iter().map(|(id, _)| Arg::from(*id)));
             tx.execute(
                 format!(
                     "UPDATE attempt_recipients SET outcome = ?, smtp_code = ?, enhanced_code = ?
@@ -274,26 +278,24 @@ pub(crate) async fn close_attempt(
                 &args,
             )
             .await?;
-            let mut args = args![
-                first.to.as_str(),
-                (!accepted).then_some(first.outcome.as_str()),
-                first.codes.smtp,
-                first.codes.enhanced.as_deref(),
-                accepted.then_some(attempt.id),
-                now,
-            ]
-            .to_vec();
-            args.extend_from_slice(ids);
-            tx.execute(
-                format!(
-                    "UPDATE recipients SET state = ?, reason = ?, smtp_code = ?, enhanced_code = ?,
-                       accepted_attempt_id = COALESCE(accepted_attempt_id, ?), updated_at = ?
-                     WHERE id IN ({marks})"
-                ),
-                &args,
-            )
-            .await?;
         }
+        // A result says nothing new about a recipient that an earlier attempt reached.
+        recipients.retain(|(_, from)| !from.is_accepted());
+        if recipients.is_empty() {
+            continue;
+        }
+        let accepted = first.outcome == RecipientOutcome::Accepted;
+        let change = Change {
+            codes: Some(&first.codes),
+            attempt: Some(attempt.id),
+            accepted: accepted.then_some(&acceptance),
+            ..Change::new(
+                &recipients,
+                first.to,
+                (!accepted).then_some(first.outcome.as_str()),
+            )
+        };
+        recipients::change(tx, journal, &job.subject, change, now).await?;
     }
 
     // `release` sets the count the worker kept. This one stands in when the worker dies before that.
@@ -304,23 +306,23 @@ pub(crate) async fn close_attempt(
         )
         .await?;
     }
-    journal.metric(json!({
-        "kind": "attempt_finished",
-        "attempt": attempt.id,
-        "message": job.message,
-        "account": attempt.account,
-        "workspace": job.tenant.workspace,
-        "project": job.tenant.project,
-        "environment": job.tenant.environment,
-        "class": job.class,
-        "ordinal": attempt.ordinal,
+    let detail = json!({
         "outcome": outcome,
-        "recipients": achieved.len(),
+        "trigger": attempt.cause,
         "accepted": accepted,
-        "bytes": job.size,
+        "due_at": attempt.due_at,
+        "ready_at": job.subject.ready_at,
         "started_at": attempt.started_at,
         "finished_at": now,
-    }));
+    });
+    let through = Some(&attempt.through);
+    journal.metric(
+        "attempt_finished",
+        &job.subject,
+        through,
+        detail,
+        achieved.len(),
+    );
     Ok(())
 }
 
@@ -338,7 +340,10 @@ pub(crate) async fn recipient_states(
     rows.iter().map(|row| row.parse("state")).collect()
 }
 
-async fn derive_message(tx: &mut Tx, message: MessageId) -> Result<Vec<RecipientState>, Fault> {
+pub(crate) async fn derive_message(
+    tx: &mut Tx,
+    message: MessageId,
+) -> Result<Vec<RecipientState>, Fault> {
     let states = recipient_states(tx, message).await?;
     let state =
         MessageState::derive(states.iter().copied()).ok_or(Fault::corrupt("message state"))?;
@@ -348,6 +353,14 @@ async fn derive_message(tx: &mut Tx, message: MessageId) -> Result<Vec<Recipient
     )
     .await?;
     Ok(states)
+}
+
+/// Makes a message whose job has ended a dead letter.
+pub(crate) const fn is_failed(state: &RecipientState) -> bool {
+    matches!(
+        state,
+        RecipientState::Rejected | RecipientState::Expired | RecipientState::Dead
+    )
 }
 
 pub(crate) struct Ending<'a> {
@@ -383,19 +396,13 @@ pub(crate) async fn end_lease(
         ],
     )
     .await?;
-    let states = derive_message(tx, job.message).await?;
+    let states = derive_message(tx, job.subject.message).await?;
     if state.is_terminal() {
-        let is_failed = |state: &RecipientState| {
-            matches!(
-                state,
-                RecipientState::Rejected | RecipientState::Expired | RecipientState::Dead
-            )
-        };
         let mut dead = None;
         if states.iter().any(is_failed) {
             let first = "SELECT reason FROM recipients WHERE message_id = ? AND reason IS NOT NULL
                          AND state IN ('rejected', 'expired', 'dead') ORDER BY position LIMIT 1";
-            let first = tx.row(first, &args![job.message]).await?;
+            let first = tx.row(first, &args![job.subject.message]).await?;
             let first = first.as_ref().map(|row| row.text("reason")).transpose()?;
             let reason = ending.reason.or(first).unwrap_or(state.as_str());
             dead = Some((now, reason.to_owned()));
@@ -406,7 +413,7 @@ pub(crate) async fn end_lease(
                 now,
                 dead.as_ref().map(|(at, _)| *at),
                 dead.as_ref().map(|(_, reason)| reason.as_str()),
-                job.message
+                job.subject.message
             ],
         )
         .await?;
@@ -558,7 +565,9 @@ impl Store {
         tx: &mut Tx,
         request: &ClaimRequest,
     ) -> Result<End<Claim>, Fault> {
-        self.check_epoch(tx).await?;
+        if RoleRow::load(tx).await?.gate != Gate::Open {
+            return Ok(End::Rollback((Vec::new(), Vec::new())));
+        }
         let now = request.now;
         let mut jobs = Vec::new();
         let mut served = Vec::new();
@@ -759,29 +768,15 @@ impl Store {
         now: Timestamp,
     ) -> Result<(), Fault> {
         let job = Job::load(tx, id).await?;
-        let mut journal = Journal::new(job.message);
-        let rows = tx
-            .rows(
-                "SELECT id, state FROM recipients WHERE message_id = ?",
-                &args![job.message],
-            )
-            .await?;
-        for row in &rows {
-            let state: RecipientState = row.parse("state")?;
-            if state.is_pending() {
-                let dead = RecipientLifecycle::from_storage(state).give_up()?.state();
-                change_recipient(
-                    tx,
-                    &mut journal,
-                    row.parse("id")?,
-                    (state, dead),
-                    reason,
-                    now,
-                )
-                .await?;
-            }
+        let mut journal = Journal::new(job.subject.message);
+        let mut left = recipients::load(tx, job.subject.message).await?;
+        left.retain(|(_, state)| state.is_pending());
+        if let Some((_, state)) = left.first() {
+            let dead = RecipientLifecycle::from_storage(*state).give_up()?;
+            let change = Change::new(&left, dead.state(), Some(reason));
+            recipients::change(tx, &mut journal, &job.subject, change, now).await?;
         }
-        let states = recipient_states(tx, job.message).await?;
+        let states = recipient_states(tx, job.subject.message).await?;
         let end = if states.contains(&RecipientState::Unknown) {
             LeaseEnd::Hold
         } else {
@@ -807,7 +802,6 @@ impl Store {
     ) -> Result<End<Prepared>, Fault> {
         let now = request.now;
         let job = Job::lock(tx, request.lease, now).await?;
-        self.check_epoch(tx).await?;
 
         // The access rule is part of the query, so an account of another tenant looks like a missing one.
         let account = tx
@@ -817,7 +811,11 @@ impl Store {
                      WHERE a.id = ? AND {}",
                     serves("a", "?")
                 ),
-                &args![request.account, job.tenant.workspace, job.tenant.workspace],
+                &args![
+                    request.account,
+                    job.subject.tenant.workspace,
+                    job.subject.tenant.workspace
+                ],
             )
             .await?;
         let Some(account) = account else {
@@ -835,23 +833,29 @@ impl Store {
         {
             return Err(Fault::corrupt("open attempt"));
         }
-        let sending = start_sending(tx, &job, request, latest.as_ref(), now).await?;
+        let mut journal = Journal::new(job.subject.message);
+        let sending = start_sending(tx, &mut journal, &job, request, latest.as_ref(), now).await?;
 
-        let ordinal = latest.map_or(1, |attempt| attempt.ordinal + 1);
+        let ordinal = latest.as_ref().map_or(1, |attempt| attempt.ordinal + 1);
+        let cause = cause(tx, request, latest.as_ref()).await?;
+        let follows = latest.is_some_and(|attempt| attempt.fence == job.fence);
         tx.execute(
             "INSERT INTO attempts (id, job_id, message_id, ordinal, account_id, fence, policy_id, policy_version,
-               decision, phase, started_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               decision, cause, due_at, reports_delivery, phase, started_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             &args![
                 request.attempt,
                 job.id,
-                job.message,
+                job.subject.message,
                 ordinal,
                 request.account,
                 job.fence,
                 request.decision.policy,
                 i64::from(request.decision.policy_version.get()),
                 decision,
+                cause,
+                (!follows).then_some(job.run_at),
+                request.reports_delivery,
                 AttemptLifecycle::prepared().phase().as_str(),
                 now,
             ],
@@ -868,8 +872,8 @@ impl Store {
         let mut owners = vec![
             LimitOwner::Account(request.account),
             LimitOwner::Provider(account.parse("provider")?),
-            LimitOwner::Workspace(job.tenant.workspace),
-            LimitOwner::Project(job.tenant.project),
+            LimitOwner::Workspace(job.subject.tenant.workspace),
+            LimitOwner::Project(job.subject.tenant.project),
         ];
         owners.extend(
             account
@@ -893,9 +897,8 @@ impl Store {
         )
         .await?;
         if sending {
-            derive_message(tx, job.message).await?;
+            derive_message(tx, job.subject.message).await?;
         }
-        let mut journal = Journal::new(job.message);
         journal.attempt(
             request.attempt,
             "attempt_prepared",
@@ -917,7 +920,6 @@ impl Store {
         now: Timestamp,
     ) -> Result<End<()>, Fault> {
         let job = Job::lock(tx, lease, now).await?;
-        self.check_epoch(tx).await?;
         let attempt = Attempt::owned(tx, lease, attempt).await?;
         let phase = attempt.lifecycle.commit()?.phase();
         tx.execute(
@@ -925,7 +927,7 @@ impl Store {
             &args![phase.as_str(), now, attempt.id],
         )
         .await?;
-        let mut journal = Journal::new(job.message);
+        let mut journal = Journal::new(job.subject.message);
         journal.attempt(attempt.id, "attempt_committing", json!({}));
         journal.write(tx, &mut self.ids(now)).await?;
         Ok(End::Commit(()))
@@ -965,7 +967,7 @@ impl Store {
             return Err(Fault::corrupt("result for a recipient of another attempt"));
         }
 
-        let mut journal = Journal::new(job.message);
+        let mut journal = Journal::new(job.subject.message);
         close_attempt(
             tx,
             &mut journal,
@@ -976,7 +978,11 @@ impl Store {
             now,
         )
         .await?;
-        derive_message(tx, job.message).await?;
+        if let Some(upstream) = &request.upstream_id {
+            self.apply_waiting(tx, &mut journal, (&job.subject, &attempt), upstream, now)
+                .await?;
+        }
+        derive_message(tx, job.subject.message).await?;
         quota::settle(tx, attempt.id, |limit, _| {
             let settlement = request.quota.iter().find(|(id, _)| *id == limit);
             settlement.map(|(_, settlement)| *settlement)
@@ -989,33 +995,51 @@ impl Store {
     async fn release_job(&self, tx: &mut Tx, request: &ReleaseJob) -> Result<End<()>, Fault> {
         let now = request.now;
         let job = Job::lock(tx, request.lease, now).await?;
-        let mut journal = Journal::new(job.message);
+        let mut journal = Journal::new(job.subject.message);
+        let stored = if request.recipients.is_empty() {
+            BTreeMap::new()
+        } else {
+            let stored = recipients::load(tx, job.subject.message).await?;
+            stored.into_iter().collect()
+        };
+        let mut groups = BTreeMap::<_, Vec<(RecipientId, RecipientState)>>::new();
         for (recipient, wanted, reason) in &request.recipients {
-            let row = tx
-                .row(
-                    "SELECT state FROM recipients WHERE id = ? AND message_id = ?",
-                    &args![*recipient, job.message],
-                )
-                .await?
-                .ok_or(Fault::corrupt("recipient of another message"))?;
-            let from: RecipientState = row.parse("state")?;
-            if from.is_accepted() {
-                // A provider event proved the delivery since the worker looked.
-                continue;
+            let from = stored.get(recipient);
+            let from = *from.ok_or(Fault::corrupt("recipient of another message"))?;
+            // Otherwise a provider event proved the delivery since the worker looked.
+            if !from.is_accepted() {
+                let to = drop_recipient(from, *wanted)?;
+                let group = groups.entry((to.as_str(), *reason)).or_default();
+                group.push((*recipient, from));
             }
-            let to = drop_recipient(from, *wanted)?;
-            change_recipient(tx, &mut journal, *recipient, (from, to), reason, now).await?;
+        }
+        for ((to, reason), recipients) in &groups {
+            let change = Change::new(
+                recipients,
+                to.parse().map_err(|_| Fault::corrupt("state"))?,
+                Some(reason),
+            );
+            recipients::change(tx, &mut journal, &job.subject, change, now).await?;
         }
         let end = lease_end(request.state).ok_or(Fault::corrupt("job state after a lease"))?;
-        let states = recipient_states(tx, job.message).await?;
-        let ending = Ending {
-            state: JobLifecycle::from_storage(job.state)
-                .settle(end, states)?
-                .state(),
+        let states = recipient_states(tx, job.subject.message).await?;
+        let leased = JobLifecycle::from_storage(job.state);
+        let mut ending = Ending {
+            state: request.state,
             reason: request.reason,
             run_at: request.run_at,
             attempt_count: i64::from(request.failed_attempts),
         };
+        if let Err(refused) = leased.settle(end, states.iter().copied()) {
+            // A provider event may have answered since the worker looked what the job was to wait for.
+            let waits = !request.state.is_terminal();
+            let ends = [LeaseEnd::Requeue, LeaseEnd::Done];
+            let mut ends = ends.into_iter().filter(|_| waits);
+            let next = ends.find_map(|end| leased.settle(end, states.iter().copied()).ok());
+            ending.state = next.ok_or(refused)?.state();
+            ending.reason = None;
+            ending.run_at = now;
+        }
         end_lease(tx, &mut journal, &job, ending, now).await?;
         journal.write(tx, &mut self.ids(now)).await?;
         Ok(End::Commit(()))
@@ -1026,8 +1050,8 @@ impl Store {
         let row = tx
             .row(
                 "SELECT j.requested_order, j.lane, j.class, j.message_id, m.id, m.workspace_id, m.project_id,
-                   m.environment, m.envelope_enc
-                 FROM jobs j JOIN messages m ON m.id = j.message_id
+                   m.environment, m.envelope_enc, p.cancels_waiting
+                 FROM jobs j JOIN messages m ON m.id = j.message_id JOIN projects p ON p.id = m.project_id
                  WHERE j.id = ? AND j.fence = ? AND j.state = 'leased'",
                 &args![lease.job, lease.fence],
             )
@@ -1036,10 +1060,16 @@ impl Store {
         let paused = "SELECT 1 AS paused FROM queue_pauses WHERE lane IN ('', ?) AND class IN ('', ?) LIMIT 1";
         let part = args![row.text("lane")?, row.text("class")?];
         let order = match row.opt_parse("requested_order")? {
+            // The project was archived with this choice, and nobody has reached the message yet.
+            _ if row.flag("cancels_waiting")? => JobOrder::Cancel,
             Some(OperatorOrder::Pause) => JobOrder::Pause,
             Some(OperatorOrder::Cancel) => JobOrder::Cancel,
             Some(OperatorOrder::Resume) => return Err(Fault::corrupt("requested_order")),
-            None if tx.row(paused, &part).await?.is_some() => JobOrder::Requeue,
+            None if tx.row(paused, &part).await?.is_some()
+                || RoleRow::load(&mut tx).await?.gate != Gate::Open =>
+            {
+                JobOrder::Requeue
+            }
             None => JobOrder::Proceed,
         };
         let message = row.parse("message_id")?;
@@ -1055,56 +1085,86 @@ impl Store {
 /// Marks the recipients of a new attempt. Returns false for a replay, which leaves them `unknown`.
 async fn start_sending(
     tx: &mut Tx,
+    journal: &mut Journal,
     job: &Job,
     request: &PrepareAttempt<'_>,
     latest: Option<&Attempt>,
     now: Timestamp,
 ) -> Result<bool, Fault> {
     let wanted: BTreeSet<RecipientId> = request.recipients.iter().copied().collect();
-    let mut states = Vec::with_capacity(wanted.len());
+    let mut states: Vec<(RecipientId, RecipientState)> = Vec::with_capacity(wanted.len());
     for chunk in request.recipients.chunks(500) {
-        let mut arguments = args![job.message].to_vec();
+        let mut arguments = args![job.subject.message].to_vec();
         arguments.extend(chunk.iter().map(|id| Arg::from(*id)));
         let sql = format!(
-            "SELECT state FROM recipients WHERE message_id = ? AND id IN ({})",
+            "SELECT id, state FROM recipients WHERE message_id = ? AND id IN ({})",
             marks(chunk.len())
         );
         for row in tx.rows(sql, &arguments).await? {
-            states.push(row.parse::<RecipientState>("state")?);
+            states.push((row.parse("id")?, row.parse("state")?));
         }
     }
     if states.is_empty() || states.len() != request.recipients.len() || wanted.len() != states.len()
     {
         return Err(Fault::corrupt("recipients of the attempt"));
     }
-    if states.iter().all(|state| *state == RecipientState::Unknown) {
+    if states
+        .iter()
+        .all(|(_, state)| *state == RecipientState::Unknown)
+    {
         // Only an exact repetition is covered by the provider's idempotency key.
         let latest = latest.ok_or(Fault::corrupt("replay without an attempt"))?;
         let before = latest.recipients(tx).await?;
         let before: BTreeSet<RecipientId> = before.into_iter().map(|(id, _)| id).collect();
-        if latest.account != request.account || before != wanted {
+        if latest.through.account != request.account || before != wanted {
             return Err(Fault::corrupt("replay of another request"));
         }
         return Ok(false);
     }
-    for state in &states {
+    let mut sending = None;
+    for (_, state) in &states {
         // The worker saw an older state; a provider event has moved the recipient on. Its view of the job
         // is outdated, and the lease recovery starts over from the stored one.
         if state.is_accepted() {
             return Err(Fault::Lost);
         }
-        RecipientLifecycle::from_storage(*state).start_sending()?;
+        sending = Some(RecipientLifecycle::from_storage(*state).start_sending()?);
     }
+    let sending = sending.ok_or(Fault::corrupt("recipients of the attempt"))?;
+    let change = Change {
+        attempt: Some(request.attempt),
+        ..Change::new(&states, sending.state(), None)
+    };
+    recipients::change(tx, journal, &job.subject, change, now).await?;
+    Ok(true)
+}
+
+/// Why there is an attempt, for the metrics.
+async fn cause(
+    tx: &mut Tx,
+    request: &PrepareAttempt<'_>,
+    latest: Option<&Attempt>,
+) -> Result<&'static str, Fault> {
+    if latest.is_none() {
+        return Ok("first");
+    }
+    let mut before: Option<(i64, AccountId)> = None;
     for chunk in request.recipients.chunks(500) {
-        let mut arguments = args![RecipientState::Sending.as_str(), now].to_vec();
-        arguments.extend(chunk.iter().map(|id| Arg::from(*id)));
+        let ids: Vec<Arg<'_>> = chunk.iter().map(|id| Arg::from(*id)).collect();
         let sql = format!(
-            "UPDATE recipients SET state = ?, updated_at = ? WHERE id IN ({})",
+            "SELECT a.ordinal, a.account_id FROM attempt_recipients x JOIN attempts a ON a.id = x.attempt_id
+             WHERE x.recipient_id IN ({}) ORDER BY a.ordinal DESC LIMIT 1",
             marks(chunk.len())
         );
-        tx.execute(sql, &arguments).await?;
+        if let Some(row) = tx.row(sql, &ids).await? {
+            before = before.max(Some((row.int("ordinal")?, row.parse("account_id")?)));
+        }
     }
-    Ok(true)
+    Ok(match before {
+        None => "batch",
+        Some((_, account)) if account == request.account => "retry",
+        Some(_) => "fallback",
+    })
 }
 
 fn drop_recipient(from: RecipientState, wanted: RecipientState) -> Result<RecipientState, Fault> {
@@ -1120,66 +1180,45 @@ fn drop_recipient(from: RecipientState, wanted: RecipientState) -> Result<Recipi
     Ok(dropped.state())
 }
 
-pub(crate) async fn change_recipient(
-    tx: &mut Tx,
-    journal: &mut Journal,
-    recipient: RecipientId,
-    (from, to): (RecipientState, RecipientState),
-    reason: &str,
-    now: Timestamp,
-) -> Result<(), Fault> {
-    tx.execute(
-        "UPDATE recipients SET state = ?, reason = ?, updated_at = ? WHERE id = ?",
-        &args![to.as_str(), reason, now, recipient],
-    )
-    .await?;
-    journal.recipient(
-        recipient,
-        None,
-        (from, to),
-        Some(reason),
-        &ReplyCodes::default(),
-    );
-    Ok(())
-}
-
+/// Whether the credential or source still allows the envelope sender and everybody whom the message shows
+/// as its author.
 pub(crate) async fn sender_allowed(
     tx: &mut Tx,
     submission: &Submission,
     now: Timestamp,
 ) -> Result<bool, Fault> {
     let parts = submission.parts();
-    let credential = match &parts.origin {
-        Origin::Smtp { credential } | Origin::Rest { credential } => *credential,
-        // shortcut: refused, because no table holds connectors yet; look the source up once one does.
-        Origin::Connector { .. } => return Ok(false),
-        // The route already requires that the chosen account has verified the sender.
+    let (project, environment) = (parts.tenant.project, parts.tenant.environment.as_str());
+    let row = match &parts.origin {
+        Origin::Smtp { credential } | Origin::Rest { credential } => {
+            let sql = "SELECT allowed_senders, allow_null_sender FROM credentials
+                       WHERE id = ? AND project_id = ? AND environment = ? AND revoked_at IS NULL
+                         AND (expires_at IS NULL OR expires_at > ?)";
+            tx.row(sql, &args![*credential, project, environment, now])
+                .await?
+        }
+        // A disabled source takes no new mail, but what it took is still sent.
+        Origin::Connector { source, .. } => {
+            let sql =
+                "SELECT senders AS allowed_senders, null_sender AS allow_null_sender FROM sources
+                       WHERE id = ? AND project_id = ? AND environment = ? AND removed_at IS NULL";
+            tx.row(sql, &args![*source, project, environment]).await?
+        }
+        // For these two the route already requires that the chosen account has verified the sender.
         Origin::Test { user, .. } => {
             let active = "SELECT id FROM users WHERE id = ? AND disabled_at IS NULL";
             return Ok(tx.row(active, &args![*user]).await?.is_some());
         }
+        Origin::Alert { .. } => return Ok(true),
     };
-    let row = tx
-        .row(
-            "SELECT allowed_senders, allow_null_sender FROM credentials
-             WHERE id = ? AND project_id = ? AND environment = ? AND revoked_at IS NULL
-               AND (expires_at IS NULL OR expires_at > ?)",
-            &args![
-                credential,
-                parts.tenant.project,
-                parts.tenant.environment.as_str(),
-                now
-            ],
-        )
-        .await?;
     let Some(row) = row else { return Ok(false) };
-    if parts.sender == EnvelopeSender::Null {
-        return row.flag("allow_null_sender");
-    }
     let patterns: Vec<SenderPattern> = row.json("allowed_senders")?;
-    Ok(patterns
-        .iter()
-        .any(|pattern| pattern.matches(&parts.sender)))
+    let may_bounce = match &parts.sender {
+        EnvelopeSender::Null => row.flag("allow_null_sender")?,
+        sender => patterns.iter().any(|pattern| pattern.matches(sender)),
+    };
+    let mut authors = parts.authors().iter();
+    Ok(may_bounce && authors.all(|author| patterns.iter().any(|p| p.matches_address(author))))
 }
 
 pub(crate) fn sealed_payload(row: &Row) -> Result<SealedPayload, Fault> {

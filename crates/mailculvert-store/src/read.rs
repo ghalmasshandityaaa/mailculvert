@@ -1,7 +1,10 @@
 //! Reads of messages. Each takes the caller's scopes, and none but [`Store::changes`] finds a row outside
 //! of them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use mailculvert_app::{
     admin::{
@@ -12,7 +15,7 @@ use mailculvert_app::{
 };
 use mailculvert_crypto::{FieldContext, Tenant};
 use mailculvert_domain::{
-    id::{EventId, MessageId, WorkspaceId},
+    id::{AttemptId, EventId, MessageId, WorkspaceId},
     permission::{Resource, Scope, ScopeColumns},
     submission::{EmailAddress, EnvelopeSender, TenantScope},
     time::Timestamp,
@@ -22,7 +25,7 @@ use serde::Deserialize;
 use crate::{
     Store,
     cipher::{DAMAGED, address_mac},
-    dialect::{Arg, Row, Tx, args, marks},
+    dialect::{Arg, Dialect, Row, Tx, args, marks},
     dispatch::tenant,
     error::Fault,
     scope::Place,
@@ -52,6 +55,56 @@ const SUMMARY: &str = "SELECT m.id, m.submission_id, m.parent_message_id, m.work
        m.class, m.state, m.envelope_enc, m.recipient_count, m.size_bytes, m.created_at, m.expires_at, m.finished_at,
        m.external_message_id, s.ingress, s.request_id
      FROM messages m JOIN submissions s ON s.id = m.submission_id";
+
+/// A part of a search with at most so many messages is narrow.
+const NARROW: usize = 5_000;
+const CLOCK_SKEW: Duration = Duration::from_secs(300);
+
+/// A condition that another table answers. Both statements take the same arguments.
+struct Part {
+    /// Finds the messages.
+    find: String,
+    /// Tells for one message whether it is among them, where that is cheaper than finding them all.
+    exists: Option<String>,
+    arguments: Vec<Arg<'static>>,
+}
+
+/// Messages with an attempt that fits. Every condition is about the same attempt.
+fn attempt_part(filter: &MessageFilter) -> Part {
+    // An identifier begins with its time, so it stands for the start of the attempt. The overview counts
+    // in the same way.
+    let bound = |at: Timestamp| Arg::from(AttemptId::new(at, [0; 10]));
+    let conditions = [
+        ("account_id = ?", filter.account.map(Arg::from)),
+        ("outcome = ?", filter.outcome.map(|o| o.as_str().into())),
+        ("id >= ?", filter.attempt_from.map(bound)),
+        ("id < ?", filter.attempt_to.map(bound)),
+    ];
+    let mut find = Vec::new();
+    // COALESCE keeps SQLite, which has no statistics, on the index by message.
+    let mut exists = vec!["a.message_id = m.id".to_owned()];
+    let mut arguments = Vec::new();
+    for (condition, argument) in conditions {
+        let Some(argument) = argument else { continue };
+        let (column, rest) = condition.split_once(' ').unwrap_or_default();
+        find.push(format!("a.{condition}"));
+        exists.push(format!("COALESCE(a.{column}, '') {rest}"));
+        arguments.push(argument);
+    }
+    // The indexes begin with the account. SQLite keeps the order of a CROSS JOIN, and so uses them.
+    let accounts = "accounts c CROSS JOIN attempts a WHERE a.account_id = c.id";
+    Part {
+        find: format!(
+            "SELECT a.message_id FROM {accounts} AND {}",
+            find.join(" AND ")
+        ),
+        exists: Some(format!(
+            "EXISTS (SELECT 1 FROM attempts a WHERE {})",
+            exists.join(" AND ")
+        )),
+        arguments,
+    }
+}
 
 impl Store {
     /// Timeline events of all tenants from `since` on, in the order of time and ID. Whoever passes them on
@@ -89,10 +142,7 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<MessageSummary>, Fault> {
         let mut tx = self.db.read().await?;
-        let macs = match &filter.recipient {
-            Some(recipient) => self.recipient_macs(&mut tx, scopes, recipient).await?,
-            None => Vec::new(),
-        };
+        let parts = self.search_parts(&mut tx, scopes, filter).await?;
         let mut arguments = Vec::new();
         let mut conditions = vec![MESSAGE.within(scopes, &mut arguments)];
         let mut require = |condition: &str, values: &[Arg<'static>]| {
@@ -111,30 +161,39 @@ impl Store {
         if let Some(to) = filter.to {
             require("m.created_at < ?", &args![to]);
         }
-        if let Some(account) = filter.account {
-            require(
-                "EXISTS (SELECT 1 FROM attempts a WHERE a.message_id = m.id AND a.account_id = ?)",
-                &args![account],
-            );
+        // An attempt comes after its message, but the clocks of two instances can differ a little.
+        if let Some(to) = filter.attempt_to {
+            require("m.created_at < ?", &args![to.plus(CLOCK_SKEW)]);
         }
-        if filter.recipient.is_some() {
-            let macs: Vec<Arg<'static>> = macs.into_iter().map(Arg::from).collect();
-            let recipient = if macs.is_empty() {
-                "1 = 0".to_owned()
-            } else {
-                format!(
-                    "m.id IN (SELECT message_id FROM recipients WHERE address_mac IN ({}))",
-                    marks(macs.len())
+        // Every narrow part of a search is looked up first. What is left is read by its identifiers, and not
+        // by going through all messages until enough of them fit.
+        let mut is_narrow = false;
+        for part in parts {
+            let mut found = tx
+                .rows(
+                    format!("{} LIMIT {}", part.find, NARROW + 1),
+                    &part.arguments,
                 )
-            };
-            require(&recipient, &macs);
-        }
-        if let Some(query) = &filter.query {
-            require(
-                "(m.id = ? OR m.submission_id = ? OR m.submission_id IN (SELECT id FROM submissions WHERE request_id = ?)
-                  OR m.id IN (SELECT message_id FROM attempts WHERE upstream_id = ?))",
-                &std::array::from_fn::<_, 4, _>(|_| Arg::from(query.clone())),
-            );
+                .await?;
+            if found.len() <= NARROW {
+                is_narrow = true;
+                let ids = found
+                    .drain(..)
+                    .map(|row| Ok(row.text("message_id")?.to_owned()));
+                let mut ids = ids.collect::<Result<Vec<_>, Fault>>()?;
+                ids.sort_unstable();
+                ids.dedup();
+                if ids.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let condition = format!("m.id IN ({})", marks(ids.len()));
+                let ids: Vec<Arg<'static>> = ids.into_iter().map(Arg::from).collect();
+                require(&condition, &ids);
+            } else {
+                // So many that the latest messages have some among them.
+                let within = format!("m.id IN ({})", part.find);
+                require(part.exists.as_ref().unwrap_or(&within), &part.arguments);
+            }
         }
         if let Some(after) = after {
             require(
@@ -143,8 +202,18 @@ impl Store {
             );
         }
         arguments.push(Arg::from(i64::from(limit)));
+        // The sign keeps SQLite from walking the index by time when there are only some messages to sort. It
+        // would also rather read a whole project than look up the identifiers, so it is told to use them.
+        let (summary, order) = match (is_narrow, self.db.dialect()) {
+            (true, Dialect::Sqlite) => {
+                let by_id = "messages m INDEXED BY sqlite_autoindex_messages_1";
+                (SUMMARY.replacen("messages m", by_id, 1), "+m.created_at")
+            }
+            (true, _) => (SUMMARY.to_owned(), "+m.created_at"),
+            (false, _) => (SUMMARY.to_owned(), "m.created_at"),
+        };
         let sql = format!(
-            "{SUMMARY} WHERE {} ORDER BY m.created_at DESC, m.id DESC LIMIT ?",
+            "{summary} WHERE {} ORDER BY {order} DESC, m.id DESC LIMIT ?",
             conditions.join(" AND ")
         );
         let rows = tx.rows(sql, &arguments).await?;
@@ -154,6 +223,67 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?;
         self.add_previews(&mut tx, &mut messages).await?;
         Ok(messages)
+    }
+
+    /// The parts of a search that other tables answer.
+    async fn search_parts(
+        &self,
+        tx: &mut Tx,
+        scopes: &[Scope],
+        filter: &MessageFilter,
+    ) -> Result<Vec<Part>, Fault> {
+        let mut parts = Vec::new();
+        if filter.account.is_some() || filter.outcome.is_some() {
+            parts.push(attempt_part(filter));
+        }
+        let mut add = |find: &str, exists: Option<&str>, arguments: &[Arg<'static>]| {
+            parts.push(Part {
+                find: find.to_owned(),
+                exists: exists.map(str::to_owned),
+                arguments: arguments.to_vec(),
+            });
+        };
+        if let Some(domain) = &filter.domain {
+            add(
+                "SELECT message_id FROM recipients WHERE domain = ?",
+                Some(
+                    "EXISTS (SELECT 1 FROM recipients r WHERE r.message_id = m.id AND r.domain = ?)",
+                ),
+                &args![domain.as_str().to_owned()],
+            );
+        }
+        if let Some(query) = &filter.query {
+            // Each kind of identifier names itself, so one index answers.
+            let find = match query.split_once('_').map_or("", |(prefix, _)| prefix) {
+                "msg" => "SELECT id AS message_id FROM messages WHERE id = ?",
+                "sub" => "SELECT id AS message_id FROM messages WHERE submission_id = ?",
+                "req" => {
+                    "SELECT m.id AS message_id FROM submissions s JOIN messages m ON m.submission_id = s.id
+                     WHERE s.request_id = ?"
+                }
+                "smx" => {
+                    "SELECT m.id AS message_id FROM submissions s JOIN messages m ON m.submission_id = s.id
+                     WHERE s.smtp_session_id = ?"
+                }
+                _ => "SELECT message_id FROM attempts WHERE upstream_id = ?",
+            };
+            add(find, None, &args![query.clone()]);
+        }
+        if let Some(recipient) = &filter.recipient {
+            let macs = self.recipient_macs(tx, scopes, recipient).await?;
+            let marks = if macs.is_empty() {
+                "NULL".to_owned()
+            } else {
+                marks(macs.len())
+            };
+            let macs: Vec<Arg<'static>> = macs.into_iter().map(Arg::from).collect();
+            parts.push(Part {
+                find: format!("SELECT message_id FROM recipients WHERE address_mac IN ({marks})"),
+                exists: None,
+                arguments: macs,
+            });
+        }
+        Ok(parts)
     }
 
     /// The address looks different in every workspace.

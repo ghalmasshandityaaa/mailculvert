@@ -1,5 +1,7 @@
 //! Messages for the dashboard, and its test message.
 
+use std::collections::BTreeMap;
+
 use axum::{extract::State, http::StatusCode};
 use mailculvert_app::{
     admin::{MessageCursor, MessageFilter, TestDraft},
@@ -10,9 +12,10 @@ use mailculvert_domain::{
     error::ErrorCode,
     id::MessageId,
     permission::Scope,
-    state::MessageState,
+    state::{AttemptOutcome, MessageState},
     submission::{
-        EmailAddress, EnvelopeSender, Environment, HeaderMailbox, HeaderText, Headers, MessageClass,
+        DomainName, EmailAddress, EnvelopeSender, Environment, HeaderMailbox, HeaderText, Headers,
+        MessageClass,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -47,11 +50,20 @@ pub struct MessageQuery {
     class: Option<MessageClass>,
     /// Messages with an attempt through this account.
     account_id: Option<String>,
+    /// Messages with an attempt that ended like this, through `account_id` if that is given.
+    #[param(value_type = Option<code::AttemptOutcome>)]
+    outcome: Option<AttemptOutcome>,
+    /// That attempt began at or after this time. Only together with `account_id` or `outcome`.
+    attempt_from: Option<String>,
+    /// That attempt began before this time. Only together with `account_id` or `outcome`.
+    attempt_to: Option<String>,
+    /// The complete domain of a recipient.
+    domain: Option<String>,
     /// Accepted at or after this time.
     from: Option<String>,
     /// Accepted before this time.
     to: Option<String>,
-    /// A complete message, submission, request or upstream identifier.
+    /// A complete message, submission, request, SMTP session or upstream identifier.
     q: Option<String>,
     /// A complete recipient address.
     recipient: Option<String>,
@@ -87,6 +99,19 @@ pub struct TimelineQuery {
 }
 
 impl MessageQuery {
+    /// Whether a list could be asked for with these parameters.
+    pub fn check(parameters: &BTreeMap<String, String>) -> Result<(), Failure> {
+        let invalid = |message| Failure::field("filter", "invalid", message);
+        let is_kept = |name: &String| !["reveal", "limit", "cursor"].contains(&name.as_str());
+        if !parameters.keys().all(is_kept) {
+            return Err(invalid("A kept search has no reveal, limit or cursor."));
+        }
+        let text = serde_json::to_value(parameters).map_err(|_| ErrorCode::Internal)?;
+        let query = Self::deserialize(text);
+        let query = query.map_err(|_| invalid("The message list does not take this."))?;
+        query.filter().map(|_| ())
+    }
+
     fn filter(&self) -> Result<MessageFilter, Failure> {
         let time = |path, text: &Option<String>| {
             let text = text.as_deref();
@@ -99,11 +124,28 @@ impl MessageQuery {
         if self.q.as_ref().is_some_and(|q| q.len() > MAX_QUERY) {
             return Err(Failure::field("q", "too_long", "This is too long."));
         }
+        let is_about_attempts = self.account_id.is_some() || self.outcome.is_some();
+        for (name, given) in [
+            ("attempt_from", &self.attempt_from),
+            ("attempt_to", &self.attempt_to),
+        ] {
+            if given.is_some() && !is_about_attempts {
+                let message = "Give an account or an outcome with it.";
+                return Err(Failure::field(name, "invalid", message));
+            }
+        }
         let account = self.account_id.as_deref();
+        let domain = self.domain.as_deref().map(str::parse::<DomainName>);
         Ok(MessageFilter {
             state: self.state,
             class: self.class,
             account: account.map(|id| parse_id("account_id", id)).transpose()?,
+            outcome: self.outcome,
+            attempt_from: time("attempt_from", &self.attempt_from)?,
+            attempt_to: time("attempt_to", &self.attempt_to)?,
+            domain: domain.transpose().map_err(|_| {
+                Failure::field("domain", "invalid", "This is not a complete domain.")
+            })?,
             from: time("from", &self.from)?,
             to: time("to", &self.to)?,
             query: self.q.clone(),

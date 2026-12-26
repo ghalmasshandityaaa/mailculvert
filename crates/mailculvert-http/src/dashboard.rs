@@ -81,7 +81,7 @@ fn is_client_route(path: &str) -> bool {
 
 fn is_reserved(path: &str) -> bool {
     let first = path.split('/').nth(1).unwrap_or_default();
-    matches!(first, "api" | "v1" | "healthz" | "readyz")
+    matches!(first, "api" | "v1" | "webhooks" | "healthz" | "readyz")
 }
 
 /// Everything that no route of the API matched.

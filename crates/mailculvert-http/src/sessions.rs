@@ -7,7 +7,7 @@ use axum::{
 };
 use mailculvert_app::{
     admin::PROVIDERS,
-    identity::{self, FirstAdministrator},
+    identity::{self, Factor, FirstAdministrator},
 };
 use mailculvert_crypto::Secret;
 use mailculvert_domain::id::ProjectId;
@@ -16,8 +16,9 @@ use utoipa::{IntoParams, ToSchema};
 
 use crate::{
     App,
-    access::{COOKIE, SignedIn, session_cookie},
+    access::{COOKIE, Member, SignedIn, session_cookie},
     edge::Arrival,
+    entry::PasskeyResponse,
     extract::{Json, Query},
     page::{Page, Paging, whole},
     problem::{Failure, Problem},
@@ -29,7 +30,7 @@ use crate::{
 /// cannot lock its user out.
 const COOKIE_LIFETIME: u32 = 180 * 86_400;
 
-// Does not derive `Debug`, because of the password. The same holds for the next two.
+// Does not derive `Debug`, because of the password. The same holds for the next ones.
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateAdministrator {
@@ -46,15 +47,41 @@ pub struct CreateAdministrator {
 pub struct SignIn {
     email: String,
     password: String,
+    /// From the authenticator app, or a recovery code. For somebody with a second factor, this or `passkey`
+    /// is needed. An answer never says that only this was missing.
+    code: Option<String>,
+    passkey: Option<PasskeyResponse>,
 }
 
+/// Somebody with a second factor must give `code` or `passkey`; the others give the password.
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub struct VerifyPassword {
-    password: String,
+pub struct Verification {
+    password: Option<String>,
+    code: Option<String>,
+    passkey: Option<PasskeyResponse>,
 }
 
-fn signed_in(status: StatusCode, signed_in: &identity::SignedIn, arrival: &Arrival) -> Response {
+fn factor(
+    code: Option<String>,
+    passkey: Option<PasskeyResponse>,
+) -> Result<Option<Factor>, Failure> {
+    match (code, passkey) {
+        (Some(_), Some(_)) => Err(Failure::field(
+            "passkey",
+            "too_many",
+            "Give either a code or a passkey.",
+        )),
+        (code, None) => Ok(code.map(Secret::new).map(Factor::Code)),
+        (None, passkey) => Ok(passkey.map(|passkey| Factor::Passkey(passkey.into()))),
+    }
+}
+
+pub fn signed_in(
+    status: StatusCode,
+    signed_in: &identity::SignedIn,
+    arrival: &Arrival,
+) -> Response {
     let cookie = format!(
         "{COOKIE}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={COOKIE_LIFETIME}{}",
         signed_in.cookie.expose(),
@@ -113,7 +140,7 @@ pub async fn create_administrator(
     Ok(signed_in(StatusCode::CREATED, &created, &arrival))
 }
 
-/// Signs in with a password. Every cause of a refusal gives the same answer.
+/// Signs in with a password, and the second factor of whoever has one. Every cause of a refusal gives the same answer.
 #[utoipa::path(post, path = "/api/v1/session", tag = "session", request_body = SignIn,
     responses((status = 200, body = views::Session), (status = 401, body = Problem), (status = 429, body = Problem)))]
 pub async fn sign_in(
@@ -124,10 +151,11 @@ pub async fn sign_in(
 ) -> Result<Response, Failure> {
     let visit = arrival.visit(&headers);
     let password = Secret::new(body.password);
+    let factor = factor(body.code, body.passkey)?;
     let cookie = session_cookie(&headers);
     let created = app
         .identity
-        .sign_in(&body.email, password, cookie, &visit)
+        .sign_in_with_factor(&body.email, password, factor, cookie, &visit)
         .await?;
     Ok(signed_in(StatusCode::OK, &created, &arrival))
 }
@@ -135,23 +163,27 @@ pub async fn sign_in(
 /// The current session, with the CSRF token.
 #[utoipa::path(get, path = "/api/v1/session", tag = "session",
     responses((status = 200, body = views::Session), (status = 401, body = Problem)))]
-pub async fn read_session(SignedIn(session): SignedIn) -> axum::Json<views::Session> {
+pub async fn read_session(Member(session): Member) -> axum::Json<views::Session> {
     axum::Json(views::Session::from(&session))
 }
 
-/// Confirms the password again, for actions that need a recent verification.
-#[utoipa::path(post, path = "/api/v1/session/verify", tag = "session", request_body = VerifyPassword,
+/// Confirms who is there, for actions that need a recent verification. Also shows the second factor in a
+/// session that began without it.
+#[utoipa::path(post, path = "/api/v1/session/verify", tag = "session", request_body = Verification,
     responses((status = 204), (status = 401, body = Problem), (status = 429, body = Problem)))]
 pub async fn verify(
     State(app): State<App>,
-    SignedIn(session): SignedIn,
+    Member(session): Member,
     arrival: Arrival,
     headers: HeaderMap,
-    Json(body): Json<VerifyPassword>,
+    Json(body): Json<Verification>,
 ) -> Result<StatusCode, Failure> {
     let visit = arrival.visit(&headers);
-    let password = Secret::new(body.password);
-    app.identity.verify(&session, password, &visit).await?;
+    let factor = factor(body.code, body.passkey)?;
+    let password = body.password.map(Secret::new);
+    app.identity
+        .verify(&session, password, factor, &visit)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -159,7 +191,7 @@ pub async fn verify(
     responses((status = 204), (status = 401, body = Problem)))]
 pub async fn sign_out(
     State(app): State<App>,
-    SignedIn(session): SignedIn,
+    Member(session): Member,
     arrival: Arrival,
     headers: HeaderMap,
 ) -> Result<StatusCode, Failure> {
@@ -179,7 +211,7 @@ pub struct ProjectQuery {
     cursor: Option<String>,
 }
 
-/// The projects in which the caller has any grant.
+/// The projects in which the caller has any grant, archived ones included.
 #[utoipa::path(get, path = "/api/v1/projects", tag = "projects", params(ProjectQuery),
     responses((status = 200, body = Page<views::Project>)))]
 pub async fn projects(
@@ -194,10 +226,8 @@ pub async fn projects(
         projects.await?,
         |(project, _)| project.id.to_string(),
         |(project, environments)| views::Project {
-            id: project.id.to_string(),
-            workspace_id: project.workspace.to_string(),
-            name: project.name,
             environments,
+            ..project.into()
         },
     );
     Ok(axum::Json(page))

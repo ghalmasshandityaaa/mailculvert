@@ -41,7 +41,10 @@ rights! {
     ProviderRead
     ProviderManage
     CredentialManage
+    ProjectManage
     SettingsManage
+    BackupManage
+    KeyManage
     MessageReplay
     MessageResolveUnknown
     QueueControl
@@ -49,6 +52,12 @@ rights! {
     RouteManage
     QuotaRead
     QuotaManage
+    MemberManage
+    RoleManage
+    StorageManage
+    MetricsRead
+    AuditRead
+    ExportCreate
 }
 
 /// One authenticated request: who asks, what they were granted, from where and when.
@@ -134,11 +143,29 @@ impl Caller {
         self.grants().map(Grant::scope).collect()
     }
 
+    /// The next moment at which a grant in force ends.
+    pub fn next_expiry(&self) -> Option<Timestamp> {
+        self.grants().filter_map(Grant::expires_at).min()
+    }
+
     /// Whether there is any scope where the caller holds the permission.
     pub fn holds(&self, permission: Permission) -> bool {
         self.visible()
             .into_iter()
             .any(|scope| self.check(permission, scope).is_ok())
+    }
+
+    /// Whether the caller holds the permission on all of `scope`. For what is only told; an action needs a
+    /// [`Proof`].
+    pub fn may(&self, permission: Permission, scope: Scope) -> bool {
+        self.check(permission, scope).is_ok()
+    }
+
+    /// Whether the caller holds the permission on `scope` or on any part of it.
+    pub fn may_in_part(&self, permission: Permission, scope: Scope) -> bool {
+        let mut own = self.visible().into_iter();
+        self.may(permission, scope)
+            || own.any(|inner| scope.contains(inner) && self.may(permission, inner))
     }
 
     fn check(&self, permission: Permission, scope: Scope) -> Result<(), Denied> {
@@ -223,6 +250,22 @@ impl<'a, R> Reach<'a, R> {
     pub fn scopes(&self) -> &[Scope] {
         &self.scopes
     }
+
+    /// Where the caller holds both rights.
+    pub fn also<S>(&self, other: &Reach<'_, S>) -> Result<Vec<Scope>, DomainError> {
+        let narrower = |one: &Scope| {
+            let of_other = other.scopes.iter().filter(|two| one.contains(**two));
+            let is_inside = other.scopes.iter().any(|two| two.contains(*one));
+            let own = is_inside.then_some(*one);
+            own.into_iter().chain(of_other.copied()).collect::<Vec<_>>()
+        };
+        let mut both: Vec<Scope> = self.scopes.iter().flat_map(narrower).collect();
+        both.dedup();
+        if both.is_empty() {
+            return Err(ErrorCode::PermissionDenied.into());
+        }
+        Ok(both)
+    }
 }
 
 #[cfg(test)]
@@ -304,6 +347,20 @@ mod tests {
             let refused = caller.reach(right::CredentialManage, within).unwrap_err();
             assert_eq!(refused.code(), code);
         }
+    }
+
+    #[test]
+    fn two_rights_count_only_where_both_are_held() {
+        let caller = caller(&[
+            (BuiltinRole::Admin, workspace(1), None),
+            (BuiltinRole::Viewer, workspace(2), None),
+            (BuiltinRole::Admin, project(3), None),
+        ]);
+        let read = caller.reach(right::MetricsRead, Scope::Instance).unwrap();
+        let export = caller.reach(right::ExportCreate, Scope::Instance).unwrap();
+        assert_eq!(read.also(&export).unwrap(), [workspace(1), project(3)]);
+        let read = caller.reach(right::MetricsRead, workspace(2)).unwrap();
+        assert!(read.also(&export).is_err());
     }
 
     #[test]

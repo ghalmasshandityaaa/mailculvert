@@ -11,8 +11,8 @@ use std::{
 };
 
 use mailculvert_app::{
-    admin::AdminStore as _,
-    identity::{Identity, Passwords},
+    admin::{AdminStore as _, Changes},
+    identity::{Directory, Identity, Passwords},
     ports::{BoxFuture, Clock},
 };
 use mailculvert_crypto::{Keyring, PasswordError, Secret, Verdict};
@@ -22,7 +22,8 @@ use mailculvert_domain::{
     submission::TenantScope,
     time::Timestamp,
 };
-use mailculvert_testkit::fixture;
+use mailculvert_testkit::{fixture, oidc::ScriptedIdp};
+use url::Url;
 
 use super::support::{Backend, SystemEntropy, exec, keyring, new_id, open};
 use crate::{Store, dialect::args};
@@ -79,8 +80,15 @@ pub struct Base {
     pub keyring: Arc<Keyring>,
     pub store: Store,
     pub passwords: Arc<PlainPasswords>,
-    pub identity: Identity,
+    pub identity: Arc<Identity>,
+    pub directory: Directory,
+    /// The only provider that the directory can reach.
+    pub idp: Arc<ScriptedIdp>,
 }
+
+/// Where the dashboard of the tests is.
+pub const ORIGIN: &str = "http://localhost:8080";
+pub const ISSUER: &str = "https://id.example.com";
 
 pub async fn base(backend: &Backend) -> Base {
     let db = backend.empty().await.connect().await;
@@ -96,12 +104,24 @@ pub async fn base(backend: &Backend) -> Base {
         clock.clone(),
         Arc::new(SystemEntropy),
     );
+    let origin = Url::parse(ORIGIN).unwrap();
+    let identity = Arc::new(identity.with_passkeys(&origin));
+    let idp = ScriptedIdp::new(ISSUER, clock.clone());
+    let directory = Directory::new(
+        Arc::new(store.clone()),
+        identity.clone(),
+        idp.clone(),
+        Changes::default(),
+        origin,
+    );
     Base {
         clock,
         keyring,
         store,
         passwords,
         identity,
+        directory,
+        idp,
     }
 }
 

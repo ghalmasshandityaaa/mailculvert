@@ -9,7 +9,10 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use mailculvert_app::identity::{FieldError, Refusal};
+use mailculvert_app::{
+    identity::{FieldError, Refusal},
+    keys::KeyRefusal,
+};
 use mailculvert_domain::{
     error::{DomainError, ErrorCode},
     id::RequestId,
@@ -82,6 +85,22 @@ impl Failure {
         }
     }
 
+    pub fn with_status(self, status: StatusCode) -> Self {
+        Self { status, ..self }
+    }
+
+    /// Only this API knows that an input can be switched off.
+    pub fn input_disabled() -> Self {
+        Self {
+            code: "input_disabled",
+            title: "This input is switched off.",
+            ..Self::with_detail(
+                ErrorCode::PermissionDenied,
+                "An administrator has switched off submission over REST. Nothing was accepted.",
+            )
+        }
+    }
+
     pub const fn status(&self) -> StatusCode {
         self.status
     }
@@ -143,8 +162,9 @@ impl From<ErrorCode> for Failure {
     }
 }
 
-/// The API contract names two codes that the domain does not have, because only this API uses them:
-/// `verification_required` and `last_account`.
+/// The API contract names codes that the domain does not have, because only this API uses them:
+/// `verification_required`, `last_account`, `last_project`, `last_input`, `channel_in_use`,
+/// `last_administrator` and `account_test_failed`.
 impl From<Refusal> for Failure {
     fn from(refusal: Refusal) -> Self {
         match refusal {
@@ -166,7 +186,51 @@ impl From<Refusal> for Failure {
                 title: "A recent verification is required.",
                 ..Self::with_detail(
                     ErrorCode::PermissionDenied,
-                    "Confirm your password to continue, or sign in again.",
+                    "Confirm your password or second factor to continue, or sign in again.",
+                )
+            },
+            Refusal::Blocked(reason) => Self::with_detail(ErrorCode::Conflict, reason),
+            Refusal::LastAdministrator => Self {
+                code: "last_administrator",
+                title: "This is the last super administrator.",
+                ..Self::with_detail(
+                    ErrorCode::Conflict,
+                    "Nobody could administer this instance any more. Give the role to somebody else first.",
+                )
+            },
+            Refusal::ChannelInUse(rules) => Self {
+                code: "channel_in_use",
+                title: "Alert rules use this channel.",
+                ..Self::with_detail(
+                    ErrorCode::Conflict,
+                    format!("Take it out of these rules first: {}.", rules.join(", ")),
+                )
+            },
+            Refusal::LastInput => Self {
+                code: "last_input",
+                title: "This is the last enabled input.",
+                ..Self::with_detail(
+                    ErrorCode::Conflict,
+                    "Nothing could submit mail any more. Enable another input in the same change.",
+                )
+            },
+            Refusal::LastProject => Self {
+                code: "last_project",
+                title: "This is the last project in use.",
+                ..Self::with_detail(
+                    ErrorCode::Conflict,
+                    "Nothing here could take mail any more: every credential would be refused and every source \
+                     would stop, until a project is brought back or created.",
+                )
+            },
+            Refusal::TestFailed(step) => Self {
+                code: "account_test_failed",
+                title: "The new settings did not pass the test.",
+                ..Self::with_detail(
+                    ErrorCode::ValidationFailed,
+                    format!(
+                        "Nothing was changed, and the account goes on with its old settings. {step}"
+                    ),
                 )
             },
             Refusal::LastAccount => Self {
@@ -176,6 +240,22 @@ impl From<Refusal> for Failure {
                     ErrorCode::Conflict,
                     "No other account can send mail. Messages will wait until one is enabled.",
                 )
+            },
+        }
+    }
+}
+
+impl From<KeyRefusal> for Failure {
+    fn from(refusal: KeyRefusal) -> Self {
+        let code = refusal.code();
+        let title = "The keys do not allow this now.";
+        match refusal {
+            KeyRefusal::Refused(refusal) => refusal.into(),
+            KeyRefusal::Unknown => ErrorCode::NotFound.into(),
+            other => Self {
+                code,
+                title,
+                ..Self::with_detail(ErrorCode::Conflict, other.to_string())
             },
         }
     }

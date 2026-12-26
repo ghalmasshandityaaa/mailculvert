@@ -1,10 +1,19 @@
 //! Who is asking, and what they may do (architecture section 9): the first administrator, sign-in,
-//! sessions, and the one check that every administrative use case requires as an argument.
+//! sessions, and the one check that every administrative use case requires as an argument. Who else gets in
+//! is in [`Directory`].
 
 mod access;
 mod audit;
+mod challenge;
+mod directory;
+mod factors;
+mod invitations;
+mod members;
+mod recovery;
+mod service_accounts;
 mod sessions;
 mod setup;
+mod single_sign_on;
 mod throttle;
 
 use std::{net::IpAddr, sync::Arc};
@@ -19,12 +28,35 @@ use mailculvert_domain::{
     time::Timestamp,
 };
 
+use url::Url;
+use webauthn_rs::prelude::Webauthn;
+
 use crate::ports::{BoxFuture, Clock, Entropy, StoreError};
 
 pub use access::{Caller, Proof, Reach, Right, right};
 pub use audit::{Actor, AuditEntry};
-pub use sessions::{RECENT, Session, SignedIn, User};
+pub use challenge::UsedChallenge;
+pub use directory::{
+    Admission, Admitted, Directory, DirectoryStore, Expiring, Factors, GrantRecord, IdentityLink,
+    IdentityProvider, Invitation, LinkedUser, Member, NewGrant, NewInvitation, NewLink, NewPasskey,
+    NewRecovery, NewServiceToken, OpenSession, PasskeyRecord, PastLogin, ProviderRule, Recoverable,
+    Recovery, RecoveryRows, RoleRecord, RoleRef, SecuritySettings, ServiceAccount, ServiceLogin,
+    ServiceToken, for_service_account,
+};
+pub use factors::{
+    Factor, FactorUse, PasskeyAnswer, PasskeyChallenge, StoredPasskey, TotpEnrollment,
+};
+pub use invitations::{InvitationDraft, Invited};
+pub use members::{Held, RoleDraft};
+pub use recovery::RecoveryCode;
+pub use service_accounts::{IssuedServiceToken, ServiceTokenDraft};
+pub use sessions::{RECENT, SecondFactorNeed, Session, SignedIn, User};
 pub use setup::FirstAdministrator;
+pub use single_sign_on::{
+    Departure, ProviderDraft, Return, SignInOptions, Web, WebError, WebRequest, WebResponse,
+};
+
+pub use throttle::network;
 
 use throttle::Throttle;
 
@@ -38,12 +70,30 @@ pub enum Refusal {
     /// The resource has a newer version than the caller saw.
     #[error("the resource has a newer version")]
     Stale,
-    /// The caller must confirm the password again.
+    /// The caller must confirm the password or second factor again.
     #[error("a recent verification is required")]
     VerificationRequired,
     /// Nothing could send mail any more. The caller may acknowledge that and repeat the request.
     #[error("this is the last enabled account")]
     LastAccount,
+    /// Nobody could administer the instance any more.
+    #[error("this would shut out the last super administrator")]
+    LastAdministrator,
+    /// No mail could come in any more.
+    #[error("at least one input must stay enabled")]
+    LastInput,
+    /// The names of the rules that would lose their alert channel.
+    #[error("rules use this channel")]
+    ChannelInUse(Vec<String>),
+    /// No project could take mail any more. The caller may acknowledge that and repeat the request.
+    #[error("this is the last project in use")]
+    LastProject,
+    /// New settings of an account that sends did not pass its test. The text says which step failed.
+    #[error("the new settings did not pass the test: {0}")]
+    TestFailed(String),
+    /// The settings or another resource do not allow it. The text says what to do.
+    #[error("{0}")]
+    Blocked(&'static str),
     /// The state of the resource does not allow it. The text names states only.
     #[error(transparent)]
     NotPossible(#[from] InvalidTransition),
@@ -159,7 +209,8 @@ pub struct NewUser {
     /// In lowercase.
     pub email: String,
     pub display_name: Name,
-    pub password_hash: String,
+    /// `None` for somebody who comes in through a provider.
+    pub password_hash: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -169,6 +220,24 @@ pub struct UserRecord {
     pub display_name: String,
     pub password_hash: Option<String>,
     pub disabled: bool,
+    /// Has an authenticator app or a passkey.
+    pub second_factor: bool,
+}
+
+/// A user with what a sign-in compares.
+#[derive(Debug)]
+pub struct LoginRecord {
+    pub user: UserRecord,
+    pub totp: Option<Secret<Vec<u8>>>,
+    /// Off when the instance accepts no passwords.
+    pub password_sign_in: bool,
+}
+
+/// Where a second factor is required.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SecondFactorRule {
+    pub instance: bool,
+    pub workspaces: Vec<WorkspaceId>,
 }
 
 /// `created_at`, `last_seen_at` and `verified_at` all start as `created_at`.
@@ -182,6 +251,8 @@ pub struct NewSession {
     pub expires_at: Timestamp,
     pub source: IpAddr,
     pub user_agent: String,
+    /// It began with a second factor.
+    pub second_factor: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -194,6 +265,9 @@ pub struct SessionRecord {
     pub verified_at: Timestamp,
     pub expires_at: Timestamp,
     pub revoked_at: Option<Timestamp>,
+    /// A second factor was shown in this session.
+    pub second_factor: bool,
+    pub required: SecondFactorRule,
     /// All grants of the user, also expired ones.
     pub grants: Vec<Grant>,
 }
@@ -205,7 +279,8 @@ pub struct LoginEvent {
     /// `None` when no such user exists.
     pub user: Option<UserId>,
     pub at: Timestamp,
-    /// `password` for a sign-in, `verify` for a repeated check, `setup` for the first administrator.
+    /// `password`, `passkey`, `oidc`, `invitation` or `recovery` for a sign-in, `verify` for a repeated
+    /// check, `setup` for the first administrator.
     pub method: &'static str,
     pub succeeded: bool,
     pub source: IpAddr,
@@ -223,14 +298,15 @@ pub trait IdentityStore: Send + Sync + 'static {
         audit: AuditEntry,
     ) -> BoxFuture<'_, Result<(), StoreError>>;
 
-    /// Counts one attempt against the stored code (`failed_attempts`) and returns it, unless it is
-    /// used, expired, or had `max_attempts` attempts before. Counting first bounds guesses made at
-    /// the same time.
-    fn attempt_setup_code(
-        &self,
+    /// Counts one attempt against the code with this identifier (`failed_attempts`) and returns it,
+    /// unless it is used, expired, or had `max_attempts` attempts before. Counting first bounds guesses
+    /// made at the same time. Whoever does not know the identifier cannot use up the code.
+    fn attempt_setup_code<'a>(
+        &'a self,
+        id: &'a str,
         now: Timestamp,
         max_attempts: u32,
-    ) -> BoxFuture<'_, Result<Option<SetupCode>, StoreError>>;
+    ) -> BoxFuture<'a, Result<Option<SetupCode>, StoreError>>;
 
     /// Consumes the code and writes the user, an instance-wide `super_admin` grant, workspace,
     /// project, session, login event and audit entry. Returns false and changes nothing when a user
@@ -244,18 +320,26 @@ pub trait IdentityStore: Send + Sync + 'static {
     fn user_by_email<'a>(
         &'a self,
         email: &'a str,
-    ) -> BoxFuture<'a, Result<Option<UserRecord>, StoreError>>;
+    ) -> BoxFuture<'a, Result<Option<LoginRecord>, StoreError>>;
 
-    /// Writes session and login event, and replaces the password hash if one is given.
+    /// By the SHA-256 of its credential ID, in hexadecimal digits.
+    fn passkey<'a>(
+        &'a self,
+        credential_hash: &'a str,
+    ) -> BoxFuture<'a, Result<Option<(LoginRecord, StoredPasskey)>, StoreError>>;
+
+    /// Writes session and login event, and replaces the password hash if one is given. Uses up the
+    /// second factor; false, and nothing changed, when it was used before or is no factor of the user.
     /// `replaces` is the session this browser had before; it is revoked.
     fn create_session(
         &self,
         session: NewSession,
         replaces: Option<SessionId>,
         rehashed: Option<String>,
+        factor: Option<FactorUse>,
         login: LoginEvent,
         audit: AuditEntry,
-    ) -> BoxFuture<'_, Result<(), StoreError>>;
+    ) -> BoxFuture<'_, Result<bool, StoreError>>;
 
     fn record_login(&self, login: LoginEvent) -> BoxFuture<'_, Result<(), StoreError>>;
 
@@ -265,13 +349,15 @@ pub trait IdentityStore: Send + Sync + 'static {
     fn touch_session(&self, id: SessionId, now: Timestamp)
     -> BoxFuture<'_, Result<(), StoreError>>;
 
-    /// Sets `verified_at` and writes the login event.
+    /// Sets `verified_at` and writes the login event. Uses up the second factor, which then also counts
+    /// for the session, like [`IdentityStore::create_session`].
     fn mark_verified(
         &self,
         id: SessionId,
+        factor: Option<FactorUse>,
         login: LoginEvent,
         audit: AuditEntry,
-    ) -> BoxFuture<'_, Result<(), StoreError>>;
+    ) -> BoxFuture<'_, Result<bool, StoreError>>;
 
     fn revoke_session(
         &self,
@@ -290,6 +376,8 @@ pub struct Identity {
     clock: Arc<dyn Clock>,
     entropy: Arc<dyn Entropy>,
     throttle: Throttle,
+    /// `None` where passkeys cannot work.
+    webauthn: Option<Webauthn>,
 }
 
 impl Identity {
@@ -307,6 +395,15 @@ impl Identity {
             clock,
             entropy,
             throttle: Throttle::default(),
+            webauthn: None,
+        }
+    }
+
+    /// Accepts passkeys that were made for this address. It needs a name: WebAuthn knows no IP addresses.
+    pub fn with_passkeys(self, origin: &Url) -> Self {
+        Self {
+            webauthn: factors::webauthn(origin),
+            ..self
         }
     }
 

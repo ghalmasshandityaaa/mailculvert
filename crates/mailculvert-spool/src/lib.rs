@@ -10,7 +10,7 @@ use std::{
     collections::HashSet,
     error::Error,
     fmt, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -130,6 +130,45 @@ impl Spool {
     pub async fn delete(&self, id: PayloadId) -> Result<(), StoreError> {
         let inner = self.inner.clone();
         blocking(move || inner.directories.remove(id).map_err(io_error)).await
+    }
+}
+
+/// The encrypted body in the file of `id`, without opening the spool: for copies and backups, also next to
+/// the process that holds it. `None` without a file.
+pub async fn read_ciphertext(
+    directory: &Path,
+    id: PayloadId,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    let path = files::body_in(directory, id);
+    blocking(move || match std::fs::read(path) {
+        Ok(body) => Ok(Some(body)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_error(error)),
+    })
+    .await
+}
+
+/// The free space below which a spool in this directory takes nothing. For a process that does not open it.
+pub struct FreeSpace(Option<Reserve>);
+
+impl FreeSpace {
+    /// Zero turns the check off.
+    pub fn new(directory: &Path, reserve_bytes: u64) -> Result<Self, StoreError> {
+        Ok(Self(match reserve_bytes {
+            0 => None,
+            floor => Some(Reserve::new(directory, floor).map_err(io_error)?),
+        }))
+    }
+
+    /// Bytes that are free, and the reserve. `None` when the check is off.
+    pub fn read(&self) -> Option<(u64, u64)> {
+        let reserve = self.0.as_ref()?;
+        Some((reserve.available(), reserve.floor))
+    }
+
+    pub fn has_room(&self) -> bool {
+        let reserve = self.0.as_ref();
+        reserve.is_none_or(|reserve| reserve.available() >= reserve.floor)
     }
 }
 

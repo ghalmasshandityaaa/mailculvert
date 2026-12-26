@@ -19,6 +19,7 @@ use std::{
 use bytes::Bytes;
 use futures_util::stream;
 use mailculvert_app::{
+    header::Scan,
     ports::BoxFuture,
     submit::{Envelope, Structured, SubmitError, Submitted, Submitter},
 };
@@ -83,10 +84,7 @@ impl Incoming for Sink {
         Box::pin(async { Ok(()) })
     }
 
-    fn finish(
-        self: Box<Self>,
-        _: Option<String>,
-    ) -> BoxFuture<'static, Result<Submitted, SubmitError>> {
+    fn finish(self: Box<Self>, _: Scan) -> BoxFuture<'static, Result<Submitted, SubmitError>> {
         Box::pin(async {
             Ok(Submitted::Created {
                 submission: SubmissionId::new(fixture::START, [1; 10]),

@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 mailculvert-app.workspace = true
+mailculvert-crypto.workspace = true
 mailculvert-domain.workspace = true
 mailculvert-smtp.workspace = true
 aws-lc-rs.workspace = true

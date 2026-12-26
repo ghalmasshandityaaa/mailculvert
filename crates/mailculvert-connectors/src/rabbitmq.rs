@@ -64,6 +64,7 @@ struct RabbitMq {
     queue: String,
     dead_letters: Option<String>,
     prefetch: u16,
+    limit: u64,
     egress: Egress,
 }
 
@@ -76,7 +77,8 @@ pub(crate) fn client(source: &StoredSource, shared: &Shared) -> Outcome<Box<dyn 
         virtual_host: settings.text("virtual_host")?,
         queue: settings.text("queue")?,
         dead_letters: settings.optional("dead_letter_queue")?,
-        prefetch: u16::try_from(source.record.prefetch).unwrap_or(u16::MAX),
+        prefetch: u16::try_from(shared.at_once(&source.record)).unwrap_or(u16::MAX),
+        limit: shared.limit(&source.record),
         egress: shared.egress.clone(),
     }))
 }
@@ -215,6 +217,7 @@ impl RabbitMq {
             refusals,
             consumer: Mutex::new(consumer),
             place: (self.virtual_host.clone(), self.queue.clone()),
+            limit: self.limit,
         })
     }
 }
@@ -255,6 +258,7 @@ struct RabbitSession {
     consumer: Mutex<Consumer>,
     /// Virtual host and queue.
     place: (String, String),
+    limit: u64,
 }
 
 impl Session for RabbitSession {
@@ -321,18 +325,22 @@ impl RabbitSession {
             let text = serde_json::to_string(&(host, queue, id.as_str())).ok()?;
             SourcePosition::try_from(text).ok()
         });
+        let size = delivery.data.len() as u64;
         // The dead-letter queue gets an exact copy, so only without one the body can be moved.
-        let body = match self.refusals {
-            Some(_) => delivery.data.clone(),
-            None => std::mem::take(&mut delivery.data),
+        let message = match self.refusals {
+            Some(_) => Payload::copy(envelope.as_deref(), &delivery.data, self.limit),
+            None => Ok(Payload {
+                envelope,
+                body: std::mem::take(&mut delivery.data),
+            }),
         };
         Arrival {
             position: position.ok_or(Refusal::new(
                 ErrorCode::ValidationFailed,
                 "The message has no usable message_id, so a repeated delivery could not be recognized.",
             )),
-            size: body.len() as u64,
-            message: Ok(Payload { envelope, body }),
+            size,
+            message,
             attempt: earlier.saturating_add(1),
             receipt: Box::new(RabbitReceipt {
                 delivery,

@@ -15,6 +15,14 @@ fn connection(kind: &'static str, host: &str, port: u16) -> Connection {
     let mut settings = json!({ "host": host, "port": port, "tls": "verify", "username": "canary" });
     let more = match kind {
         "rabbitmq" => json!({ "queue": "mail" }),
+        "nats" => json!({ "subject": "mail" }),
+        "jetstream" => json!({ "stream": "MAIL", "consumer": "gateway" }),
+        "kafka" => json!({ "topic": "mail", "group": "gateway" }),
+        "redis_stream" => json!({ "stream": "mail", "group": "gateway" }),
+        "sqs" => json!({
+            "region": "eu-central-1", "account": "1", "queue": "mail", "access_key_id": "canary",
+        }),
+        "mqtt" => json!({ "client_id": "gateway", "topic": "mail" }),
         _ => json!({ "database": "shop", "table": "mail_outbox" }),
     };
     for (name, value) in more.as_object().unwrap() {
@@ -32,7 +40,17 @@ async fn a_private_address_without_an_allowance_is_never_contacted() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let installation = Installation::create().await;
-    for kind in ["rabbitmq", "postgres_outbox", "mysql_outbox"] {
+    for kind in [
+        "rabbitmq",
+        "postgres_outbox",
+        "mysql_outbox",
+        "nats",
+        "jetstream",
+        "mqtt",
+        "kafka",
+        "redis_stream",
+        "sqs",
+    ] {
         for host in ["127.0.0.1", "localhost", "2130706433", "::ffff:127.0.0.1"] {
             let connection = connection(kind, host, port);
             let world = installation.start(&connection, Mood::Normal).await;

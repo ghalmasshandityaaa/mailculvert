@@ -31,6 +31,38 @@ pub struct FirstAdministrator {
     pub password: Secret<String>,
 }
 
+pub(super) fn check_name(text: String, errors: &mut Vec<FieldError>) -> Option<Name> {
+    let name = Name::try_from(text).ok();
+    if name.is_none() {
+        errors.push(FieldError::new(
+            "display_name",
+            "invalid",
+            "A name has 1 to 100 characters.",
+        ));
+    }
+    name
+}
+
+pub(super) fn check_password(
+    path: &'static str,
+    password: &Secret<String>,
+    errors: &mut Vec<FieldError>,
+) {
+    if password.expose().chars().count() < MIN_PASSWORD {
+        errors.push(FieldError::new(
+            path,
+            "too_short",
+            "Use at least 12 characters.",
+        ));
+    } else if password.expose().len() > MAX_PASSWORD {
+        errors.push(FieldError::new(
+            path,
+            "too_long",
+            "The password is too long.",
+        ));
+    }
+}
+
 impl Identity {
     pub async fn has_administrator(&self) -> Result<bool, DomainError> {
         self.store.has_administrator().await.map_err(storage)
@@ -89,41 +121,22 @@ impl Identity {
                 "This is not a valid email address.",
             ));
         }
-        let display_name = Name::try_from(request.display_name);
-        if display_name.is_err() {
-            errors.push(FieldError::new(
-                "display_name",
-                "invalid",
-                "A name has 1 to 100 characters.",
-            ));
-        }
-        let length = request.password.expose().chars().count();
-        if length < MIN_PASSWORD {
-            errors.push(FieldError::new(
-                "password",
-                "too_short",
-                "Use at least 12 characters.",
-            ));
-        } else if request.password.expose().len() > MAX_PASSWORD {
-            errors.push(FieldError::new(
-                "password",
-                "too_long",
-                "The password is too long.",
-            ));
-        }
-        let (Ok(email), Ok(display_name), true) = (email, display_name, errors.is_empty()) else {
+        let display_name = check_name(request.display_name, &mut errors);
+        check_password("password", &request.password, &mut errors);
+        let (Ok(email), Some(display_name), true) = (email, display_name, errors.is_empty()) else {
             return Err(Refusal::Invalid(errors));
         };
 
         let now = self.clock.now();
-        let attempt = self.store.attempt_setup_code(now, CODE_ATTEMPTS).await?;
-        let text = request.code.expose().trim();
-        let code = attempt.filter(|stored| {
-            ParsedToken::parse(text).is_some_and(|parsed| {
-                parsed.kind() == TokenKind::SetupCode
-                    && self.keyring.verify_token(&parsed, &stored.verifier)
-            })
-        });
+        let parsed = ParsedToken::parse(request.code.expose().trim());
+        let mut code = None;
+        if let Some(parsed) = parsed.filter(|parsed| parsed.kind() == TokenKind::SetupCode) {
+            let store = &self.store;
+            let attempt = store.attempt_setup_code(parsed.lookup(), now, CODE_ATTEMPTS);
+            code = attempt
+                .await?
+                .filter(|stored| self.keyring.verify_token(&parsed, &stored.verifier));
+        }
         let Some(code) = code else {
             tracing::warn!(event = "setup.refused", request = %visit.request);
             return Err(Refusal::Invalid(vec![FieldError::new(
@@ -137,7 +150,7 @@ impl Identity {
         let user = UserId::new(now, random(&*self.entropy));
         let workspace = WorkspaceId::new(now, random(&*self.entropy));
         let project = ProjectId::new(now, random(&*self.entropy));
-        let (session, cookie) = self.new_session(user, visit, now)?;
+        let (session, cookie) = self.new_session(user, visit, now, false)?;
         let name = |text: &str| Name::try_from(text.to_owned()).map_err(|_| ErrorCode::Internal);
         let mut audit = self.session_audit("setup.complete", session.id, user, visit, now);
         audit.resource = user.to_string();
@@ -150,7 +163,7 @@ impl Identity {
                     id: user,
                     email: email.as_str().to_ascii_lowercase(),
                     display_name,
-                    password_hash: hash.map_err(hashing)?,
+                    password_hash: Some(hash.map_err(hashing)?),
                 },
                 grant: GrantId::new(now, random(&*self.entropy)),
                 workspace: (workspace, name("Default")?),

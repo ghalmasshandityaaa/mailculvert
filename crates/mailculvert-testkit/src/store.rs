@@ -531,6 +531,7 @@ impl State {
             handed_over: job.handed_over.iter().copied().collect(),
             attempts: job.finished_attempts(),
             sender_allowed: job.sender_allowed,
+            project_open: true,
             replayed_by,
         })
     }
@@ -660,6 +661,7 @@ impl State {
             Origin::Rest { .. } => "rest",
             Origin::Connector { .. } => "connector",
             Origin::Test { .. } => "test",
+            Origin::Alert { .. } => "alert",
         };
         let (tenant, now) = (parts.tenant, parts.received_at);
         let addresses = parts.recipients.as_slice();

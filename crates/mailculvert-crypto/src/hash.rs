@@ -3,7 +3,10 @@
 use std::fmt;
 
 use aws_lc_rs::{constant_time::verify_slices_are_equal, hmac, rand};
-use mailculvert_domain::{id::WorkspaceId, submission::EmailAddress};
+use mailculvert_domain::{
+    id::{UserId, WorkspaceId},
+    submission::EmailAddress,
+};
 
 use crate::{CryptoError, Keyring, Secret, envelope::push_part};
 
@@ -11,6 +14,7 @@ use crate::{CryptoError, Keyring, Secret, envelope::push_part};
 const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 const LOOKUP_LEN: usize = 16;
 const SECRET_LEN: usize = 32;
+const RECOVERY_LEN: usize = 16;
 
 fn finish(context: hmac::Context) -> [u8; 32] {
     let mut out = [0; 32];
@@ -53,14 +57,21 @@ pub enum TokenKind {
     SmtpPassword,
     Session,
     SetupCode,
+    ServiceAccount,
+    Invitation,
+    /// Lets a super administrator back in, from the server's console.
+    AdminRecovery,
 }
 
 impl TokenKind {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 7] = [
         Self::ApiKey,
         Self::SmtpPassword,
         Self::Session,
         Self::SetupCode,
+        Self::ServiceAccount,
+        Self::Invitation,
+        Self::AdminRecovery,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -69,6 +80,9 @@ impl TokenKind {
             Self::SmtpPassword => "smtp",
             Self::Session => "session",
             Self::SetupCode => "setup",
+            Self::ServiceAccount => "service",
+            Self::Invitation => "invite",
+            Self::AdminRecovery => "recover",
         }
     }
 }
@@ -184,6 +198,49 @@ impl Keyring {
     /// Compares in constant time.
     pub fn verify_token(&self, token: &ParsedToken<'_>, verifier: &[u8]) -> bool {
         verify_slices_are_equal(&self.token_verifier(token.text), verifier).is_ok()
+    }
+
+    /// A second factor to write down: `xxxx-xxxx-xxxx-xxxx`, with 80 random bits. Show it once and store
+    /// the verifier.
+    pub fn issue_recovery_code(
+        &self,
+        user: UserId,
+    ) -> Result<(Secret<String>, [u8; 32]), CryptoError> {
+        let mut random = Secret::new([0; RECOVERY_LEN]);
+        rand::fill(random.expose_mut()).map_err(|_| CryptoError::Entropy)?;
+        let mut code = Secret::new(String::with_capacity(RECOVERY_LEN + 3));
+        for (index, byte) in random.expose().iter().enumerate() {
+            if index > 0 && index % 4 == 0 {
+                code.expose_mut().push('-');
+            }
+            let digit = ALPHABET[usize::from(byte % 32)];
+            code.expose_mut().push(char::from(digit));
+        }
+        let verifier = self
+            .recovery_code_verifier(user, code.expose())
+            .ok_or(CryptoError::Malformed)?;
+        Ok((code, verifier))
+    }
+
+    /// `None` when the text cannot be such a code. Case, spaces and hyphens do not matter.
+    pub fn recovery_code_verifier(&self, user: UserId, text: &str) -> Option<[u8; 32]> {
+        let mut code = Secret::new(String::with_capacity(RECOVERY_LEN));
+        for c in text.chars().filter(|c| !matches!(c, ' ' | '-')) {
+            let c = c.to_ascii_lowercase();
+            let known = u8::try_from(c).is_ok_and(|byte| ALPHABET.contains(&byte));
+            if !known || code.expose().len() == RECOVERY_LEN {
+                return None;
+            }
+            code.expose_mut().push(c);
+        }
+        if code.expose().len() < RECOVERY_LEN {
+            return None;
+        }
+        // No token starts like this.
+        let mut context = hmac::Context::with_key(&self.token);
+        context.update(format!("recovery\0{user}\0").as_bytes());
+        context.update(code.expose().as_bytes());
+        Some(finish(context))
     }
 
     /// Covers the whole text, so a verifier fits neither another kind nor another lookup.
@@ -346,6 +403,28 @@ mod tests {
             assert!(!ring.verify_token(&parsed, &other.verifier));
             assert!(!ring.verify_token(&parsed, &issued.verifier[..31]));
             assert!(!ring.verify_token(&parsed, &[]));
+        }
+    }
+
+    #[test]
+    fn a_recovery_code_fits_one_user_however_it_is_typed() {
+        let dir = TestDir::new("hash-recovery");
+        let ring = keyring(&dir);
+        let user = |n| UserId::new(mailculvert_domain::time::Timestamp::from_micros(0), [n; 10]);
+        let (code, verifier) = ring.issue_recovery_code(user(1)).unwrap();
+        let text = code.expose();
+        assert_eq!(text.len(), 19);
+        for typed in [
+            text.clone(),
+            text.to_uppercase(),
+            text.replace('-', ""),
+            text.replace('-', " "),
+        ] {
+            assert_eq!(ring.recovery_code_verifier(user(1), &typed), Some(verifier));
+        }
+        assert_ne!(ring.recovery_code_verifier(user(2), text), Some(verifier));
+        for bad in ["", "123456", &text[1..], &format!("{text}0"), "é"] {
+            assert_eq!(ring.recovery_code_verifier(user(1), bad), None, "{bad}");
         }
     }
 

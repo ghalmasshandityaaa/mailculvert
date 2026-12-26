@@ -16,8 +16,8 @@ use mailculvert_app::{
     identity::AuditEntry,
     ports::{BoxFuture, Clock, Entropy, StoreError},
     sources::{
-        InputSet, InputSetChange, Quarantined, SourceHealth, SourceJournal, SourceRecord,
-        SourceState, SourceStore, StoredSecrets,
+        InputSet, InputSetChange, Quarantined, SourceForm, SourceHealth, SourceJournal,
+        SourceRecord, SourceState, SourceStore, StoredSecrets,
     },
     submit::{Envelope, SubmitError, Submitted, Submitter},
 };
@@ -154,10 +154,13 @@ impl Connection {
         }
     }
 
+    /// The password goes to the one secret field of the form.
     pub fn secrets(&self) -> StoredSecrets {
-        let password = self.password.iter();
-        let secret = password.map(|text| ("password".to_owned(), Secret::new(text.clone())));
-        secret.collect()
+        let form = SourceForm::find(self.kind).unwrap();
+        let field = form.fields.iter().find(|field| field.secret);
+        let given = field.zip(self.password.as_ref());
+        let secret = given.map(|(field, text)| (field.name.to_owned(), Secret::new(text.clone())));
+        secret.into_iter().collect()
     }
 }
 

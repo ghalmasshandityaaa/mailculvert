@@ -8,9 +8,11 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+mailculvert-alerts.workspace = true
 mailculvert-app.workspace = true
 mailculvert-crypto.workspace = true
 mailculvert-domain.workspace = true
+mailculvert-metrics.workspace = true
 aws-lc-rs.workspace = true
 axum.workspace = true
 bytes.workspace = true
@@ -33,11 +35,13 @@ utoipa-axum.workspace = true
 memory-serve.workspace = true
 
 [dev-dependencies]
+mailculvert-providers.workspace = true
 mailculvert-store.workspace = true
 mailculvert-testkit.workspace = true
 reqwest.workspace = true
 stats_alloc.workspace = true
 tracing-subscriber.workspace = true
+url.workspace = true
 
 [lints]
 workspace = true

@@ -2,7 +2,7 @@
 //! change reads the data again under the caller's own permissions.
 
 use mailculvert_domain::{
-    id::{AccountId, MessageId, SessionId},
+    id::{AccountId, IncidentId, MessageId, SessionId},
     permission::{Permission, Scope},
 };
 use tokio::sync::broadcast;
@@ -17,6 +17,17 @@ pub enum Subject {
     Message(MessageId),
     Queue,
     Account(AccountId),
+    /// There are new events in the application log.
+    Log,
+    /// The set of inputs, or how one of them does.
+    Inputs,
+    Incident {
+        id: IncidentId,
+        /// What it takes to hear of it.
+        permission: Permission,
+        /// The scope only uses what the incident is about, so a part of it is enough.
+        is_shared: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +48,19 @@ impl Change {
             Subject::Message(_) | Subject::Queue => {
                 caller.authorize(right::MessageRead, self.scope).is_ok()
             }
+            Subject::Log => caller.authorize(right::SettingsManage, self.scope).is_ok(),
             Subject::Account(_) => caller.authorize(right::ProviderRead, self.scope).is_ok(),
+            // SMTP and REST belong to everybody.
+            Subject::Inputs if self.scope == Scope::Instance => {
+                caller.holds(Permission::ProviderRead)
+            }
+            Subject::Inputs => caller.may(Permission::ProviderRead, self.scope),
+            Subject::Incident {
+                permission,
+                is_shared: true,
+                ..
+            } => caller.may_in_part(permission, self.scope),
+            Subject::Incident { permission, .. } => caller.may(permission, self.scope),
         }
     }
 }
@@ -47,6 +70,8 @@ pub enum Signal {
     Change(Change),
     /// Streams of this session must check it again now.
     SessionEnded(SessionId),
+    /// Somebody's rights changed. Every stream must check its session again now.
+    AccessChanged,
 }
 
 /// Clones share one channel. The memory is bounded by [`BACKLOG`], not by the number of listeners.
@@ -69,6 +94,10 @@ impl Changes {
 
     pub fn session_ended(&self, session: SessionId) {
         let _ = self.0.send(Signal::SessionEnded(session));
+    }
+
+    pub fn access_changed(&self) {
+        let _ = self.0.send(Signal::AccessChanged);
     }
 
     pub fn subscribe(&self) -> Subscription {

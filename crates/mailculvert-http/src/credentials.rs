@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use axum::{extract::State, http::StatusCode};
 use mailculvert_app::{
     admin::{self, CredentialDraft},
@@ -108,17 +110,45 @@ pub async fn create(
         expires_at: expires_at.transpose()?,
     };
     let issued = app.admin.issue_credential(proof, draft).await?;
+    Ok((StatusCode::CREATED, axum::Json(issued_view(&app, issued))))
+}
+
+fn issued_view(app: &App, issued: admin::Issued) -> views::IssuedCredential {
     let endpoint = match issued.credential.kind {
         admin::CredentialKind::Smtp => Some(app.config.smtp_endpoint.clone()),
         admin::CredentialKind::Api => None,
     };
-    let view = views::IssuedCredential {
+    views::IssuedCredential {
         username: issued.credential.lookup.clone(),
         secret: issued.secret.expose().clone(),
         credential: issued.credential.into(),
         smtp_endpoint: endpoint,
-    };
-    Ok((StatusCode::CREATED, axum::Json(view)))
+    }
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RotateCredential {
+    /// How long the secret so far still works, at most 30 days. 0 ends it at once.
+    overlap_seconds: u32,
+}
+
+/// Issues another secret for the same credential. An earlier one than the last stops working at once.
+#[utoipa::path(post, path = "/api/v1/credentials/{id}/rotate", tag = "credentials", params(("id" = String, Path)),
+    request_body = RotateCredential,
+    responses((status = 200, body = views::IssuedCredential), (status = 403, body = Problem), (status = 404, body = Problem),
+        (status = 409, body = Problem), (status = 422, body = Problem)))]
+pub async fn rotate(
+    State(app): State<App>,
+    SignedIn(session): SignedIn,
+    Id(id): Id<CredentialId>,
+    Json(body): Json<RotateCredential>,
+) -> Result<axum::Json<views::IssuedCredential>, Failure> {
+    let scope = app.admin.locate_credential(&session.caller, id).await?;
+    let proof = session.caller.authorize(right::CredentialManage, scope)?;
+    let overlap = Duration::from_secs(body.overlap_seconds.into());
+    let issued = app.admin.rotate_credential(proof, id, overlap).await?;
+    Ok(axum::Json(issued_view(&app, issued)))
 }
 
 /// Takes effect with the next sign-in or request that uses the credential.

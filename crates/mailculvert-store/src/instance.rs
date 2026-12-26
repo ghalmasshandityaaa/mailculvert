@@ -1,6 +1,6 @@
 //! The registry of running instances.
 
-use mailculvert_app::ports::StoreError;
+use mailculvert_app::{keys::InstanceKeys, ports::StoreError};
 use mailculvert_domain::{id::InstanceId, time::Timestamp};
 
 use crate::{
@@ -34,8 +34,10 @@ impl Store {
         } else {
             now.as_micros() - FORGET_AFTER_MICROS
         };
-        let registered = transact!(self.db, |tx| {
-            self.check_epoch(tx).await?;
+        // Also while a move that was interrupted keeps the database frozen: going on with it comes next.
+        let db = self.db.unfenced();
+        let registered = transact!(db, |tx| {
+            let epoch = self.db.check_epoch(tx).await?;
             tx.execute(
                 "DELETE FROM instances WHERE heartbeat_at < ?",
                 &args![forget],
@@ -50,8 +52,9 @@ impl Store {
                 .await?;
             }
             tx.execute(
-                "INSERT INTO instances (id, store_epoch, started_at, heartbeat_at) VALUES (?, ?, ?, ?)",
-                &args![id, self.epoch, now, now],
+                "INSERT INTO instances (id, store_epoch, started_at, heartbeat_at, key_versions)
+                 VALUES (?, ?, ?, ?, ?)",
+                &args![id, epoch, now, now, self.instance_keys()],
             )
             .await?;
             Ok(End::Commit(()))
@@ -61,6 +64,11 @@ impl Store {
             store: self.clone(),
             id,
         })
+    }
+
+    /// For the other instances, which must not retire a version that this one uses.
+    fn instance_keys(&self) -> String {
+        serde_json::to_string(&InstanceKeys::of(&self.keyring)).unwrap_or_default()
     }
 
     /// Instances with a heartbeat at or after `since`.
@@ -91,11 +99,12 @@ impl Instance {
 
     /// Fails with `Retired` when the database was replaced; the instance must then stop.
     pub async fn heartbeat(&self, now: Timestamp) -> Result<(), StoreError> {
-        let beat = transact!(self.store.db, |tx| {
-            self.store.check_epoch(tx).await?;
+        let db = self.store.db.unfenced();
+        let beat = transact!(db, |tx| {
+            self.store.db.check_epoch(tx).await?;
             tx.execute(
-                "UPDATE instances SET heartbeat_at = ? WHERE id = ?",
-                &args![now, self.id],
+                "UPDATE instances SET heartbeat_at = ?, key_versions = ? WHERE id = ?",
+                &args![now, self.store.instance_keys(), self.id],
             )
             .await?;
             Ok(End::Commit(()))
@@ -105,7 +114,8 @@ impl Instance {
 
     /// Removes the instance at an orderly shutdown.
     pub async fn leave(self) -> Result<(), StoreError> {
-        let left = transact!(self.store.db, |tx| {
+        let db = self.store.db.unfenced();
+        let left = transact!(db, |tx| {
             tx.execute("DELETE FROM instances WHERE id = ?", &args![self.id])
                 .await?;
             Ok(End::Commit(()))

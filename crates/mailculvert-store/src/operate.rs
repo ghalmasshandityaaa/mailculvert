@@ -20,8 +20,7 @@ use mailculvert_domain::{
     permission::{Resource, Scope},
     replay::{self, ReplayRefusal, ReplayTerms},
     state::{
-        JobLifecycle, JobState, OperatorOrder, Ordered, RecipientLifecycle, RecipientState,
-        UnknownResolution,
+        JobLifecycle, JobState, OperatorOrder, Ordered, RecipientLifecycle, UnknownResolution,
     },
     submission::{Environment, MessageClass, TenantScope},
     time::Timestamp,
@@ -35,13 +34,15 @@ use crate::{
     db::End,
     dialect::{Arg, Row, Tx, args},
     dispatch::{
-        Ending, Job, NEVER, change_recipient, end_lease, recipient_states, sealed_payload,
-        sender_allowed, suppressed_recipients, tenant,
+        Ending, Job, NEVER, end_lease, recipient_states, sealed_payload, sender_allowed,
+        suppressed_recipients, tenant,
     },
     error::Fault,
     journal::Journal,
     read::{MESSAGE, attempts_of},
+    recipients::{self, Acceptance, Change},
     scope::Place,
+    tenancy::took_mail,
 };
 
 const JOB: Place = Place {
@@ -96,18 +97,6 @@ async fn lock_job(tx: &mut Tx, scope: Scope, message: MessageId) -> Result<Job, 
     Job::load(tx, id).await
 }
 
-/// All recipients of a message, in the order of the envelope.
-async fn recipients(
-    tx: &mut Tx,
-    message: MessageId,
-) -> Result<Vec<(RecipientId, RecipientState)>, Fault> {
-    let sql = "SELECT id, state FROM recipients WHERE message_id = ? ORDER BY position";
-    let rows = tx.rows(sql, &args![message]).await?;
-    rows.iter()
-        .map(|row| Ok((row.parse("id")?, row.parse("state")?)))
-        .collect()
-}
-
 /// Recipients that a provider took, or may have taken, in any attempt.
 async fn handed_over(tx: &mut Tx, message: MessageId) -> Result<Vec<RecipientId>, Fault> {
     let sql = "SELECT DISTINCT x.recipient_id FROM attempts a JOIN attempt_recipients x ON x.attempt_id = a.id
@@ -117,7 +106,7 @@ async fn handed_over(tx: &mut Tx, message: MessageId) -> Result<Vec<RecipientId>
 }
 
 impl Store {
-    async fn take_order(
+    pub(crate) async fn take_order(
         &self,
         tx: &mut Tx,
         (scope, id): (Scope, MessageId),
@@ -146,13 +135,15 @@ impl Store {
             }
             Ordered::Now(state) => {
                 if state == JobState::Cancelled {
-                    for (recipient, from) in recipients(tx, id).await? {
-                        if from.is_pending() {
-                            let to = RecipientLifecycle::from_storage(from).cancel()?.state();
-                            let change = (from, to);
-                            change_recipient(tx, &mut journal, recipient, change, "cancelled", now)
-                                .await?;
-                        }
+                    let mut left = recipients::load(tx, id).await?;
+                    left.retain(|(_, state)| state.is_pending());
+                    if let Some((_, state)) = left.first() {
+                        let change = Change::new(
+                            &left,
+                            RecipientLifecycle::from_storage(*state).cancel()?.state(),
+                            Some("cancelled"),
+                        );
+                        recipients::change(tx, &mut journal, &job.subject, change, now).await?;
                     }
                     lifecycle.cancel(recipient_states(tx, id).await?)?;
                 }
@@ -173,7 +164,7 @@ impl Store {
     async fn resolve_held(&self, tx: &mut Tx, request: &ResolveUnknown) -> Result<JobState, Fault> {
         let (id, now) = (request.message, request.now);
         let job = lock_job(tx, request.scope, id).await?;
-        let before = recipients(tx, id).await?;
+        let before = recipients::load(tx, id).await?;
         let states = before.iter().map(|(_, state)| *state);
         let mut after: Vec<_> = states.map(RecipientLifecycle::from_storage).collect();
         let next = JobLifecycle::from_storage(job.state).resolve_unknown(
@@ -188,11 +179,18 @@ impl Store {
         };
         let mut journal = Journal::new(id);
         journal.operator("unknown_resolved", json!({ "resolution": resolution }));
-        for ((recipient, from), to) in before.into_iter().zip(after) {
-            if from != to.state() {
-                let change = (from, to.state());
-                change_recipient(tx, &mut journal, recipient, change, reason, now).await?;
+        let assumed = Acceptance::assumed(tx, id).await?;
+        for (left, to) in before.iter().zip(after) {
+            if left.1 == to.state() {
+                continue;
             }
+            let accepted = assumed.get(&left.0).filter(|_| to.state().is_accepted());
+            let change = Change {
+                attempt: accepted.map(|accepted| accepted.attempt),
+                accepted,
+                ..Change::new(std::slice::from_ref(left), to.state(), Some(reason))
+            };
+            recipients::change(tx, &mut journal, &job.subject, change, now).await?;
         }
         let ending = Ending {
             state: next.state(),
@@ -230,7 +228,7 @@ impl Store {
             .await?
             .into_iter()
             .collect();
-        let states = recipients(tx, id).await?;
+        let states = recipients::load(tx, id).await?;
         let addresses = submission.parts().recipients.as_slice();
         if states.len() != addresses.len() {
             return Err(Fault::corrupt("recipients"));
@@ -265,6 +263,7 @@ impl Store {
             handed_over: handed_over(tx, id).await?,
             attempts: attempts.collect::<Result<_, Fault>>()?,
             sender_allowed: sender_allowed(tx, &submission, now).await?,
+            project_open: took_mail(tx, submission.parts().tenant).await? == Some(true),
             replayed_by: row.opt_parse("replayed_by")?,
             submission,
         }))
@@ -303,6 +302,7 @@ impl Store {
             external_request_id: None,
             external_message_id: None,
             smtp_session_id: None,
+            client: None,
             parent_message_id: Some(id),
             submission,
             payload: original.payload,

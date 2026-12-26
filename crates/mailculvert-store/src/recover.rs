@@ -1,11 +1,11 @@
 //! Recovery of jobs whose worker disappeared (architecture section 5).
 
 use mailculvert_domain::{
-    id::{JobId, RecipientId},
+    id::JobId,
     quota::Settlement,
     state::{
         AttemptOutcome, JobLifecycle, JobState, RecipientLifecycle, RecipientOutcome,
-        RecipientState, recover_expired_lease,
+        recover_expired_lease,
     },
     time::Timestamp,
 };
@@ -17,7 +17,7 @@ use crate::{
     dispatch::{Achieved, Attempt, Ending, Job, NEVER, close_attempt, end_lease},
     error::Fault,
     journal::{Journal, ReplyCodes},
-    quota,
+    quota, recipients,
 };
 
 /// The reason of a job, and the `error` of an attempt, whose worker disappeared. No provider can cause the
@@ -72,16 +72,7 @@ impl Store {
         }
         let job = Job::load(tx, id).await?;
         let attempt = Attempt::latest(tx, id).await?;
-        let rows = tx
-            .rows(
-                "SELECT id, state FROM recipients WHERE message_id = ? ORDER BY position",
-                &args![job.message],
-            )
-            .await?;
-        let before = rows
-            .iter()
-            .map(|row| Ok((row.parse("id")?, row.parse("state")?)))
-            .collect::<Result<Vec<(RecipientId, RecipientState)>, Fault>>()?;
+        let before = recipients::load(tx, job.subject.message).await?;
         let mut recipients: Vec<RecipientLifecycle> = before
             .iter()
             .map(|(_, state)| RecipientLifecycle::from_storage(*state))
@@ -92,7 +83,7 @@ impl Store {
             &mut recipients,
         )?;
 
-        let mut journal = Journal::new(job.message);
+        let mut journal = Journal::new(job.subject.message);
         let mut attempt_count = job.attempt_count;
         if let Some((attempt, closed)) = attempt.as_ref().zip(recovery.closed_attempt) {
             let unknown = closed.outcome() == Some(AttemptOutcome::Unknown);

@@ -65,6 +65,31 @@ async fn name_server() -> SocketAddr {
 }
 
 #[tokio::test]
+async fn the_role_of_the_container_opens_two_addresses_and_nothing_else() {
+    let policy = Egress::with_network(Arc::new(Script::default()));
+    let check = async |policy: &Egress, host: &str, port: u16| {
+        let to = Destination {
+            host,
+            port,
+            internal_only: true,
+        };
+        policy.check(to).await.is_ok()
+    };
+    assert!(!check(&policy, "169.254.170.2", 80).await);
+    let role = policy.allowing_container_role();
+    for host in ["169.254.170.2", "169.254.170.23"] {
+        assert!(check(&role, host, 80).await);
+        assert!(!check(&role, host, 443).await);
+    }
+    for host in ["169.254.169.254", "169.254.170.3", "127.0.0.1", "10.0.0.1"] {
+        assert!(!check(&role, host, 80).await, "{host}");
+    }
+    // An allowance for a source does not open them.
+    let allowed = policy.allowing("169.254.170.2", 80).unwrap();
+    assert!(!check(&allowed, "169.254.170.2", 80).await);
+}
+
+#[tokio::test]
 async fn records_and_failures_are_told_apart() {
     let server = name_server().await;
     let mut connection = ConnectionConfig::udp();

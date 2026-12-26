@@ -8,15 +8,19 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+mailculvert-alerts.workspace = true
 mailculvert-app.workspace = true
+mailculvert-connectors.workspace = true
 mailculvert-crypto.workspace = true
 mailculvert-domain.workspace = true
 mailculvert-http.workspace = true
+mailculvert-metrics.workspace = true
 mailculvert-providers.workspace = true
 mailculvert-smtp.workspace = true
 mailculvert-spool.workspace = true
 mailculvert-store.workspace = true
 aws-lc-rs.workspace = true
+axum.workspace = true
 clap.workspace = true
 config.workspace = true
 ipnet.workspace = true
@@ -30,9 +34,11 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
+url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+mailculvert-testkit.workspace = true
 reqwest.workspace = true
 testcontainers.workspace = true
 tokio-rustls.workspace = true

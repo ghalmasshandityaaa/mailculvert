@@ -187,6 +187,23 @@ async fn no_secret_and_no_mail_address_is_readable_in_the_files() {
         .store
         .mark_committing(job.lease, started.attempt, at(3));
     committing.await.unwrap();
+    // One event finds its attempt when that settles, and the other one never does.
+    use mailculvert_app::events::{EventKind, ProviderEventStore as _, WebhookEvent};
+    let events = [
+        ("canary-one@recipient.example", started.attempt.to_string()),
+        ("canary-stranger@recipient.example", "other".to_owned()),
+    ];
+    let events = events.map(|(recipient, upstream)| WebhookEvent {
+        id: upstream.clone(),
+        upstream_id: Some(format!("upstream-{upstream}")),
+        recipient: Some(address(recipient)),
+        kind: EventKind::Complained,
+        at: at(3),
+    });
+    site.store
+        .record_events(account, &events, at(3))
+        .await
+        .unwrap();
     let outcomes = [
         RecipientOutcome::Accepted,
         RecipientOutcome::PermanentRejection,
@@ -218,6 +235,7 @@ async fn no_secret_and_no_mail_address_is_readable_in_the_files() {
         "canary-subject",
         "canary-one",
         "canary-two",
+        "canary-stranger",
         "canary-sender",
         "canary-key",
         "canary-body",

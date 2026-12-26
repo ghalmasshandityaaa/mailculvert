@@ -2,7 +2,8 @@
 
 use aws_lc_rs::{constant_time::verify_slices_are_equal, digest, hmac};
 use hyper::header::AUTHORIZATION;
-use mailculvert_domain::{state::ProviderEvent, submission::EmailAddress, time::Timestamp};
+pub(super) use mailculvert_app::events::{BounceClass, EventKind, WebhookEvent};
+use mailculvert_domain::time::Timestamp;
 use mailculvert_smtp::base64;
 
 use crate::http::HeaderMap;
@@ -21,56 +22,6 @@ pub struct WebhookCall<'a> {
 impl WebhookCall<'_> {
     pub(super) fn header(&self, name: &str) -> Option<&str> {
         self.headers.get(name)?.to_str().ok()
-    }
-}
-
-/// One thing that happened to one recipient.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WebhookEvent {
-    /// Stays the same when the provider repeats the call, and differs between recipients.
-    pub id: String,
-    /// What the send reported as `upstream_id`.
-    pub upstream_id: Option<String>,
-    /// `None` when the provider does not say whom the event concerns. It is history then.
-    pub recipient: Option<EmailAddress>,
-    pub kind: EventKind,
-    pub at: Timestamp,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EventKind {
-    /// The provider starts to deliver.
-    Sent,
-    Delivered,
-    /// Not delivered yet; the provider keeps trying.
-    Deferred,
-    /// The provider has given up.
-    Bounced(BounceClass),
-    /// The provider never tried: the recipient is suppressed, or the content refused.
-    Dropped,
-    Complained,
-    Unsubscribed,
-    Opened,
-    Clicked,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BounceClass {
-    Permanent,
-    Transient,
-    Undetermined,
-}
-
-impl EventKind {
-    /// How the event changes the recipient; `None` for history only.
-    pub const fn effect(self) -> Option<ProviderEvent> {
-        match self {
-            Self::Sent => Some(ProviderEvent::ProviderAccepted),
-            Self::Delivered => Some(ProviderEvent::Delivered),
-            Self::Bounced(_) | Self::Dropped => Some(ProviderEvent::Bounced),
-            Self::Complained => Some(ProviderEvent::Complained),
-            Self::Deferred | Self::Unsubscribed | Self::Opened | Self::Clicked => None,
-        }
     }
 }
 

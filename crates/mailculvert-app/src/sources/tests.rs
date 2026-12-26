@@ -110,8 +110,13 @@ fn a_source_stays_in_its_project_and_alone_at_its_place() {
     twin.settings = before.sources[0].settings.clone();
     // The same place, although one spells out the default port.
     twin.settings.insert("port".to_owned(), json!(5671));
-    let refused = before.apply(vec![SetOrder::Put(Box::new(twin))]);
-    assert_eq!(refused, Err(SetRefusal::SamePlace(id(2))));
+    let refused = before.apply(vec![SetOrder::Put(Box::new(twin.clone()))]);
+    assert_eq!(refused, Err(SetRefusal::SamePlace(vec![id(1), id(2)])));
+    // Another workspace learns nothing of it and cannot be kept out.
+    twin.tenant = tenant(2);
+    assert_ne!(twin.tenant.workspace, before.sources[0].tenant.workspace);
+    let both = before.apply(vec![SetOrder::Put(Box::new(twin))]);
+    assert_eq!(both.unwrap().sources.len(), 2);
 
     let edited = before.apply(vec![SetOrder::Put(Box::new(record(1, true)))]);
     assert_eq!(edited.unwrap().sources[0].version, 2);
@@ -225,14 +230,39 @@ impl SourceStore for Memory {
         })
     }
 
-    fn source_secrets(&self, _: SourceId, _: i64) -> Reading<'_, Option<StoredSecrets>> {
-        Box::pin(async { Ok(Some(Vec::new())) })
+    fn source_secrets(&self, id: SourceId, _: i64) -> Reading<'_, Option<StoredSecrets>> {
+        let saved = self.saved.lock().unwrap();
+        let mut all = saved.iter().rev().flat_map(|(change, _)| &change.secrets);
+        let own = all.find(|(source, _)| *source == id).map(|(_, own)| {
+            let own = own.iter();
+            own.map(|(name, secret)| ((*name).to_owned(), Secret::new(secret.expose().clone())))
+                .collect()
+        });
+        Box::pin(async { Ok(Some(own.unwrap_or_default())) })
     }
 }
 
 impl SourceKinds for Memory {
     fn test(&self, _: StoredSource) -> BoxFuture<'_, Result<Vec<TestStep>, DomainError>> {
         Box::pin(async { Err(ErrorCode::ValidationFailed.into()) })
+    }
+
+    fn health(&self) -> Vec<SourceHealth> {
+        Vec::new()
+    }
+
+    fn refresh(&self) {}
+}
+
+impl QuarantineStore for Memory {
+    fn quarantined<'a>(
+        &'a self,
+        _: &'a [Scope],
+        _: Option<SourceId>,
+        _: Option<EventId>,
+        _: u32,
+    ) -> Reading<'a, Vec<QuarantinedMessage>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 }
 
@@ -249,7 +279,12 @@ fn world(set: InputSet) -> (Arc<Memory>, Sources) {
         set: Mutex::new(set),
         saved: Mutex::default(),
     });
-    let sources = Sources::new(memory.clone(), memory.clone(), Arc::new(Zeros));
+    let sources = Sources::new(
+        memory.clone(),
+        memory.clone(),
+        memory.clone(),
+        Arc::new(Zeros),
+    );
     (memory, sources)
 }
 
@@ -282,7 +317,7 @@ fn draft() -> SourceDraft {
                 .clone(),
         secrets: vec![(
             "password".to_owned(),
-            Secret::new("canary-secret".to_owned()),
+            Some(Secret::new("canary-secret".to_owned())),
         )],
         senders: vec!["@example.com".to_owned()],
         null_sender: false,
@@ -307,6 +342,7 @@ fn create(n: u8, tenant: TenantScope, draft: SourceDraft) -> InputChange {
     InputChange::Create {
         id: id(n),
         tenant,
+        enabled: true,
         draft,
     }
 }
@@ -315,17 +351,13 @@ fn create(n: u8, tenant: TenantScope, draft: SourceDraft) -> InputChange {
 async fn a_new_source_can_replace_the_last_input_in_one_change() {
     let (memory, sources) = world(set(true, false, vec![]));
     let admin = caller(BuiltinRole::SuperAdmin, Scope::Instance);
-    let changes = vec![
-        create(1, tenant(1), draft()),
-        InputChange::Enable(id(1), true),
-        InputChange::Smtp(false),
-    ];
+    let changes = vec![create(1, tenant(1), draft()), InputChange::Smtp(false)];
     let after = sources.change(&admin, 7, changes).await.unwrap();
     assert!(!after.smtp && after.sources[0].enabled);
     let saved = memory.saved.lock().unwrap();
     let (change, audit) = &saved[0];
     let actions: Vec<_> = audit.iter().map(|entry| entry.action).collect();
-    assert_eq!(actions, ["source.create", "source.enable", "input.smtp"]);
+    assert_eq!(actions, ["source.create", "input.smtp"]);
     assert_eq!(change.secrets[0].1[0].1.expose(), "canary-secret");
     assert!(!format!("{change:?} {audit:?}").contains("canary"));
 }
@@ -340,10 +372,7 @@ async fn refusing_to_remove_the_last_input_changes_nothing() {
         InputChange::Enable(id(1), false),
     ] {
         let refused = sources.change(&admin, 7, vec![change]).await;
-        let Err(Refusal::Invalid(errors)) = refused else {
-            panic!("{refused:?}");
-        };
-        assert_eq!(errors[0].code, "last_input");
+        assert_eq!(refused, Err(Refusal::LastInput));
     }
     assert_eq!(*memory.set.lock().unwrap(), before);
     assert!(memory.saved.lock().unwrap().is_empty());
@@ -371,8 +400,13 @@ async fn only_what_the_caller_may_manage_can_be_seen_or_changed() {
         ErrorCode::PermissionDenied.into()
     );
     let viewer = caller(BuiltinRole::Viewer, Scope::Instance);
-    let refused = sources.inputs(&viewer).await.unwrap_err();
-    assert_eq!(refused, ErrorCode::PermissionDenied.into());
+    let seen = sources.inputs(&viewer).await.unwrap();
+    assert_eq!(seen.sources.len(), 2);
+    let refused = sources.change(&viewer, 7, vec![InputChange::Pause(id(1), true)]);
+    assert_eq!(
+        refused.await.unwrap_err(),
+        ErrorCode::PermissionDenied.into()
+    );
     let stale = sources.change(&admin, 6, vec![]).await.unwrap_err();
     assert_eq!(stale, Refusal::Stale);
 }
@@ -389,7 +423,7 @@ async fn validation_names_the_field_and_never_its_value() {
     bad.settings
         .insert("dead_letter_queue".to_owned(), json!("MAIL"));
     bad.settings.insert("canary".to_owned(), json!(1));
-    bad.secrets = vec![("canary".to_owned(), Secret::new("x".to_owned()))];
+    bad.secrets = vec![("canary".to_owned(), Some(Secret::new("x".to_owned())))];
     let refused = sources.change(&admin, 7, vec![create(1, tenant(1), bad)]);
     let refused = refused.await.unwrap_err();
     assert!(!format!("{refused:?}").contains("canary"));
@@ -403,8 +437,40 @@ async fn validation_names_the_field_and_never_its_value() {
         "secrets",
         "secrets.password",
     ];
-    let expected = expected.map(|path| format!("changes[0].{path}"));
+    let expected = expected.map(|path| format!("changes[0].source.{path}"));
     assert_eq!(paths(refused), expected);
+}
+
+#[tokio::test]
+async fn one_answer_names_the_problems_of_all_changes() {
+    let (memory, sources) = world(set(true, true, vec![record(1, true)]));
+    let admin = workspace_admin();
+    let mut nameless = draft();
+    nameless.name = String::new();
+    let mut without_classes = draft();
+    without_classes.classes.clear();
+    let changes = vec![
+        create(2, tenant(1), nameless),
+        InputChange::Pause(id(1), true),
+        create(3, tenant(1), without_classes),
+    ];
+    let refused = sources.change(&admin, 7, changes).await.unwrap_err();
+    assert_eq!(
+        paths(refused),
+        ["changes[0].source.name", "changes[2].source.classes"]
+    );
+
+    let twins = vec![
+        create(2, tenant(1), draft()),
+        InputChange::Pause(id(1), true),
+        create(3, tenant(1), draft()),
+    ];
+    let refused = sources.change(&admin, 7, twins).await.unwrap_err();
+    assert_eq!(
+        paths(refused),
+        ["changes[0].source.settings", "changes[2].source.settings"]
+    );
+    assert!(memory.saved.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -424,7 +490,7 @@ async fn less_protection_needs_an_instance_administrator() {
     };
     for draft in [plain, file] {
         let refused = sources.change(&admin, 7, vec![create(1, tenant(1), draft)]);
-        let path = format!("changes[0].{ALLOW_INTERNAL}");
+        let path = format!("changes[0].source.{ALLOW_INTERNAL}");
         assert_eq!(paths(refused.await.unwrap_err()), [path]);
     }
     let mut internal = draft();
@@ -457,5 +523,73 @@ async fn a_stored_password_never_follows_a_source_to_another_server() {
             .insert("host".to_owned(), json!("evil.example"));
     });
     let refused = sources.change(&admin, 9, moved).await.unwrap_err();
-    assert_eq!(paths(refused), ["changes[0].secrets.password"]);
+    assert_eq!(paths(refused), ["changes[0].source.secrets.password"]);
+}
+
+#[tokio::test]
+async fn a_stored_secret_goes_only_when_told_to() {
+    let (memory, sources) = world(set(true, true, vec![]));
+    let admin = workspace_admin();
+    let webhook = |tolerance: u32, secrets: &[(&str, Option<&str>)]| {
+        let secrets = secrets.iter();
+        SourceDraft {
+            kind: "webhook".to_owned(),
+            settings: json!({ "tolerance_seconds": tolerance })
+                .as_object()
+                .unwrap()
+                .clone(),
+            secrets: secrets
+                .map(|(name, value)| ((*name).to_owned(), value.map(|v| Secret::new(v.to_owned()))))
+                .collect(),
+            ..draft()
+        }
+    };
+    let edit = |draft| vec![InputChange::Edit { id: id(1), draft }];
+    let stored = || {
+        let saved = memory.saved.lock().unwrap();
+        let (change, _) = saved.last().unwrap();
+        let (_, secrets) = change.secrets.last().unwrap();
+        let mut all: Vec<_> = secrets
+            .iter()
+            .map(|(n, s)| (*n, s.expose().clone()))
+            .collect();
+        all.sort();
+        all
+    };
+    let both = webhook(
+        300,
+        &[("secret", Some("one")), ("previous_secret", Some("old"))],
+    );
+    let created = sources.change(&admin, 7, vec![create(1, tenant(1), both)]);
+    created.await.unwrap();
+
+    // Other settings: each stored one is asked about, also the optional one.
+    let refused = sources.change(&admin, 8, edit(webhook(60, &[("secret", Some("two"))])));
+    let Refusal::Invalid(errors) = refused.await.unwrap_err() else {
+        panic!("not a problem with a field");
+    };
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].path, "changes[0].source.secrets.previous_secret");
+    assert_eq!(errors[0].code, "secret_required");
+
+    // The same settings: what is not named stays.
+    let one = sources.change(&admin, 8, edit(webhook(300, &[("secret", Some("two"))])));
+    let mut names = one.await.unwrap().sources[0].secrets_set.clone();
+    names.sort();
+    assert_eq!(names, ["previous_secret", "secret"]);
+    let expected = [
+        ("previous_secret", "old".to_owned()),
+        ("secret", "two".to_owned()),
+    ];
+    assert_eq!(stored(), expected);
+
+    let removed = sources.change(&admin, 9, edit(webhook(300, &[("previous_secret", None)])));
+    assert_eq!(removed.await.unwrap().sources[0].secrets_set, ["secret"]);
+    assert_eq!(stored(), [("secret", "two".to_owned())]);
+    // One that is needed cannot go.
+    let refused = sources.change(&admin, 10, edit(webhook(300, &[("secret", None)])));
+    assert_eq!(
+        paths(refused.await.unwrap_err()),
+        ["changes[0].source.secrets.secret"]
+    );
 }

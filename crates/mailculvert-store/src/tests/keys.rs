@@ -24,9 +24,9 @@ pub async fn key_usage_follows_a_rotation(backend: &Backend) {
     let message = site.submit(2).await;
     let usage = db.key_usage().await.unwrap();
     assert_eq!((&usage.data[..], &usage.audit[..]), (&[1][..], &[1][..]));
-    // Account, message, two recipients, payload; credential; four audit entries.
-    assert_eq!(usage.rows, 10);
-    assert_eq!(db.key_references(1).await.unwrap(), 5);
+    // Account and its event path, message, two recipients, payload; credential; four audit entries.
+    assert_eq!(usage.rows, 11);
+    assert_eq!(db.key_references(1).await.unwrap(), 6);
     assert_eq!(db.key_references(2).await.unwrap(), 0);
 
     ring.add_version().unwrap();
@@ -74,7 +74,7 @@ fn every_encrypted_column_is_counted() {
         }
     }
     found.sort_unstable();
-    let mut counted = SEALED.to_vec();
+    let mut counted = SEALED.map(|(table, column, _)| (table, column)).to_vec();
     counted.sort_unstable();
     assert_eq!(found, counted);
 }
@@ -83,7 +83,9 @@ pub async fn only_stored_payloads_are_referenced(backend: &Backend) {
     let site = site(backend).await;
     let mut known = HashSet::new();
     for _ in 0..3 {
-        let request = request(site.parts(1));
+        let mut request = request(site.parts(1));
+        // In a file.
+        request.payload.inline = None;
         known.insert(request.payload.id);
         site.accept(request).await;
     }

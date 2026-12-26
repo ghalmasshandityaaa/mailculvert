@@ -11,8 +11,10 @@ use crate::{
 };
 
 impl Store {
-    /// Deletes up to `limit` idempotency records, sessions and setup codes each that have expired, and as
-    /// many bodies whose retention is over. Returns how many; call it again while that is more than zero.
+    /// Deletes up to `limit` idempotency records, sessions, codes, invitations and used challenges
+    /// each that have expired, and as many bodies whose retention is over. Provider events that wait for an attempt lose the address after
+    /// a day. Goes on with the cancellation of mail in archived projects that was interrupted. Returns how
+    /// many; call it again while that is more than zero.
     pub async fn purge_expired(&self, now: Timestamp, limit: u32) -> Result<u64, StoreError> {
         let limit = i64::from(limit);
         let purged: Result<u64, Fault> = transact!(self.db, |tx| {
@@ -41,7 +43,13 @@ impl Store {
                     )
                     .await?;
             }
-            for table in ["sessions", "setup_codes"] {
+            for table in [
+                "sessions",
+                "setup_codes",
+                "used_challenges",
+                "invitations",
+                "admin_recoveries",
+            ] {
                 let sql = format!(
                     "SELECT id FROM {table} WHERE expires_at <= ? ORDER BY expires_at LIMIT ?"
                 );
@@ -53,9 +61,18 @@ impl Store {
                     purged += tx.execute(sql, &ids).await?;
                 }
             }
+            let waiting = "SELECT id FROM recipient_events WHERE waiting_until <= ? ORDER BY waiting_until LIMIT ?";
+            for row in tx.rows(waiting, &args![now, limit]).await? {
+                let over = "UPDATE recipient_events SET address_enc = NULL, waiting_until = NULL
+                            WHERE id = ? AND waiting_until IS NOT NULL";
+                purged += tx.execute(over, &args![row.text("id")?]).await?;
+            }
             Ok(End::Commit(purged))
         });
-        Ok(purged? + self.purge_payloads(now, limit).await?)
+        Ok(purged?
+            + self.purge_payloads(now, limit).await?
+            + self.purge_sources(now, limit).await?
+            + self.cancel_waiting(now, limit).await?)
     }
 
     /// Removes bodies [`PAYLOAD_RETENTION`] after the last message that uses them has ended, with their

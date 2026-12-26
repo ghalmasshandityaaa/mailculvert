@@ -10,6 +10,7 @@ use mailculvert_crypto::{FieldContext, Tenant};
 use mailculvert_domain::{
     id::{SuppressionId, WorkspaceId},
     permission::Scope,
+    submission::{EmailAddress, TenantScope},
     time::Timestamp,
 };
 
@@ -93,6 +94,47 @@ impl Store {
         rows.iter().map(|row| self.suppression_of(row)).collect()
     }
 
+    /// Before a transaction that adds many of them, because on SQLite it blocks every other writer.
+    fn seal_suppression(
+        &self,
+        workspace: WorkspaceId,
+        id: SuppressionId,
+        address: &EmailAddress,
+    ) -> Result<(SuppressionId, String, Vec<u8>), Fault> {
+        let mac = address_mac(&self.keyring, workspace, address);
+        let plain = address.as_str().as_bytes();
+        let sealed = self.keyring.seal_field(&context(&id, workspace), plain)?;
+        Ok((id, mac, sealed))
+    }
+
+    /// The recipient gets no more mail from the project. An entry that would end lasts from now on.
+    pub(crate) async fn suppress(
+        &self,
+        tx: &mut Tx,
+        tenant: TenantScope,
+        (id, address): (SuppressionId, &EmailAddress),
+        reason: &'static str,
+        now: Timestamp,
+    ) -> Result<(), Fault> {
+        let sealed = self.seal_suppression(tenant.workspace, id, address)?;
+        let place = (tenant.workspace, tenant.project.to_string());
+        let until = (now, None);
+        let added = insert(tx, &place, reason, until, std::slice::from_ref(&sealed)).await;
+        let added = added.map_err(|fault| match fault {
+            // Somebody else added it first; the next run finds it.
+            Fault::Duplicate(source) => Fault::Contention(source),
+            other => other,
+        })?;
+        if added.is_empty() {
+            let lasting = "UPDATE suppressions SET reason = ?, expires_at = NULL
+                           WHERE workspace_id = ? AND project_key = ? AND address_mac = ?
+                             AND expires_at IS NOT NULL";
+            tx.execute(lasting, &args![reason, place.0, &place.1, &sealed.1])
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn insert_suppressions(
         &self,
         tx: &mut Tx,
@@ -107,51 +149,56 @@ impl Store {
         };
         let known = tx.row(known, &args![&project, new.workspace]).await?;
         known.ok_or(Fault::NotFound)?;
-        let mut added = Vec::with_capacity(sealed.len());
-        for chunk in sealed.chunks(500) {
-            let mut place = args![new.workspace, &project].to_vec();
-            place.extend(chunk.iter().map(|(_, mac, _)| Arg::from(mac)));
-            let macs = marks(chunk.len());
-            let expired = format!(
+        let (place, until) = ((new.workspace, project), (new.now, new.expires_at));
+        insert(tx, &place, new.reason.as_str(), until, sealed).await
+    }
+}
+
+/// Adds the addresses that are not on the list yet and returns their entries.
+async fn insert(
+    tx: &mut Tx,
+    (workspace, project): &(WorkspaceId, String),
+    reason: &str,
+    (now, expires_at): (Timestamp, Option<Timestamp>),
+    sealed: &[(SuppressionId, String, Vec<u8>)],
+) -> Result<Vec<SuppressionId>, Fault> {
+    let mut added = Vec::with_capacity(sealed.len());
+    for chunk in sealed.chunks(500) {
+        let mut place = args![*workspace, project].to_vec();
+        place.extend(chunk.iter().map(|(_, mac, _)| Arg::from(mac)));
+        let macs = marks(chunk.len());
+        let expired = format!(
                 "DELETE FROM suppressions WHERE workspace_id = ? AND project_key = ? AND address_mac IN ({macs})
                  AND expires_at <= ?"
             );
-            let mut until = place.clone();
-            until.push(new.now.into());
-            tx.execute(expired, &until).await?;
-            let present = format!(
-                "SELECT address_mac FROM suppressions WHERE workspace_id = ? AND project_key = ?
+        let mut until = place.clone();
+        until.push(now.into());
+        tx.execute(expired, &until).await?;
+        let present = format!(
+            "SELECT address_mac FROM suppressions WHERE workspace_id = ? AND project_key = ?
                  AND address_mac IN ({macs})"
-            );
-            let rows = tx.rows(present, &place).await?;
-            let present = rows.iter().map(|row| row.text("address_mac"));
-            let present: Vec<&str> = present.collect::<Result<_, _>>()?;
-            let fresh = chunk
-                .iter()
-                .filter(|(_, mac, _)| !present.contains(&mac.as_str()));
-            let rows: Vec<_> = fresh
-                .map(|(id, mac, address)| {
-                    added.push(*id);
-                    args![
-                        *id,
-                        new.workspace,
-                        &project,
-                        mac,
-                        address,
-                        new.reason.as_str(),
-                        new.now,
-                        new.expires_at
-                    ]
-                })
-                .collect();
-            tx.insert(
+        );
+        let rows = tx.rows(present, &place).await?;
+        let present = rows.iter().map(|row| row.text("address_mac"));
+        let present: Vec<&str> = present.collect::<Result<_, _>>()?;
+        let fresh = chunk
+            .iter()
+            .filter(|(_, mac, _)| !present.contains(&mac.as_str()));
+        let rows: Vec<_> = fresh
+            .map(|(id, mac, address)| {
+                added.push(*id);
+                args![
+                    *id, *workspace, project, mac, address, reason, now, expires_at
+                ]
+            })
+            .collect();
+        tx.insert(
                 "suppressions (id, workspace_id, project_key, address_mac, address_enc, reason, created_at, expires_at)",
                 &rows,
             )
             .await?;
-        }
-        Ok(added)
     }
+    Ok(added)
 }
 
 impl SuppressionStore for Store {
@@ -189,17 +236,9 @@ impl SuppressionStore for Store {
         audit: AuditEntry,
     ) -> Changing<'_, Vec<SuppressionId>> {
         Box::pin(async move {
-            // Before the transaction, which on SQLite blocks every other writer.
-            let sealed = new.addresses.iter().map(|(id, address)| {
-                let context = context(id, new.workspace);
-                let plain = address.as_str().as_bytes();
-                let sealed = self.keyring.seal_field(&context, plain)?;
-                Ok((
-                    *id,
-                    address_mac(&self.keyring, new.workspace, address),
-                    sealed,
-                ))
-            });
+            let addresses = new.addresses.iter();
+            let sealed =
+                addresses.map(|(id, address)| self.seal_suppression(new.workspace, *id, address));
             let sealed: Vec<_> = sealed.collect::<Result<_, Fault>>()?;
             let added = audited!(self, std::slice::from_ref(&audit), |tx| {
                 End::Commit(self.insert_suppressions(tx, &new, &sealed).await?)

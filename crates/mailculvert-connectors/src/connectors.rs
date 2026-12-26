@@ -1,7 +1,14 @@
 //! Keeps one supervised task per enabled source, and follows the stored set of inputs.
 
 use std::{
-    collections::BTreeMap, panic::AssertUnwindSafe, path::PathBuf, sync::Arc, time::Duration,
+    collections::BTreeMap,
+    panic::AssertUnwindSafe,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use futures_util::FutureExt;
@@ -19,6 +26,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
     intake::Intake,
+    memory::Memory,
+    message::max_source_size,
     runner::{Gauge, Runner, lock},
     source::{Client, Outcome, SourceError},
 };
@@ -47,8 +56,13 @@ pub(crate) struct Shared {
     pub clock: Arc<dyn Clock>,
     pub entropy: Arc<dyn Entropy>,
     pub config: Config,
+    pub memory: Arc<Memory>,
+    /// How many are enabled.
+    pub sources: AtomicUsize,
     /// No new messages. Those in work are finished.
     pub stopping: CancellationToken,
+    #[cfg(feature = "webhook")]
+    pub webhooks: crate::webhook::Endpoints,
 }
 
 impl Shared {
@@ -56,6 +70,23 @@ impl Shared {
         let mut bytes = [0; N];
         self.entropy.fill(&mut bytes);
         bytes
+    }
+
+    /// The largest message of this source that is worth reading.
+    pub fn limit(&self, record: &SourceRecord) -> u64 {
+        max_source_size(record.max_size.min(self.config.max_size))
+    }
+
+    /// Bytes that one source may leave waiting in the gateway.
+    pub fn share(&self) -> u64 {
+        self.memory.share(self.sources.load(Ordering::Relaxed))
+    }
+
+    /// How many messages the source may be asked for in one go: its prefetch, or what the memory allows.
+    pub fn at_once(&self, record: &SourceRecord) -> usize {
+        let sources = self.sources.load(Ordering::Relaxed);
+        let allowed = self.memory.at_once(sources, self.limit(record));
+        allowed.min(record.prefetch as usize)
     }
 
     /// Doubles with every try. A random part keeps many sources from trying in step.
@@ -72,6 +103,20 @@ pub(crate) fn client(source: &StoredSource, shared: &Shared) -> Outcome<Box<dyn 
     match source.record.kind.as_str() {
         #[cfg(feature = "rabbitmq")]
         "rabbitmq" => crate::rabbitmq::client(source, shared),
+        #[cfg(feature = "nats")]
+        "nats" => crate::nats::client(source, shared),
+        #[cfg(feature = "jetstream")]
+        "jetstream" => crate::jetstream::client(source, shared),
+        #[cfg(feature = "mqtt")]
+        "mqtt" => crate::mqtt::client(source, shared),
+        #[cfg(feature = "webhook")]
+        "webhook" => crate::webhook::client(source, shared),
+        #[cfg(feature = "kafka")]
+        "kafka" => crate::kafka::client(source, shared),
+        #[cfg(feature = "redis")]
+        "redis_stream" => crate::redis::client(source, shared),
+        #[cfg(feature = "sqs")]
+        "sqs" => crate::sqs::client(source, shared),
         #[cfg(feature = "outbox")]
         "postgres_outbox" | "mysql_outbox" | "sqlite_outbox" => {
             crate::outbox::client(source, shared)
@@ -88,7 +133,7 @@ struct Running {
 }
 
 pub struct Connectors {
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
     running: std::sync::Mutex<BTreeMap<SourceId, Running>>,
     tasks: TaskTracker,
     refresh: Notify,
@@ -114,8 +159,12 @@ impl Connectors {
                 egress,
                 clock,
                 entropy,
+                memory: Arc::new(Memory::new(config.max_size)),
+                sources: AtomicUsize::new(0),
                 config,
                 stopping: CancellationToken::new(),
+                #[cfg(feature = "webhook")]
+                webhooks: Default::default(),
             }),
             running: std::sync::Mutex::default(),
             tasks: TaskTracker::new(),
@@ -157,7 +206,10 @@ impl Connectors {
             }
             stays
         });
-        for record in set.sources.iter().filter(|record| record.enabled) {
+        let enabled = set.sources.iter().filter(|record| record.enabled);
+        let count = enabled.clone().count();
+        self.shared.sources.store(count, Ordering::Relaxed);
+        for record in enabled {
             if let Some(source) = running.get(&record.id) {
                 source.desired.send_if_modified(|current| {
                     let changed = current.as_ref() != Some(record);
@@ -176,6 +228,12 @@ impl Connectors {
                 .spawn(async move { aborting.run_until_cancelled(task).await });
             running.insert(record.id, Running { desired, gauge });
         }
+    }
+
+    /// The configuration of an enabled source, as it was last seen.
+    #[cfg(feature = "webhook")]
+    pub(crate) fn record(&self, id: SourceId) -> Option<SourceRecord> {
+        lock(&self.running).get(&id)?.desired.borrow().clone()
     }
 
     /// The enabled sources, in the order of their IDs.
@@ -240,6 +298,14 @@ impl SourceKinds for Connectors {
                 }],
             })
         })
+    }
+
+    fn health(&self) -> Vec<SourceHealth> {
+        Self::health(self)
+    }
+
+    fn refresh(&self) {
+        Self::refresh(self);
     }
 }
 

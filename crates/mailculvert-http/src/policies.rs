@@ -272,6 +272,8 @@ pub async fn bind(
 pub struct HypotheticalMessage {
     /// Empty for the null sender.
     sender: String,
+    /// The address in the `From` field. The sender when it is left out, so the null sender needs it.
+    from: Option<String>,
     recipients: Vec<String>,
     #[schema(value_type = code::MessageClass)]
     class: MessageClass,
@@ -344,6 +346,7 @@ pub async fn simulate(
             let credential = credential.map(|id| parse_id("message.credential_id", id));
             let message = Hypothetical {
                 sender: message.sender,
+                from: message.from,
                 recipients: message.recipients,
                 class: message.class,
                 size: message.size_bytes,

@@ -126,8 +126,7 @@ async fn an_expired_grant_ends_on_an_open_stream_at_once() {
     site.clock.jump(Duration::from_secs(60));
     change(&site, 1);
     assert_eq!(control.event().await, Some(shown));
-    let nothing = tokio::time::timeout(Duration::from_millis(200), stream.event());
-    assert!(nothing.await.is_err(), "the grant has expired");
+    assert_eq!(stream.event().await, None, "the grant has expired");
 }
 
 #[tokio::test]
@@ -144,12 +143,46 @@ async fn a_stream_ends_with_its_session() {
 }
 
 #[tokio::test]
+async fn a_stream_ends_when_somebody_takes_the_session_or_a_right() {
+    // Only the change itself can end it.
+    let hour = Duration::from_secs(3600);
+    let site = site_with(|config| config.stream_recheck = hour, None).await;
+    let owner = site
+        .user(1, BuiltinRole::SuperAdmin, Scope::Instance, None)
+        .await;
+    let member = site.user(2, BuiltinRole::Viewer, workspace(1), None).await;
+    let mut other = site.browser();
+    other.sign_in("user2@example.com").await;
+    let mut stream = Stream::open(&other).await;
+    let mut control = Stream::open(&member).await;
+    let sessions = member.get("/api/v1/sessions").await.is(200).json();
+    let sessions = sessions["items"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    let foreign = sessions.iter().find(|session| session["current"] == false);
+    let id = foreign.unwrap()["id"].as_str().unwrap();
+    member
+        .delete(&format!("/api/v1/sessions/{id}"))
+        .await
+        .is(204);
+    assert_eq!(stream.event().await, None);
+    let shown = change(&site, 1);
+    assert_eq!(control.event().await, Some(shown));
+
+    let id = member.get("/api/v1/session").await.json()["user"]["id"].clone();
+    let path = format!("/api/v1/members/{}", id.as_str().unwrap());
+    let grant = owner.get(&path).await.is(200).json()["grants"][0]["id"].clone();
+    let path = format!("/api/v1/grants/{}", grant.as_str().unwrap());
+    owner.delete(&path).await.is(204);
+    assert_eq!(control.event().await, None);
+}
+
+#[tokio::test]
 async fn the_regular_check_notices_what_another_process_changed() {
     let soon = Duration::from_millis(50);
     let site = site_with(|config| config.stream_recheck = soon, None).await;
     let browser = site.user(1, BuiltinRole::Viewer, workspace(1), None).await;
     let mut stream = Stream::open(&browser).await;
-    site.admin.rows().users[0].disabled = true;
+    site.sql("UPDATE users SET disabled_at = 1", &[]).await;
     assert_eq!(stream.event().await, None);
 }
 

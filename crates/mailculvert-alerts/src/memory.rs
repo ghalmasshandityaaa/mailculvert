@@ -241,6 +241,11 @@ impl AlertStore for MemoryAlertStore {
             let found = found
                 .into_iter()
                 .filter(|i| filter.state.is_none_or(|state| state == i.state))
+                .filter(|i| {
+                    filter
+                        .severity
+                        .is_none_or(|severity| severity == i.severity)
+                })
                 .filter(|i| after.is_none_or(|a| (i.opened_at, i.id) < (a.opened_at, a.id)))
                 .filter(|i| viewer.view(&i.about).is_some());
             limited(found.cloned(), limit)

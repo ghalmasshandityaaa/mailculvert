@@ -164,7 +164,7 @@ fn put(
     secrets: &[(&str, &str)],
 ) -> AlertChange {
     let secrets = secrets.iter();
-    let secrets = secrets.map(|(n, v)| ((*n).to_owned(), Secret::new((*v).to_owned())));
+    let secrets = secrets.map(|(n, v)| ((*n).to_owned(), Some(Secret::new((*v).to_owned()))));
     AlertChange::PutChannel {
         id: channel(n),
         scope,
@@ -206,6 +206,7 @@ fn code(result: Result<Overview, Refusal>) -> &'static str {
         Refusal::Invalid(errors) => errors[0].code,
         Refusal::Error(error) => error.code().as_str(),
         Refusal::Stale => "stale",
+        Refusal::ChannelInUse(_) => "channel_in_use",
         other => panic!("{other:?}"),
     }
 }
@@ -259,10 +260,10 @@ async fn a_delivery_rule_needs_more_than_the_gateway() {
         .unwrap();
     assert!(saved.concerns.is_empty());
     let remove = vec![AlertChange::RemoveChannel(channel(2))];
-    assert_eq!(
-        code(world.alerts.change(&world.admin, 3, remove).await),
-        "wrong_target"
-    );
+    let refused = world.alerts.change(&world.admin, 3, remove).await;
+    let users = rule(1, all, Condition::NoEligibleRoute, vec![]).name;
+    let users = vec![users.as_str().to_owned()];
+    assert_eq!(refused.unwrap_err(), Refusal::ChannelInUse(users));
     let remove = vec![
         AlertChange::RemoveChannel(channel(2)),
         route(vec![contact(1)]),
@@ -349,7 +350,7 @@ async fn secrets_stay_where_they_were_entered() {
         .alerts
         .change(&world.admin, 2, put("evil.example.org", &[]))
         .await;
-    assert_eq!(code(moved), "required");
+    assert_eq!(code(moved), "secret_required");
     let stale = world.alerts.change(&world.admin, 1, Vec::new()).await;
     assert_eq!(code(stale), "stale");
     let audit = format!("{:?}", world.store.audit());
@@ -357,6 +358,54 @@ async fn secrets_stay_where_they_were_entered() {
     assert!(!audit.contains(CANARY) && !overview.contains(CANARY));
     assert!(!audit.contains("example.org"));
     assert_eq!(world.store.audit().len(), 2);
+}
+
+#[tokio::test]
+async fn a_stored_secret_goes_only_when_told_to() {
+    let world = world().await;
+    // The password of a mail server is optional, but it belongs together with the user name.
+    let open = json!({ "host": "a.example.org", "port": 465, "tls": "implicit", "from": "alerts@example.org" });
+    let change = |settings: Value, removes: bool| {
+        let mut change = put(1, Scope::Instance, ChannelKind::Smtp, settings, &[]);
+        if let AlertChange::PutChannel { draft, .. } = &mut change
+            && removes
+        {
+            draft.secrets = vec![("password".to_owned(), None)];
+        }
+        vec![change]
+    };
+    let password = [("password", CANARY)];
+    let first = put(
+        1,
+        Scope::Instance,
+        ChannelKind::Smtp,
+        smtp("a.example.org"),
+        &password,
+    );
+    let saved = world.alerts.change(&world.admin, 0, vec![first]).await;
+    saved.unwrap();
+    let forgotten = world
+        .alerts
+        .change(&world.admin, 1, change(open.clone(), false));
+    let Refusal::Invalid(errors) = forgotten.await.unwrap_err() else {
+        panic!("not a problem with a field");
+    };
+    assert_eq!(
+        (errors[0].path.as_str(), errors[0].code),
+        ("changes[0].secrets.password", "secret_required")
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let removed = world
+        .alerts
+        .change(&world.admin, 1, change(open, true))
+        .await;
+    assert!(
+        removed.unwrap().configuration.channels[0]
+            .secrets_set
+            .is_empty()
+    );
+    let secrets = world.store.channel_secrets(2).await.unwrap().unwrap();
+    assert!(secrets.iter().all(|(_, secrets)| secrets.is_empty()));
 }
 
 #[tokio::test]

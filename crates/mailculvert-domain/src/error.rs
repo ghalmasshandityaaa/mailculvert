@@ -64,6 +64,8 @@ codes! {
         PermissionDenied = "permission_denied",
         NotFound = "not_found",
         SenderNotAuthorized = "sender_not_authorized",
+        /// What readers see as the author, unlike the envelope sender.
+        FromNotAuthorized = "from_not_authorized",
         RecipientInvalid = "recipient_invalid",
         RecipientSuppressed = "recipient_suppressed",
         TooManyRecipients = "too_many_recipients",
@@ -130,6 +132,12 @@ impl ErrorCode {
                 550,
                 "5.7.1",
                 "The sender address is not allowed for this credential.",
+            ),
+            Self::FromNotAuthorized => refuse(
+                403,
+                550,
+                "5.7.1",
+                "The message shows an address in From or Sender that is not allowed for this credential.",
             ),
             Self::RecipientInvalid => {
                 refuse(422, 501, "5.1.3", "A recipient address is not valid.")

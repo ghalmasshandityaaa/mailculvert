@@ -63,6 +63,8 @@ pub trait Engine: Send + Sync + 'static {
 pub struct Hypothetical {
     /// Empty for the null sender.
     pub sender: String,
+    /// The address in the `From` field, if it is another one than the sender.
+    pub from: Option<String>,
     pub recipients: Vec<String>,
     pub class: MessageClass,
     pub size: u64,
@@ -186,6 +188,16 @@ fn request(tenant: TenantScope, message: Hypothetical) -> Result<Request, Refusa
         let address = message.sender.parse().map(EnvelopeSender::Mailbox);
         address.map_err(|_| invalid("sender".to_owned())).ok()
     };
+    let author = match (&message.from, &sender) {
+        (Some(from), _) => from.parse().map_err(|_| invalid("from".to_owned())).ok(),
+        (None, Some(EnvelopeSender::Mailbox(sender))) => Some(sender.clone()),
+        // The null sender stands in no header.
+        (None, Some(EnvelopeSender::Null)) => {
+            invalid("from".to_owned());
+            None
+        }
+        (None, None) => None,
+    };
     let mut recipients: Vec<EmailAddress> = Vec::with_capacity(message.recipients.len());
     for (i, text) in message.recipients.iter().enumerate() {
         match text.parse() {
@@ -197,8 +209,9 @@ fn request(tenant: TenantScope, message: Hypothetical) -> Result<Request, Refusa
         let text = "Give 1 to 1000 recipients.";
         errors.push(FieldError::new("recipients", "invalid", text));
     }
-    let (Some(sender), Ok(recipients), true) =
-        (sender, Recipients::try_from(recipients), errors.is_empty())
+    let recipients = Recipients::try_from(recipients);
+    let (Some(sender), Some(author), Ok(recipients), true) =
+        (sender, author, recipients, errors.is_empty())
     else {
         return Err(Refusal::Invalid(errors));
     };
@@ -212,6 +225,7 @@ fn request(tenant: TenantScope, message: Hypothetical) -> Result<Request, Refusa
         credential: message.credential,
         class: message.class,
         sender,
+        authors: vec![author],
         message_recipients: u32::try_from(recipients.as_slice().len()).unwrap_or(u32::MAX),
         recipients,
         size: message.size,

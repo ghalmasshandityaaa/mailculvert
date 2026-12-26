@@ -1,42 +1,57 @@
 //! Starts everything in the order of dependence, keeps watch over it, and stops it in an orderly way.
 
 use std::{
-    collections::HashMap, future::Future, net::SocketAddr, num::NonZeroUsize, sync::Arc,
-    time::Duration,
+    collections::HashMap,
+    future::Future,
+    num::NonZeroUsize,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
+use mailculvert_alerts::{Alerts, Outbound};
 use mailculvert_app::{
     admin::{Administration, Changes, CredentialAccess, Subject},
+    backup::Backups,
     dispatch::{self, Dispatcher},
+    insight::{self as insight_parts, Insights, watch_chain},
+    keys::{KeyStore as _, Keys},
     operate::{Engine, Operations},
     ports::{BoxFuture, Clock, Entropy, StoreError},
+    sources::Sources,
+    storage::{Address, StorageControl},
+    tenancy::Tenancy,
 };
-use mailculvert_crypto::Secret;
+use mailculvert_connectors::Connectors;
+use mailculvert_crypto::{Keyring, Secret};
 use mailculvert_domain::{
     id::{AccountId, EventId, InstanceId},
     permission::Scope,
     time::Timestamp,
 };
 use mailculvert_http::{Services, SmtpEndpoint};
+use mailculvert_metrics::{BacklogLimit, Meter, Metrics, MetricsAccess, MetricsParts, Retention};
 use mailculvert_providers::{
     egress::Egress,
     providers::{AccountSource, ProviderRegistry, SecretUpdate, StoredAccount},
 };
 use mailculvert_smtp::server::{Server, ServerConfig, TlsMode};
-use mailculvert_spool::{FindReferenced, Placement, Spool, SpoolConfig};
-use mailculvert_store::{Instance, Store};
+use mailculvert_spool::{FindReferenced, FreeSpace, Placement, Spool, SpoolConfig};
+use mailculvert_store::{Instance, Keeper, Mover, MoverConfig, Rotation, Store, sql::Dialect};
 use tokio::{
-    net::TcpListener,
     signal::unix::{Signal, SignalKind, signal},
     task::{Id, JoinError, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
-use tracing_appender::non_blocking::ErrorCounter;
 use zeroize::Zeroizing;
 
 use crate::{
     Fatal,
-    config::{Config, Database},
+    alerts::{self, AlertMail, Watcher},
+    config::Config,
+    custody,
+    inputs::{Inputs, Listeners, Smtp, SmtpInput},
+    insight::{self, MetricsHome, ProcessGauges},
+    logging::Logs,
     smtp::{Dispatch, SignIn, Sink},
     storage::Storage,
     system::{SystemClock, SystemEntropy},
@@ -47,6 +62,15 @@ const LEASE: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_secs(1);
 const PASSWORD_HASHES_AT_ONCE: usize = 2;
 const HEARTBEAT: Duration = Duration::from_secs(15);
+/// An instance that moves the installation and is silent for this long has died.
+const MOVE_LEASE: Duration = Duration::from_secs(30);
+const MOVE_REFRESH: Duration = Duration::from_secs(60);
+/// How long running attempts may keep the pause of a move from going on.
+const MOVE_DRAIN: Duration = Duration::from_secs(120);
+/// How often the connectors look for changes that another instance made.
+const SOURCE_POLL: Duration = Duration::from_secs(5);
+const SOURCE_FIRST_RETRY: Duration = Duration::from_secs(1);
+const SOURCE_LAST_RETRY: Duration = Duration::from_secs(60);
 const PURGE_INTERVAL: Duration = Duration::from_secs(600);
 const PURGE_BATCH: u32 = 500;
 const DROPPED_INTERVAL: Duration = Duration::from_secs(10);
@@ -68,7 +92,7 @@ const STOP_DEADLINE: Duration = Duration::from_secs(40);
 
 /// Settings and secrets of the sending accounts, for the transports.
 #[derive(Clone)]
-struct Accounts(Store);
+pub struct Accounts(Store);
 
 impl AccountSource for Accounts {
     fn load(
@@ -185,29 +209,83 @@ struct Gateway {
     dispatcher: Arc<Dispatch>,
     changes: Changes,
     accounts: Accounts,
+    providers: Arc<ProviderRegistry>,
+    metrics: Arc<Metrics>,
+    metrics_home: MetricsHome,
+    logs: Logs,
     egress: Egress,
     certificate: Arc<Certificate>,
     clock: Arc<dyn Clock>,
     entropy: Arc<dyn Entropy>,
+    mover: Mover,
+    keeper: Keeper,
+    rotation: Rotation,
+    connectors: Arc<Connectors>,
+    alerts: Arc<Alerts>,
+    space: Arc<FreeSpace>,
+    /// The installation has moved to another database.
+    replaced: CancellationToken,
     /// Readiness turns false and nothing new begins.
     stopping: CancellationToken,
     tasks: Tasks,
 }
 
 /// Runs the gateway until a signal or a fault ends it.
-pub async fn run(config: &Config, dropped: ErrorCounter) -> Result<(), Fatal> {
+pub async fn run(config: &Config, logs: &Logs) -> Result<(), Fatal> {
     let mut signals = Signals::new()?;
-    // Every step can be interrupted: the next start continues where this one stopped.
-    let mut gateway = tokio::select! {
-        started = Gateway::start(config, dropped) => started?,
-        () = signals.next() => return Ok(()),
-    };
-    let fault = match gateway.listen(config).await {
+    let listeners = Listeners::default();
+    let mut replaced = None;
+    loop {
+        // Every step can be interrupted: the next start continues where this one stopped.
+        let gateway = tokio::select! {
+            started = start(config, logs, replaced) => started?,
+            () = signals.next() => return Ok(()),
+        };
+        match serve(gateway, config, &listeners, &mut signals).await? {
+            Ended::ForGood => return Ok(()),
+            // Clients that connect meanwhile wait at the listeners, which stay open.
+            Ended::Replaced => replaced = Some(Instant::now()),
+        }
+    }
+}
+
+enum Ended {
+    ForGood,
+    /// The installation is in another database now.
+    Replaced,
+}
+
+/// After a move, whatever the old gateway held may take a moment to be free.
+async fn start(config: &Config, logs: &Logs, replaced: Option<Instant>) -> Result<Gateway, Fatal> {
+    loop {
+        match Gateway::start(config, logs.clone()).await {
+            Err(error) if replaced.is_some_and(|at| at.elapsed() < STOP_DEADLINE) => {
+                tracing::warn!(event = "process.start_repeated", %error);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            started => return started,
+        }
+    }
+}
+
+async fn serve(
+    mut gateway: Gateway,
+    config: &Config,
+    listeners: &Listeners,
+    signals: &mut Signals,
+) -> Result<Ended, Fatal> {
+    let mut ended = Ended::ForGood;
+    let fault = match gateway.listen(config, listeners).await {
         Err(fault) => Some(fault),
         Ok(()) => {
             tracing::info!(event = "process.ready", version = env!("CARGO_PKG_VERSION"));
+            let replaced = gateway.replaced.clone();
             tokio::select! {
                 () = signals.next() => None,
+                () = replaced.cancelled() => {
+                    ended = Ended::Replaced;
+                    None
+                }
                 fault = gateway.tasks.first_fault() => Some(fault),
             }
         }
@@ -222,15 +300,22 @@ pub async fn run(config: &Config, dropped: ErrorCounter) -> Result<(), Fatal> {
         }
         () = signals.next() => Err(Fatal::new("a second signal ended the shutdown early")),
     };
+    if let Ended::Replaced = ended {
+        if let Err(error) = &stopped {
+            tracing::warn!(event = "process.stopped_badly", %error);
+        }
+        return Ok(ended);
+    }
     // What went wrong first explains the rest.
-    fault.map_or(stopped, Err)
+    fault.map_or(stopped, Err)?;
+    Ok(ended)
 }
 
 impl Gateway {
-    async fn start(config: &Config, dropped: ErrorCounter) -> Result<Self, Fatal> {
+    async fn start(config: &Config, logs: Logs) -> Result<Self, Fatal> {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let entropy: Arc<dyn Entropy> = Arc::new(SystemEntropy);
-        let storage = Storage::open(config, &*clock).await?;
+        let mut storage = Storage::open(config).await?;
 
         let mut random = [0; 10];
         entropy.fill(&mut random);
@@ -247,10 +332,14 @@ impl Gateway {
         let egress = Egress::from_system()
             .map_err(|error| Fatal::caused("the name resolver cannot be set up", error))?;
         let host = config.public_host.clone();
+        // The only one: two would each renew the access tokens of an account.
+        let providers =
+            ProviderRegistry::new(accounts.clone(), egress.clone(), host, Arc::clone(&clock));
+        let providers = Arc::new(providers);
         let dispatcher = Dispatcher::new(
             Arc::new(storage.store.clone()),
             spool,
-            ProviderRegistry::new(accounts.clone(), egress.clone(), host, Arc::clone(&clock)),
+            Arc::clone(&providers),
             Arc::clone(&clock),
             Arc::clone(&entropy),
             dispatch::Config {
@@ -263,7 +352,89 @@ impl Gateway {
         )
         .map_err(|error| Fatal::caused("the dispatcher cannot start", error))?;
 
+        let here = std::mem::replace(&mut storage.address, Address::Sqlite);
+        let store = || storage.store.clone();
+        let mover = Mover::new(
+            store(),
+            id,
+            here,
+            storage.is_configured,
+            custody::connector(config)?,
+            custody::body_files(config),
+            Arc::clone(&clock),
+            MoverConfig {
+                poll: POLL,
+                lease: MOVE_LEASE,
+                refresh: MOVE_REFRESH,
+                drain: MOVE_DRAIN,
+                largest_body: http.max_message_size + TRACE_ROOM,
+            },
+        );
+        let place = custody::backup_place(config)?;
+        let keeper = Keeper::new(store(), id, place, Arc::clone(&clock));
+        let rotation = Rotation::new(store(), id, storage.is_configured, Arc::clone(&clock));
+
+        let metrics = Metrics::new(
+            Arc::new(store()),
+            Arc::clone(&clock),
+            Retention::default(),
+            BacklogLimit::default(),
+        );
+        let metrics_home = MetricsHome::new(
+            store(),
+            &config.data_dir,
+            config.metrics_database.clone(),
+            custody::connector(config)?,
+        );
+
+        let connectors = Connectors::new(
+            Arc::new(store()),
+            Arc::new(store()),
+            Arc::new(Arc::clone(&dispatcher)),
+            egress.clone(),
+            Arc::clone(&clock),
+            Arc::clone(&entropy),
+            mailculvert_connectors::Config {
+                hostname: config.public_host.clone(),
+                max_size: http.max_message_size,
+                max_recipients: http.max_recipients,
+                source_directory: Some(config.data_dir.join("sources")),
+                poll: SOURCE_POLL,
+                first_retry: SOURCE_FIRST_RETRY,
+                last_retry: SOURCE_LAST_RETRY,
+            },
+        );
+        let mail = AlertMail {
+            dispatcher: Arc::clone(&dispatcher),
+            store: store(),
+            clock: Arc::clone(&clock),
+            entropy: Arc::clone(&entropy),
+            max_size: http.max_message_size,
+        };
+        let host = config.public_host.clone();
+        let outbound = Outbound::new(egress.clone(), host, Arc::new(mail))
+            .map_err(|error| Fatal::caused("TLS for alert channels cannot be set up", error))?;
+        let alerts = Alerts::new(
+            Arc::new(store()),
+            outbound,
+            Arc::clone(&clock),
+            Arc::clone(&entropy),
+        );
+        let space = FreeSpace::new(&config.data_dir, config.disk_reserve_bytes)
+            .map_err(|error| Fatal::caused("the free space is not known", error))?;
+
         let mut gateway = Self {
+            connectors: Arc::new(connectors),
+            alerts: Arc::new(alerts),
+            space: Arc::new(space),
+            providers,
+            metrics: Arc::new(metrics),
+            metrics_home,
+            logs,
+            mover,
+            keeper,
+            rotation,
+            replaced: CancellationToken::new(),
             storage,
             instance: Arc::new(instance),
             dispatcher,
@@ -276,7 +447,7 @@ impl Gateway {
             stopping: CancellationToken::new(),
             tasks: Tasks::default(),
         };
-        gateway.work(dropped);
+        gateway.work();
         Ok(gateway)
     }
 
@@ -293,7 +464,7 @@ impl Gateway {
         });
     }
 
-    fn work(&mut self, dropped: ErrorCounter) {
+    fn work(&mut self) {
         // Also recovers expired leases and removes orphaned bodies.
         let dispatcher = Arc::clone(&self.dispatcher);
         self.tasks.spawn("dispatcher", async move {
@@ -301,7 +472,13 @@ impl Gateway {
             Ok(())
         });
         let clock = || Arc::clone(&self.clock);
-        let beat = heartbeat(Arc::clone(&self.instance), clock());
+        let beat = heartbeat(
+            Arc::clone(&self.instance),
+            clock(),
+            Arc::clone(&self.storage.keyring),
+            self.rotation.clone(),
+            self.replaced.clone(),
+        );
         let purge = purge(self.storage.store.clone(), clock());
         let feed = feed(self.storage.store.clone(), self.changes.clone(), clock());
         let certificate = Arc::clone(&self.certificate).watch();
@@ -309,14 +486,128 @@ impl Gateway {
         self.until_stopping("cleanup", purge);
         self.until_stopping("event feed", feed);
         self.until_stopping("certificate", certificate);
-        self.until_stopping("log watch", report_dropped(dropped));
+        self.until_stopping("log watch", report_dropped(Arc::clone(&self.logs.dropped)));
+        let (mover, replaced) = (self.mover.clone(), self.replaced.clone());
+        self.until_stopping("storage moves", async move {
+            mover.run().await;
+            replaced.cancel();
+            std::future::pending().await
+        });
+        self.work_on_insight();
+        self.work_on_alerts();
+        let keeper = self.keeper.clone();
+        self.until_stopping("backups", async move {
+            keeper.run().await;
+            Ok(())
+        });
+        let rotation = self.rotation.clone();
+        self.until_stopping("key rotation", async move {
+            rotation.run().await;
+            // Only because the database was replaced, which others notice too.
+            std::future::pending().await
+        });
     }
 
-    /// Opens every listener before the first one accepts anything.
-    async fn listen(&mut self, config: &Config) -> Result<(), Fatal> {
-        let http_listener = bind("http_listen", config.http_listen).await?;
-        let smtp_listener = bind("smtp_listen", config.smtp_listen).await?;
-        let smtps_listener = bind("smtps_listen", config.smtps_listen).await?;
+    /// Looking, telling and showing are apart, so that a slow channel delays neither of the others.
+    fn work_on_alerts(&mut self) {
+        let watcher = Watcher {
+            store: self.storage.store.clone(),
+            instance: self.instance.id(),
+            dispatcher: Arc::clone(&self.dispatcher),
+            connectors: Arc::clone(&self.connectors),
+            keeper: self.keeper.clone(),
+            metrics: Arc::clone(&self.metrics),
+            space: Arc::clone(&self.space),
+            clock: Arc::clone(&self.clock),
+        };
+        let watch = watcher.run(Arc::clone(&self.alerts));
+        let deliver = alerts::deliver(Arc::clone(&self.alerts));
+        let store = self.storage.store.clone();
+        let feed = alerts::feed(store, self.changes.clone(), Arc::clone(&self.clock));
+        self.until_stopping("alert rules", watch);
+        self.until_stopping("alert notices", deliver);
+        self.until_stopping("incident feed", feed);
+    }
+
+    /// Nothing of this can hold up mail.
+    fn work_on_insight(&mut self) {
+        let (metrics, home) = (Arc::clone(&self.metrics), self.metrics_home.clone());
+        let stopping = self.stopping.clone();
+        self.tasks.spawn("metrics", async move {
+            metrics.run(|id| home.open(id), stopping).await;
+            if let Some(store) = metrics.store() {
+                store.close().await;
+            }
+            Ok(())
+        });
+        let watch = self.metrics_home.clone().watch(Arc::clone(&self.metrics));
+        self.until_stopping("metrics file", async {
+            watch.await;
+            Ok(())
+        });
+        let chain = watch_chain(
+            Arc::new(self.storage.store.clone()),
+            Arc::clone(&self.clock),
+        );
+        self.until_stopping("audit chain", async {
+            chain.await;
+            Ok(())
+        });
+        let feed = insight::feed_log(Arc::clone(&self.logs.recent), self.changes.clone());
+        self.until_stopping("log feed", async {
+            feed.await;
+            Ok(())
+        });
+    }
+
+    fn insights(&self) -> Insights {
+        let store = || Arc::new(self.storage.store.clone());
+        Insights::new(insight_parts::Parts {
+            store: store(),
+            accounts: store(),
+            operations: store(),
+            events: store(),
+            bodies: Arc::clone(&self.dispatcher) as _,
+            diagnosis: Arc::new(insight::Dns(self.egress.clone())),
+            logs: Arc::clone(&self.logs.recent),
+            entropy: Arc::clone(&self.entropy),
+            changes: self.changes.clone(),
+        })
+    }
+
+    fn metrics_access(&self, config: &Config, smtp: &Arc<Smtp>) -> MetricsAccess {
+        let store = || Arc::new(self.storage.store.clone());
+        let sessions = Arc::clone(smtp);
+        let parts = MetricsParts {
+            metrics: Arc::clone(&self.metrics),
+            outbox: store(),
+            places: store(),
+            databases: Arc::new(self.metrics_home.clone()),
+            accounts: store(),
+            providers: Arc::clone(&self.providers) as _,
+            gauges: Arc::new(ProcessGauges {
+                db: self.storage.db.clone(),
+                store: self.storage.store.clone(),
+                dispatcher: Arc::clone(&self.dispatcher),
+                smtp_sessions: Box::new(move || sessions.sessions()),
+            }),
+            zone: insight::utc(),
+            clock: Arc::clone(&self.clock),
+            entropy: Arc::clone(&self.entropy),
+        };
+        let meter = Meter::new(config.data_dir.clone(), self.clock.now());
+        MetricsAccess::new(parts, meter)
+    }
+
+    /// Opens every listener before the first one accepts anything. Those of SMTP only while it is an input.
+    async fn listen(&mut self, config: &Config, listeners: &Listeners) -> Result<(), Fatal> {
+        let inputs = Inputs::load(
+            self.storage.store.clone(),
+            Arc::clone(&self.connectors),
+            self.changes.clone(),
+        );
+        let inputs = Arc::new(inputs.await?);
+        let http_listener = listeners.get("http_listen", config.http_listen).await?;
 
         let http = http_config(config);
         let store = || Arc::new(self.storage.store.clone());
@@ -345,21 +636,46 @@ impl Gateway {
             Arc::clone(&self.clock),
             Arc::clone(&self.entropy),
         );
+        let server = Arc::new(server);
+        let smtp = SmtpInput {
+            server: Arc::clone(&server),
+            listeners: listeners.clone(),
+            addresses: [
+                ("smtp_listen", config.smtp_listen, TlsMode::StartTls),
+                ("smtps_listen", config.smtps_listen, TlsMode::Implicit),
+            ],
+        };
+        let wanted = inputs.smtp();
+        let open = if *wanted.borrow() {
+            Some(smtp.open().await?)
+        } else {
+            None
+        };
+        let metrics = self.metrics_access(config, &server);
+        let moves = metrics.clone();
         let (clock, entropy) = (Arc::clone(&self.clock), Arc::clone(&self.entropy));
+        let identity = self
+            .storage
+            .identity(config, PASSWORD_HASHES_AT_ONCE, clock, entropy);
+        let identity = Arc::new(identity);
         let services = Services {
-            identity: self
-                .storage
-                .identity(PASSWORD_HASHES_AT_ONCE, clock, entropy),
+            directory: self.storage.directory(
+                config,
+                Arc::clone(&identity),
+                self.egress.clone(),
+                self.changes.clone(),
+            ),
+            identity,
             admin: Administration::new(
                 store(),
                 Arc::clone(&self.storage.keyring),
-                // Only for account tests, so it shares no connections with the dispatcher.
-                Arc::new(ProviderRegistry::new(
-                    self.accounts.clone(),
-                    self.egress.clone(),
-                    config.public_host.clone(),
-                    Arc::clone(&self.clock),
-                )),
+                Arc::clone(&self.providers) as _,
+                Arc::clone(&self.entropy),
+                self.changes.clone(),
+            ),
+            tenancy: Tenancy::new(
+                store(),
+                Arc::clone(&self.providers) as _,
                 Arc::clone(&self.entropy),
                 self.changes.clone(),
             ),
@@ -370,26 +686,50 @@ impl Gateway {
                 self.changes.clone(),
             ),
             credentials: credentials(),
+            storage: StorageControl::new(Arc::new(self.mover.clone()), Arc::clone(&self.entropy)),
+            backups: Backups::new(Arc::new(self.keeper.clone()), Arc::clone(&self.entropy)),
+            keys: Keys::new(
+                Arc::clone(&self.storage.keyring),
+                Arc::new(self.rotation.clone()),
+                Arc::clone(&self.entropy),
+            ),
+            insights: self.insights(),
+            metrics,
+            receiver: Arc::new(insight::Receiver {
+                registry: Arc::clone(&self.providers),
+                accounts: self.accounts.clone(),
+            }),
+            sources: Sources::new(
+                store(),
+                store(),
+                Arc::clone(&inputs) as _,
+                Arc::clone(&self.entropy),
+            ),
+            webhooks: Arc::clone(&self.connectors) as _,
+            alerts: Arc::clone(&self.alerts),
+            rest: inputs.rest(),
             intake: Arc::new(Arc::clone(&self.dispatcher)),
             clock: Arc::clone(&self.clock),
             entropy: Arc::clone(&self.entropy),
         };
-        let router = mailculvert_http::router(http, services, self.stopping.clone());
+        self.until_stopping("metrics moves", async move {
+            moves.run_moves().await;
+            Ok(())
+        });
+        let router = mailculvert_http::router(http.clone(), services, self.stopping.clone());
 
-        let server = Arc::new(server);
-        for (name, listener, mode) in [
-            ("smtp", smtp_listener, TlsMode::StartTls),
-            ("smtps", smtps_listener, TlsMode::Implicit),
-        ] {
-            let (server, stopping) = (Arc::clone(&server), self.stopping.clone());
-            self.tasks.spawn(name, async move {
-                server.serve(listener, mode, stopping).await;
-                Ok(())
-            });
-        }
+        self.tasks
+            .spawn("smtp", smtp.run(open, wanted, self.stopping.clone()));
+        self.until_stopping("inputs", inputs.follow());
+        let connectors = Arc::clone(&self.connectors);
+        self.until_stopping("sources", async move {
+            connectors.run().await;
+            // Only because the shutdown has begun.
+            std::future::pending().await
+        });
         let stopping = self.stopping.clone();
         self.tasks.spawn("http", async move {
-            mailculvert_http::serve(http_listener, router, stopping, SESSION_GRACE).await;
+            mailculvert_http::serve(http_listener, router, http, stopping, SESSION_GRACE).await;
             Ok(())
         });
         Ok(())
@@ -400,6 +740,7 @@ impl Gateway {
             storage,
             instance,
             dispatcher,
+            connectors,
             stopping,
             mut tasks,
             ..
@@ -412,7 +753,12 @@ impl Gateway {
             }
             result
         };
-        let ((), result) = tokio::join!(dispatcher.shutdown(ATTEMPT_GRACE), all_ended);
+        // What the connectors have taken stays at its source unless it is stored by then.
+        let ((), (), result) = tokio::join!(
+            connectors.shutdown(SESSION_GRACE),
+            dispatcher.shutdown(ATTEMPT_GRACE),
+            all_ended
+        );
         // The heartbeat had the only other reference.
         if let Some(instance) = Arc::into_inner(instance)
             && let Err(error) = instance.leave().await
@@ -427,6 +773,7 @@ impl Gateway {
 
 fn http_config(config: &Config) -> mailculvert_http::Config {
     mailculvert_http::Config {
+        public_url: config.public_url.to_string(),
         smtp_endpoint: SmtpEndpoint {
             host: config.smtp_host().to_owned(),
             starttls_port: config.public_smtp_port,
@@ -445,10 +792,10 @@ fn open_spool(config: &Config, storage: &Storage, max_message: u64) -> Result<Sp
     });
     let settings = SpoolConfig {
         directory: config.data_dir.join("spool"),
-        placement: match config.database {
-            Database::Sqlite => Placement::default(),
+        placement: match storage.db.dialect() {
+            Dialect::Sqlite => Placement::default(),
             // Other instances cannot read this one's files.
-            Database::Postgres(_) | Database::MySql(_) => Placement::Database {
+            Dialect::Postgres | Dialect::MySql => Placement::Database {
                 max_bytes: max_message + TRACE_ROOM,
             },
         },
@@ -461,28 +808,28 @@ fn open_spool(config: &Config, storage: &Storage, max_message: u64) -> Result<Sp
     })
 }
 
-async fn bind(key: &'static str, address: SocketAddr) -> Result<TcpListener, Fatal> {
-    let bound = async {
-        let listener = TcpListener::bind(address).await?;
-        let address = listener.local_addr()?;
-        std::io::Result::Ok((listener, address))
-    };
-    let (listener, address) = bound
-        .await
-        .map_err(|error| Fatal::caused(format!("{key} cannot use the address {address}"), error))?;
-    tracing::info!(event = "listener.opened", key, %address);
-    Ok(listener)
-}
-
-async fn heartbeat(instance: Arc<Instance>, clock: Arc<dyn Clock>) -> Result<(), Fatal> {
+async fn heartbeat(
+    instance: Arc<Instance>,
+    clock: Arc<dyn Clock>,
+    keyring: Arc<Keyring>,
+    rotation: Rotation,
+    replaced: CancellationToken,
+) -> Result<(), Fatal> {
     loop {
         tokio::time::sleep(HEARTBEAT).await;
+        // A command or another process may have added or activated a key.
+        let ring = Arc::clone(&keyring);
+        match tokio::task::spawn_blocking(move || ring.refresh()).await {
+            Ok(Ok(false)) => {}
+            Ok(Ok(true)) => rotation.wrap_again(),
+            Ok(Err(error)) => tracing::warn!(event = "keys.not_refreshed", %error),
+            Err(error) => tracing::warn!(event = "keys.not_refreshed", %error),
+        }
         match instance.heartbeat(clock.now()).await {
             Ok(()) => {}
             Err(StoreError::Retired) => {
-                return Err(Fatal::new(
-                    "this database was replaced by another one; start with the new database",
-                ));
+                replaced.cancel();
+                return std::future::pending().await;
             }
             Err(error) => tracing::warn!(event = "instance.heartbeat_failed", %error),
         }
@@ -555,11 +902,11 @@ async fn publish_since(
     Ok(())
 }
 
-async fn report_dropped(dropped: ErrorCounter) -> Result<(), Fatal> {
+async fn report_dropped(dropped: Arc<dyn Fn() -> u64 + Send + Sync>) -> Result<(), Fatal> {
     let mut reported = 0;
     loop {
         tokio::time::sleep(DROPPED_INTERVAL).await;
-        let total = dropped.dropped_lines();
+        let total = dropped();
         if total > reported {
             tracing::warn!(
                 event = "log.events_dropped",

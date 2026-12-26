@@ -4,17 +4,29 @@
 //! What a source may do comes only from its [`SourceRecord`]. Nothing in a message can widen it.
 
 mod form;
+mod jetstream;
+mod kafka;
+mod mqtt;
+mod nats;
 mod outbox;
 mod rabbitmq;
+mod redis;
+mod sqs;
 #[cfg(test)]
 mod tests;
+mod webhook;
 
-use std::{collections::BTreeSet, num::NonZeroU32, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU32,
+    sync::Arc,
+    time::Duration,
+};
 
 use mailculvert_crypto::Secret;
 use mailculvert_domain::{
     error::{DomainError, ErrorCode},
-    id::SourceId,
+    id::{EventId, SourceId},
     permission::{Permission, Resource, Scope},
     rules::{Name, SenderPattern},
     submission::{MessageClass, Origin, SourcePosition, TenantScope},
@@ -23,13 +35,16 @@ use mailculvert_domain::{
 use serde_json::{Map, Value, json};
 
 use crate::{
-    admin::{ALLOW_INTERNAL, Changing, Reading, SecretSettings, TestReport},
-    identity::{AuditEntry, Caller, FieldError, RECENT, Refusal, Right, random, right},
+    admin::{
+        ALLOW_INTERNAL, Changing, Reading, SecretChanges, SecretSettings, TestReport, sort_secrets,
+    },
+    identity::{AuditEntry, Caller, FieldError, RECENT, Reach, Refusal, Right, random, right},
     ports::{BoxFuture, Entropy, TestStatus, TestStep},
     submit::Submitter,
 };
 
 pub use form::{SOURCES, SourceField, SourceFieldKind, SourceForm, is_column_name, is_table_name};
+pub use webhook::{AdmittedWebhook, WebhookAnswer, WebhookRequest, Webhooks};
 
 const MAX_SENDERS: usize = 100;
 const MAX_SIZE: u64 = 100 * 1024 * 1024;
@@ -38,6 +53,8 @@ const MAX_CONCURRENCY: u32 = 100;
 const MAX_PREFETCH: u32 = 1000;
 const MAX_RATE: u32 = 10_000;
 const TEST_TIMEOUT: Duration = Duration::from_secs(25);
+/// How long the description of a refused message is kept, as long as the body of a message that ended.
+pub const QUARANTINE_RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// `source.manage` as a type.
 #[derive(Clone, Copy, Debug)]
@@ -138,7 +155,7 @@ pub enum SetOrder {
     Remove(SourceId),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SetRefusal {
     #[error("at least one input must stay enabled")]
     NoInputLeft,
@@ -148,9 +165,9 @@ pub enum SetRefusal {
     #[error("a source cannot move to another project or environment")]
     OtherTenant(SourceId),
     /// Each source has its own record of what it received, so a message that one of them took and the
-    /// other gets after a crash would be accepted twice.
+    /// other gets after a crash would be accepted twice. Names all sources that share a place.
     #[error("another source reads from the same place")]
-    SamePlace(SourceId),
+    SamePlace(Vec<SourceId>),
 }
 
 impl InputSet {
@@ -192,13 +209,22 @@ impl InputSet {
         if !next.has_enabled() {
             return Err(SetRefusal::NoInputLeft);
         }
-        let mut places = BTreeSet::new();
-        let taken = next.sources.iter().find(|source| {
+        let mut places: BTreeMap<_, Vec<SourceId>> = BTreeMap::new();
+        for source in &next.sources {
             let place = SourceForm::find(&source.kind).map(|form| form.place(&source.settings));
-            place.is_some_and(|place| !places.insert((&source.kind, place)))
-        });
-        if let Some(source) = taken {
-            return Err(SetRefusal::SamePlace(source.id));
+            // A kind without a place cannot collide: nothing is read from anywhere.
+            if let Some(place) = place.filter(|place| !place.is_empty()) {
+                // Within one workspace only: a refusal would tell it what another one reads.
+                places
+                    .entry((source.tenant.workspace, &source.kind, place))
+                    .or_default()
+                    .push(source.id);
+            }
+        }
+        let shared = places.into_values().filter(|sources| sources.len() > 1);
+        let shared: Vec<SourceId> = shared.flatten().collect();
+        if !shared.is_empty() {
+            return Err(SetRefusal::SamePlace(shared));
         }
         next.version += 1;
         Ok(next)
@@ -270,6 +296,31 @@ pub struct Quarantined {
     pub at: Timestamp,
 }
 
+/// A refused message as people see it.
+#[derive(Clone, Debug)]
+pub struct QuarantinedMessage {
+    pub id: EventId,
+    pub source: SourceId,
+    /// Also when the source was removed since.
+    pub source_name: String,
+    pub tenant: TenantScope,
+    pub code: ErrorCode,
+    pub reason: String,
+    pub size: u64,
+    pub at: Timestamp,
+}
+
+pub trait QuarantineStore: Send + Sync + 'static {
+    /// Newest first, behind `after`.
+    fn quarantined<'a>(
+        &'a self,
+        scopes: &'a [Scope],
+        source: Option<SourceId>,
+        after: Option<EventId>,
+        limit: u32,
+    ) -> Reading<'a, Vec<QuarantinedMessage>>;
+}
+
 /// A source with everything that its connector needs. Deliberately without `Debug`.
 pub struct StoredSource {
     pub record: SourceRecord,
@@ -280,6 +331,12 @@ pub struct StoredSource {
 pub trait SourceKinds: Send + Sync + 'static {
     /// Checks destination, encryption, sign-in and what the source reads from. Takes no message.
     fn test(&self, source: StoredSource) -> BoxFuture<'_, Result<Vec<TestStep>, DomainError>>;
+
+    /// Every enabled source, as this process sees it.
+    fn health(&self) -> Vec<SourceHealth>;
+
+    /// The stored set has changed. Returns at once.
+    fn refresh(&self);
 }
 
 // Health ----------------------------------------------------------------------------------
@@ -315,6 +372,17 @@ pub struct SourceHealth {
     /// Given back to be tried again later.
     pub retried: u64,
     pub last_accepted_at: Option<Timestamp>,
+    /// `None` for a source that keeps every message until it is acknowledged.
+    pub loss: Option<SourceLoss>,
+}
+
+/// A source that can lose messages says so here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceLoss {
+    /// When messages are lost. Safe to show.
+    pub warning: &'static str,
+    /// Messages that the connector knows it lost. Others can be lost without anybody knowing.
+    pub counted: u64,
 }
 
 // Use cases -------------------------------------------------------------------------------
@@ -324,7 +392,7 @@ pub struct SourceDraft {
     pub kind: String,
     pub name: String,
     pub settings: Map<String, Value>,
-    pub secrets: Vec<(String, Secret<String>)>,
+    pub secrets: SecretChanges,
     pub senders: Vec<String>,
     pub null_sender: bool,
     pub classes: BTreeSet<MessageClass>,
@@ -339,13 +407,13 @@ pub struct SourceDraft {
 pub enum InputChange {
     Smtp(bool),
     Rest(bool),
-    /// The new source is disabled until it is enabled, which may happen in the same change.
     Create {
         id: SourceId,
         tenant: TenantScope,
+        enabled: bool,
         draft: SourceDraft,
     },
-    /// Secrets may be left out while the settings stay as they are.
+    /// A stored secret that is not named stays while the settings do.
     Edit {
         id: SourceId,
         draft: SourceDraft,
@@ -357,6 +425,7 @@ pub enum InputChange {
 
 pub struct Sources {
     store: Arc<dyn SourceStore>,
+    quarantine: Arc<dyn QuarantineStore>,
     kinds: Arc<dyn SourceKinds>,
     entropy: Arc<dyn Entropy>,
 }
@@ -364,11 +433,13 @@ pub struct Sources {
 impl Sources {
     pub fn new(
         store: Arc<dyn SourceStore>,
+        quarantine: Arc<dyn QuarantineStore>,
         kinds: Arc<dyn SourceKinds>,
         entropy: Arc<dyn Entropy>,
     ) -> Self {
         Self {
             store,
+            quarantine,
             kinds,
             entropy,
         }
@@ -378,13 +449,39 @@ impl Sources {
         SourceId::new(caller.now(), random(&*self.entropy))
     }
 
-    /// The inputs, with the sources that the caller may manage.
+    /// The inputs, with the sources that the caller may see.
     pub async fn inputs(&self, caller: &Caller) -> Result<InputSet, Refusal> {
-        caller.reach(SourceManage, Scope::Instance)?;
+        caller.reach(right::ProviderRead, Scope::Instance)?;
         Ok(visible(self.store.inputs().await?, caller))
     }
 
-    /// Makes all changes or none. `version` is that of the set on which the caller decided.
+    /// How a source does. `None` for one that is disabled, or that this process has not started yet.
+    /// `sources` come from [`Sources::inputs`] or [`Sources::change`], which left out those of others.
+    pub fn health(&self, sources: &[SourceRecord]) -> Vec<Option<SourceHealth>> {
+        let health = self.kinds.health();
+        let of = |source: &SourceRecord| {
+            let found = health.iter().find(|health| health.source == source.id);
+            found.filter(|_| source.enabled).cloned()
+        };
+        sources.iter().map(of).collect()
+    }
+
+    /// Refused messages that no source keeps, newest first.
+    pub async fn quarantined(
+        &self,
+        reach: &Reach<'_, right::MessageRead>,
+        source: Option<SourceId>,
+        after: Option<EventId>,
+        limit: u32,
+    ) -> Result<Vec<QuarantinedMessage>, Refusal> {
+        let found = self
+            .quarantine
+            .quarantined(reach.scopes(), source, after, limit);
+        Ok(found.await?)
+    }
+
+    /// Makes all changes or none, and names every field that is wrong. `version` is that of the set on which
+    /// the caller decided.
     pub async fn change(
         &self,
         caller: &Caller,
@@ -396,10 +493,9 @@ impl Sources {
             return Err(Refusal::Stale);
         }
         let mut secrets = Vec::new();
-        // Their authorization was checked when they were created.
-        let mut created = Vec::new();
         let mut touched = Vec::with_capacity(changes.len());
         let mut orders = Vec::with_capacity(changes.len());
+        let mut errors = Vec::new();
         for (index, change) in changes.into_iter().enumerate() {
             let manage = |id| {
                 let source = set.source(id).ok_or(ErrorCode::NotFound)?;
@@ -414,29 +510,47 @@ impl Sources {
                         _ => ("input.rest", None, SetOrder::Rest(on)),
                     }
                 }
-                InputChange::Create { id, tenant, draft } => {
+                InputChange::Create {
+                    id,
+                    tenant,
+                    enabled,
+                    draft,
+                } => {
                     caller.authorize(SourceManage, Scope::Environment(tenant))?;
                     if set.source(id).is_some() {
                         return Err(ErrorCode::Conflict.into());
                     }
-                    let (record, new) = checked(index, draft.check(id, tenant, caller, None))?;
-                    secrets.push((id, new));
-                    created.push(id);
+                    let result = draft.check(id, tenant, caller, None);
+                    let Some((mut record, new)) = checked(&mut errors, index, result)? else {
+                        continue;
+                    };
+                    record.enabled = enabled;
+                    secrets.push((id, new.unwrap_or_default()));
                     ("source.create", Some(id), SetOrder::Put(Box::new(record)))
                 }
                 InputChange::Edit { id, draft } => {
                     let old = manage(id)?;
                     let result = draft.check(id, old.tenant, caller, Some(old));
-                    let (record, new) = checked(index, result)?;
-                    if !new.is_empty() {
+                    let Some((record, new)) = checked(&mut errors, index, result)? else {
+                        continue;
+                    };
+                    if let Some(mut new) = new {
+                        // They are stored together, so those that stay are written again.
+                        let form = SourceForm::find(&record.kind).ok_or(ErrorCode::Internal)?;
+                        let stored = self.store.source_secrets(id, old.version).await?;
+                        for (name, secret) in stored.ok_or(Refusal::Stale)? {
+                            let is_kept = record.secrets_set.contains(&name)
+                                && !new.iter().any(|(given, _)| *given == name);
+                            if let Some(name) = form.secret_name(&name).filter(|_| is_kept) {
+                                new.push((name, secret));
+                            }
+                        }
                         secrets.push((id, new));
                     }
                     ("source.edit", Some(id), SetOrder::Put(Box::new(record)))
                 }
                 InputChange::Enable(id, on) => {
-                    if !created.contains(&id) {
-                        manage(id)?;
-                    }
+                    manage(id)?;
                     let action = if on {
                         "source.enable"
                     } else {
@@ -457,23 +571,27 @@ impl Sources {
             touched.push((action, id));
             orders.push(order);
         }
-        let next = set.apply(orders).map_err(|refusal| {
-            let field = |code, message| {
-                Refusal::Invalid(vec![FieldError::new("changes", code, message)])
-            };
-            match refusal {
-                SetRefusal::NoInputLeft => field(
-                    "last_input",
-                    "Without SMTP, REST and every source no mail could come in. Keep one enabled; to stop a \
-                     source for a while, pause it.",
-                ),
-                SetRefusal::UnknownSource(_) => ErrorCode::NotFound.into(),
-                SetRefusal::OtherTenant(_) => ErrorCode::ValidationFailed.into(),
-                SetRefusal::SamePlace(_) => field(
-                    "same_place",
-                    "Another source already reads from this queue or table. Two of them could accept one \
-                     message twice.",
-                ),
+        if !errors.is_empty() {
+            return Err(Refusal::Invalid(errors));
+        }
+        let next = set.apply(orders).map_err(|refusal| match refusal {
+            SetRefusal::NoInputLeft => Refusal::LastInput,
+            SetRefusal::UnknownSource(_) => ErrorCode::NotFound.into(),
+            SetRefusal::OtherTenant(_) => ErrorCode::ValidationFailed.into(),
+            SetRefusal::SamePlace(sources) => {
+                let is_put = |action| matches!(action, "source.create" | "source.edit");
+                let wrong = touched.iter().enumerate().filter(|(_, (action, id))| {
+                    is_put(*action) && id.is_some_and(|id| sources.contains(&id))
+                });
+                let wrong = wrong.map(|(index, _)| {
+                    FieldError::new(
+                        format!("changes[{index}].source.settings"),
+                        "same_place",
+                        "Another source already reads from this queue or table. Two of them could accept one \
+                         message twice.",
+                    )
+                });
+                Refusal::Invalid(wrong.collect())
             }
         })?;
         let audit = touched.into_iter().map(|(action, id)| {
@@ -494,6 +612,7 @@ impl Sources {
             secrets,
         };
         self.store.save_inputs(change, audit).await?;
+        self.kinds.refresh();
         tracing::info!(event = "inputs.changed", version = next.version);
         Ok(visible(next, caller))
     }
@@ -527,34 +646,45 @@ impl Sources {
 
 /// Hides the sources of others.
 fn visible(mut set: InputSet, caller: &Caller) -> InputSet {
-    set.sources
-        .retain(|source| caller.authorize(SourceManage, source.scope()).is_ok());
+    set.sources.retain(|source| {
+        caller
+            .authorize(right::ProviderRead, source.scope())
+            .is_ok()
+            || caller.authorize(SourceManage, source.scope()).is_ok()
+    });
     set
 }
 
-/// Puts the position in the request in front of each path.
-fn checked<T>(index: usize, result: Result<T, Refusal>) -> Result<T, Refusal> {
-    result.map_err(|refusal| match refusal {
-        Refusal::Invalid(errors) => {
-            let errors = errors.into_iter().map(|error| FieldError {
-                path: format!("changes[{index}].{}", error.path),
+/// Collects wrong fields, so that one answer names those of all changes, with the position in the request in
+/// front of each path. Any other refusal ends the request.
+fn checked<T>(
+    all: &mut Vec<FieldError>,
+    index: usize,
+    result: Result<T, Refusal>,
+) -> Result<Option<T>, Refusal> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(Refusal::Invalid(errors)) => {
+            all.extend(errors.into_iter().map(|error| FieldError {
+                path: format!("changes[{index}].source.{}", error.path),
                 ..error
-            });
-            Refusal::Invalid(errors.collect())
+            }));
+            Ok(None)
         }
-        other => other,
-    })
+        Err(other) => Err(other),
+    }
 }
 
 impl SourceDraft {
-    /// The checked record and its new secrets. `old` is the source that it replaces.
+    /// The checked record and its new secrets, or `None` when all stay as they are. `old` is the source that it
+    /// replaces.
     fn check(
         self,
         id: SourceId,
         tenant: TenantScope,
         caller: &Caller,
         old: Option<&SourceRecord>,
-    ) -> Result<(SourceRecord, SecretSettings), Refusal> {
+    ) -> Result<(SourceRecord, Option<SecretSettings>), Refusal> {
         let scope = Scope::Environment(tenant);
         if self.classes.iter().any(|class| class.is_urgent()) {
             caller.authorize(right::ClassHighPriority, scope)?;
@@ -624,26 +754,32 @@ impl SourceDraft {
                 "This is a number from 1 to 10000, or absent.",
             );
         }
-        let (mut settings, secrets) = form.check(&self.settings, self.secrets, &mut errors);
-        let needs_approval = form.reads_local_file || settings.get("tls") == Some(&json!("none"));
+        let mut settings = form.check(&self.settings, &mut errors);
+        let needs_approval = form.reads_local_file
+            || settings.get("tls") == Some(&json!("none"))
+            || settings.get("credentials") == Some(&json!("role"));
         if needs_approval && !self.allow_internal_destination {
             errors.push(FieldError::new(
                 ALLOW_INTERNAL,
                 "required",
-                "A source without encryption or on the gateway's own disk needs the approval of an instance \
-                 administrator, and only an address in your own network can be used without encryption.",
+                "A source without encryption, on the gateway's own disk or with the role of its container \
+                 needs the approval of an instance administrator, and only an address in your own network \
+                 can be used without encryption.",
             ));
         }
         if self.allow_internal_destination {
             settings.insert(ALLOW_INTERNAL.to_owned(), Value::Bool(true));
         }
-        let given: Vec<String> = secrets.iter().map(|(name, _)| (*name).to_owned()).collect();
-        // A stored password must not follow the source to another server, where whoever moved it could
-        // read it.
-        let keeps_secrets = given.is_empty() && old.is_some_and(|old| old.settings == settings);
-        if !keeps_secrets {
-            form.require_secrets(&given, &mut errors);
-        }
+        let is_same = old.is_some_and(|old| old.settings == settings);
+        let stored = old.map_or(&[][..], |old| &old.secrets_set);
+        let touches_secrets = !self.secrets.is_empty();
+        let is_known = |name: &str| form.secret_name(name).is_some();
+        let sorted = sort_secrets(self.secrets, stored, is_same, is_known);
+        errors.extend(sorted.errors);
+        let secrets = form.check_secrets(sorted.new, &mut errors);
+        let mut secrets_set = sorted.kept;
+        secrets_set.extend(secrets.iter().map(|(name, _)| (*name).to_owned()));
+        form.require_secrets(&secrets_set, &mut errors);
         let (Some(name), true) = (name, errors.is_empty()) else {
             return Err(Refusal::Invalid(errors));
         };
@@ -653,10 +789,7 @@ impl SourceDraft {
             kind: self.kind,
             name,
             settings,
-            secrets_set: match old {
-                Some(old) if keeps_secrets => old.secrets_set.clone(),
-                _ => given,
-            },
+            secrets_set,
             senders,
             null_sender: self.null_sender,
             classes: self.classes,
@@ -669,6 +802,7 @@ impl SourceDraft {
             paused: old.is_some_and(|old| old.paused),
             version: 1,
         };
-        Ok((record, secrets))
+        let changes_secrets = touches_secrets || !is_same;
+        Ok((record, changes_secrets.then_some(secrets)))
     }
 }

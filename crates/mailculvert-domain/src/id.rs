@@ -51,6 +51,15 @@ macro_rules! ids {
             pub fn new(now: Timestamp, random: [u8; 10]) -> Self {
                 Self(uuid_v7(now, random))
             }
+
+            /// The UUID.
+            pub const fn bits(self) -> u128 {
+                self.0
+            }
+
+            pub const fn from_bits(bits: u128) -> Self {
+                Self(bits)
+            }
         }
 
         impl fmt::Display for $name {
@@ -121,12 +130,26 @@ ids! {
     PayloadId = "pay";
     RoleId = "rol";
     GrantId = "grn";
+    InvitationId = "inv";
+    PasskeyId = "pky";
+    /// An OpenID Connect provider.
+    IdentityProviderId = "idp";
+    /// What links a user to an account at a provider.
+    IdentityLinkId = "idn";
+    ServiceTokenId = "svt";
     SessionId = "ses";
     EventId = "evt";
     OutboxId = "obx";
     /// One running process.
     InstanceId = "ins";
     SmtpSessionId = "smx";
+    /// What stays the same when an installation moves to another database.
+    InstallationId = "inl";
+    /// One move to another database.
+    MoveId = "mov";
+    BackupId = "bak";
+    /// A search that somebody keeps.
+    SavedFilterId = "flt";
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use crate::{
     error::codes,
-    id::{AccountId, CredentialId, ProjectId, SourceId, UserId, WorkspaceId},
+    id::{AccountId, CredentialId, NoticeId, ProjectId, SourceId, UserId, WorkspaceId},
     time::Timestamp,
 };
 
@@ -582,11 +582,52 @@ pub struct StructuredContent {
     pub body: StructuredBody,
 }
 
+/// The addresses that a message shows as its author, in `From` and `Sender`. At least one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<EmailAddress>")]
+pub struct Authors(Vec<EmailAddress>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a message needs an author")]
+pub struct NoAuthor;
+
+impl TryFrom<Vec<EmailAddress>> for Authors {
+    type Error = NoAuthor;
+
+    fn try_from(addresses: Vec<EmailAddress>) -> Result<Self, NoAuthor> {
+        if addresses.is_empty() {
+            Err(NoAuthor)
+        } else {
+            Ok(Self(addresses))
+        }
+    }
+}
+
+impl From<EmailAddress> for Authors {
+    fn from(address: EmailAddress) -> Self {
+        Self(vec![address])
+    }
+}
+
+impl Authors {
+    pub fn as_slice(&self) -> &[EmailAddress] {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawContent {
+    pub body: BodyRef,
+    /// Read from the header at acceptance, and checked again before every attempt.
+    pub authors: Authors,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Content {
     /// A complete MIME message, forwarded byte for byte.
-    RawMime(BodyRef),
+    RawMime(RawContent),
     Structured(Box<StructuredContent>),
 }
 
@@ -619,6 +660,10 @@ pub enum Origin {
         user: UserId,
         account: AccountId,
     },
+    /// Mail of the gateway itself about its own trouble. No request can have this origin.
+    Alert {
+        notice: NoticeId,
+    },
 }
 
 /// Everything a caller asked for. Turn it into a [`Submission`] to check the parts together.
@@ -638,6 +683,17 @@ pub struct SubmissionParts {
     pub expires_at: Option<Timestamp>,
     pub idempotency_key: Option<IdempotencyKey>,
     pub content: Content,
+}
+
+impl SubmissionParts {
+    /// Whom readers see as the author. An account and a credential must allow every one of them,
+    /// besides the envelope sender.
+    pub fn authors(&self) -> &[EmailAddress] {
+        match &self.content {
+            Content::RawMime(raw) => raw.authors.as_slice(),
+            Content::Structured(content) => std::slice::from_ref(&content.from.address),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

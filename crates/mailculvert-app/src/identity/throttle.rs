@@ -4,6 +4,9 @@
 //! attempt from a browser that has signed in to the account before counts only against that browser,
 //! so failures of others never stop it. That is the device cookie idea of the OWASP page "Slow Down
 //! Online Guessing Attacks with Device Cookies"; the cookie here is the browser's last session.
+//!
+//! Whoever controls an account at an identity provider can get any number of sessions for its member. So
+//! a limit for each session is never the only one: what can be guessed also counts for the person.
 
 use std::{
     collections::HashMap,
@@ -12,12 +15,20 @@ use std::{
     time::Duration,
 };
 
-use mailculvert_domain::{id::SessionId, time::Timestamp};
+use mailculvert_domain::{
+    id::{SessionId, UserId},
+    time::Timestamp,
+};
 
 const WINDOW: Duration = Duration::from_secs(15 * 60);
 const PER_BROWSER: u32 = 10;
 const PER_SOURCE: u32 = 10;
 const PER_ACCOUNT: u32 = 50;
+const PER_PERSON: u32 = 50;
+/// Three of a million codes are right at a time.
+const PER_FACTOR: u32 = 10;
+/// Many people can share one address, and none of this can be guessed.
+const PER_EXCHANGE: u32 = 30;
 /// An attacker with more keys can only make it forget others.
 const MAX_REMEMBERED: usize = 10_000;
 
@@ -26,6 +37,12 @@ enum Key {
     Browser(SessionId),
     Source(IpAddr),
     Account(String),
+    /// Guesses at the password of somebody, from browsers that are signed in as them.
+    Person(UserId),
+    /// Guesses at the second factor of somebody, by whoever passed the first one.
+    Factor(UserId),
+    /// Codes of an identity provider that were not good for anything.
+    Exchange(IpAddr),
 }
 
 impl Key {
@@ -34,6 +51,9 @@ impl Key {
             Self::Browser(_) => PER_BROWSER,
             Self::Source(_) => PER_SOURCE,
             Self::Account(_) => PER_ACCOUNT,
+            Self::Person(_) => PER_PERSON,
+            Self::Factor(_) => PER_FACTOR,
+            Self::Exchange(_) => PER_EXCHANGE,
         }
     }
 }
@@ -54,7 +74,7 @@ pub(super) struct Attempt<'a> {
 }
 
 /// One IPv6 customer usually has a whole /64.
-fn network(address: IpAddr) -> IpAddr {
+pub fn network(address: IpAddr) -> IpAddr {
     match address.to_canonical() {
         IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 64)).into(),
         v4 => v4,
@@ -76,12 +96,37 @@ impl Throttle {
         self.begin(vec![Key::Source(network(source)), account], now)
     }
 
+    /// For a code that somebody types. A passkey cannot be guessed, so it stays a way in for the owner
+    /// while others guess. With a password, the error must look like a wrong code, or it would tell that
+    /// the password was right.
+    pub fn factor(&self, user: UserId, now: Timestamp) -> Result<Attempt<'_>, Duration> {
+        self.begin(vec![Key::Factor(user)], now)
+    }
+
+    /// For a way in that names no account, and whose answer cannot be guessed. Only bounds the work.
+    pub fn source(&self, source: IpAddr, now: Timestamp) -> Result<Attempt<'_>, Duration> {
+        self.begin(vec![Key::Source(network(source))], now)
+    }
+
+    /// For a password. The session is one of the user, and showed all that they have to show.
     pub fn known_browser(
         &self,
         session: SessionId,
+        user: UserId,
         now: Timestamp,
     ) -> Result<Attempt<'_>, Duration> {
+        self.begin(vec![Key::Browser(session), Key::Person(user)], now)
+    }
+
+    /// For what is limited for the person elsewhere, or cannot be guessed.
+    pub fn session(&self, session: SessionId, now: Timestamp) -> Result<Attempt<'_>, Duration> {
         self.begin(vec![Key::Browser(session)], now)
+    }
+
+    /// For a call to an identity provider. Counts apart from passwords, so a provider that is down does
+    /// not stop those.
+    pub fn exchange(&self, source: IpAddr, now: Timestamp) -> Result<Attempt<'_>, Duration> {
+        self.begin(vec![Key::Exchange(network(source))], now)
     }
 
     /// Counts before the password is checked, so attempts made at the same time cannot get past the
@@ -174,7 +219,21 @@ mod tests {
         }
         assert!(throttle.unknown_browser("ann", ip(999), NOW).is_err());
         let browser = SessionId::new(NOW, [1; 10]);
-        assert!(throttle.known_browser(browser, NOW).is_ok());
+        let ann = UserId::new(NOW, [1; 10]);
+        assert!(throttle.known_browser(browser, ann, NOW).is_ok());
+    }
+
+    #[test]
+    fn new_sessions_give_no_new_guesses_at_a_password() {
+        let throttle = Throttle::default();
+        let user = UserId::new(NOW, [1; 10]);
+        let session = |n: u32| SessionId::new(NOW.plus(Duration::from_millis(n.into())), [1; 10]);
+        for n in 0..PER_PERSON {
+            assert!(throttle.known_browser(session(n), user, NOW).is_ok());
+        }
+        assert!(throttle.known_browser(session(99), user, NOW).is_err());
+        let other = UserId::new(NOW, [2; 10]);
+        assert!(throttle.known_browser(session(99), other, NOW).is_ok());
     }
 
     #[test]

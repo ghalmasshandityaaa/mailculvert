@@ -6,6 +6,7 @@
 //! database: while it is away the outbox keeps the events up to a limit, and what is dropped after that
 //! shows up as a gap.
 
+mod admin;
 mod analytics;
 mod calendar;
 mod catalogue;
@@ -23,6 +24,10 @@ mod tally;
 #[cfg(test)]
 mod tests;
 
+pub use admin::{
+    CostQuery, Databases, ExportQuery, Gauges, MetricsAccess, MetricsParts, MetricsRefusal,
+    MetricsStatus, MoveProgress, MoveStep, MoveTarget, OpenError,
+};
 pub use analytics::{
     AccountCost, AccountPrice, Anomaly, Confidence, CostReport, Doubt, Money, PriceSource,
     QuotaStatus, Saving, Verdict,
@@ -37,13 +42,14 @@ pub use mailculvert_app::metrics::{
     Activation, Backlog, BacklogLimit, Confirmation, DatabaseId, InvalidDatabaseId, Outbox,
     OutboxEvent,
 };
+pub use mailculvert_domain::quota::Zone;
 pub use query::{
     Answer, Compare, DEFAULT_MIN_SAMPLE, Line, LostEvents, MAX_GROUPING, MAX_POINTS,
     MAX_RANGE_DAYS, MAX_SERIES, Note, Order, Point, Query, QueryError, Reporting,
 };
 pub use relocate::{MoveError, Moved};
 pub use runtime::{Application, Gauge, Meter, Origin, Reading};
-pub use service::Metrics;
+pub use service::{Metrics, Trouble, lost};
 
 /// Where a test can stop the process. Outside of tests this is nothing.
 #[cfg(not(test))]

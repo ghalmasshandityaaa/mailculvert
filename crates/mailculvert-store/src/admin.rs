@@ -6,7 +6,7 @@ use mailculvert_app::{
     admin::{
         Account, AccountStateChange, AdminStore, AttemptRecord, Changing, Credential,
         CredentialKind, DefaultPolicy, MessageCursor, MessageDetail, MessageFilter, MessageSummary,
-        NewAccount, NewCredential, Project, Reading, SetupProgress, TimelineEvent,
+        NewAccount, NewCredential, NewSecret, Project, Reading, SetupProgress, TimelineEvent,
     },
     identity::{Actor, AuditEntry},
     ports::StoreError,
@@ -14,7 +14,7 @@ use mailculvert_app::{
 use mailculvert_crypto::{FieldContext, Secret, Tenant};
 use mailculvert_domain::{
     id::{AccountId, CredentialId, EventId, MessageId, ProjectId, WorkspaceId},
-    permission::{Resource, Scope},
+    permission::{Resource, Scope, ScopeColumns},
     quota::Provider,
     routing::Cost,
     state::{AccountLifecycle, AccountState, BreakerState},
@@ -31,9 +31,10 @@ use crate::{
     dialect::{Arg, Row, Tx, args, marks},
     dispatch::tenant,
     error::Fault,
-    routing::{cost, serves},
+    routing::{SENDERS, cost, identity, serves},
     scope::Place,
     signed,
+    tenancy::{CLOSED, add_senders, takes_mail},
 };
 
 const PROJECT: Place = Place {
@@ -42,28 +43,31 @@ const PROJECT: Place = Place {
     environment: "NULL",
     resource: |_| None,
 };
-const ACCOUNT: Place = Place {
+pub(crate) const ACCOUNT: Place = Place {
     workspace: "a.workspace_id",
     project: "NULL",
     environment: "NULL",
     resource: |_| None,
 };
-const CREDENTIAL: Place = Place {
+pub(crate) const CREDENTIAL: Place = Place {
     workspace: "c.workspace_id",
     project: "c.project_id",
     environment: "c.environment",
     resource: |resource| matches!(resource, Resource::Credential(_)).then_some("c.id = ?"),
 };
 
-const PROJECTS: &str = "SELECT p.id, p.workspace_id, p.name FROM projects p";
-const ACCOUNTS: &str =
+const PROJECTS: &str = "SELECT p.id, p.workspace_id, p.name, p.environments, p.version,
+       COALESCE(p.archived_at, w.archived_at) AS archived_at
+     FROM projects p JOIN workspaces w ON w.id = p.workspace_id";
+/// Without the archived ones, which only the history still names.
+pub(crate) const ACCOUNTS: &str =
     "SELECT a.id, a.workspace_id, a.provider, a.kind, a.name, a.state, a.settings, a.secret_names,
-       a.max_concurrency, a.cost_micros, a.cost_currency, a.version, h.breaker
-     FROM accounts a LEFT JOIN account_health h ON h.account_id = a.id";
+       a.max_concurrency, a.cost_micros, a.cost_currency, a.version, a.last_event_at, h.breaker
+     FROM (SELECT * FROM accounts WHERE archived_at IS NULL) a LEFT JOIN account_health h ON h.account_id = a.id";
 const CREDENTIALS: &str =
     "SELECT c.id, c.workspace_id, c.project_id, c.environment, c.kind, c.name, c.lookup, c.verifier,
        c.allowed_senders, c.allowed_classes, c.allowed_networks, c.delivery_mode, c.created_at,
-       c.expires_at, c.revoked_at
+       c.expires_at, c.revoked_at, c.previous_lookup, c.previous_verifier, c.previous_expires_at
      FROM credentials c";
 
 /// What a transport needs to sign in.
@@ -84,11 +88,14 @@ fn project(row: &Row) -> Result<Project, Fault> {
         id: row.parse("id")?,
         workspace: row.parse("workspace_id")?,
         name: row.text("name")?.to_owned(),
+        environments: row.json("environments")?,
+        archived_at: row.opt_time("archived_at")?,
+        version: row.int("version")?,
     })
 }
 
 /// Without its senders.
-fn account(row: &Row) -> Result<Account, Fault> {
+pub(crate) fn account(row: &Row) -> Result<Account, Fault> {
     Ok(Account {
         id: row.parse("id")?,
         workspace: row.opt_parse("workspace_id")?,
@@ -103,6 +110,7 @@ fn account(row: &Row) -> Result<Account, Fault> {
         max_concurrency: row.number("max_concurrency")?,
         cost: cost(row)?,
         version: row.int("version")?,
+        last_event_at: row.opt_time("last_event_at")?,
     })
 }
 
@@ -129,6 +137,7 @@ fn credential(row: &Row) -> Result<Credential, Fault> {
         created_at: row.time("created_at")?,
         expires_at: row.opt_time("expires_at")?,
         revoked_at: row.opt_time("revoked_at")?,
+        previous_expires_at: row.opt_time("previous_expires_at")?,
     })
 }
 
@@ -160,20 +169,50 @@ pub(crate) async fn find<T: fmt::Display>(
         .await
 }
 
+/// Every environment without a policy, in the projects `p` for which the condition holds. Also those that are
+/// not in use, so that a project can start to use one later.
+pub(crate) async fn unrouted(
+    tx: &mut Tx,
+    condition: &str,
+    arguments: &[Arg<'_>],
+) -> Result<Vec<TenantScope>, Fault> {
+    let sql = format!(
+        "SELECT p.id, p.workspace_id, b.environment FROM projects p
+         LEFT JOIN policy_bindings b ON b.project_id = p.id WHERE {condition} ORDER BY p.id"
+    );
+    let mut routed = BTreeMap::<(ProjectId, WorkspaceId), Vec<Environment>>::new();
+    for row in tx.rows(sql, arguments).await? {
+        let project = (row.parse("id")?, row.parse("workspace_id")?);
+        let environments = routed.entry(project).or_default();
+        environments.extend(row.opt_parse::<Environment>("environment")?);
+    }
+    let projects = routed.iter();
+    Ok(projects
+        .flat_map(|((project, workspace), routed)| {
+            let all = Environment::ALL.iter();
+            let missing = all.filter(|environment| !routed.contains(environment));
+            missing.map(|environment| TenantScope {
+                workspace: *workspace,
+                project: *project,
+                environment: *environment,
+            })
+        })
+        .collect())
+}
+
 /// `rows` have passed the scope filter.
-async fn with_senders(tx: &mut Tx, rows: &[Row]) -> Result<Vec<Account>, Fault> {
+pub(crate) async fn with_senders(tx: &mut Tx, rows: &[Row]) -> Result<Vec<Account>, Fault> {
     let mut accounts = rows.iter().map(account).collect::<Result<Vec<_>, _>>()?;
     for chunk in accounts.chunks_mut(500) {
         let ids: Vec<Arg<'_>> = chunk.iter().map(|account| account.id.into()).collect();
         let sql = format!(
-            "SELECT account_id, pattern, verified_at FROM account_senders WHERE account_id IN ({})
-             ORDER BY account_id, pattern",
+            "{SENDERS} WHERE s.account_id IN ({}) ORDER BY s.account_id, s.pattern",
             marks(ids.len())
         );
         for row in tx.rows(sql, &ids).await? {
             let id: AccountId = row.parse("account_id")?;
             if let Some(account) = chunk.iter_mut().find(|account| account.id == id) {
-                let sender = (row.parse("pattern")?, row.opt_time("verified_at")?);
+                let sender = (identity(&row)?, row.opt_time("verified_at")?);
                 account.senders.push(sender);
             }
         }
@@ -196,7 +235,7 @@ async fn is_last(tx: &mut Tx, id: AccountId) -> Result<bool, Fault> {
 }
 
 /// Unless the environment has a policy by now.
-async fn add_default_policy(
+pub(crate) async fn add_default_policy(
     tx: &mut Tx,
     new: &DefaultPolicy,
     created_by: Actor,
@@ -282,7 +321,11 @@ impl Store {
     }
 
     /// `row` has the columns `workspace_id` and `secret_enc`.
-    fn open_secrets(&self, id: &AccountId, row: &Row) -> Result<BTreeMap<String, String>, Fault> {
+    pub(crate) fn open_secrets(
+        &self,
+        id: &AccountId,
+        row: &Row,
+    ) -> Result<BTreeMap<String, String>, Fault> {
         let Some(sealed) = row.opt_bytes("secret_enc")? else {
             return Ok(BTreeMap::new());
         };
@@ -291,7 +334,7 @@ impl Store {
         serde_json::from_slice(plain.expose()).map_err(|_| DAMAGED)
     }
 
-    fn seal_secrets(
+    pub(crate) fn seal_secrets(
         &self,
         id: &AccountId,
         workspace: Option<WorkspaceId>,
@@ -351,6 +394,7 @@ impl Store {
             .map(|(name, value)| (*name, value.expose().as_str()))
             .collect();
         let sealed = self.seal_secrets(&new.id, new.workspace, &secrets)?;
+        let events_path = self.new_event_path(&new.id, new.workspace)?;
         let names: Vec<&str> = secrets.into_keys().collect();
         let (names, settings) = (json(&names)?, json(&new.settings)?);
         audited!(self, std::slice::from_ref(audit), |tx| {
@@ -361,8 +405,8 @@ impl Store {
             }
             tx.execute(
                 "INSERT INTO accounts (id, workspace_id, provider, kind, name, state, settings, secret_enc,
-                   secret_names, max_concurrency, version, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
+                   secret_names, max_concurrency, version, created_at, events_path_enc)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
                 &args![
                     new.id,
                     new.workspace,
@@ -375,26 +419,11 @@ impl Store {
                     &names,
                     i64::from(new.max_concurrency),
                     new.created_at,
+                    &events_path,
                 ],
             )
             .await?;
-            let senders: Vec<_> = new
-                .senders
-                .iter()
-                .map(|sender| {
-                    args![
-                        new.id,
-                        String::from(sender.pattern.clone()),
-                        sender.method,
-                        sender.verified_at
-                    ]
-                })
-                .collect();
-            tx.insert(
-                "account_senders (account_id, pattern, method, verified_at)",
-                &senders,
-            )
-            .await?;
+            add_senders(tx, new.id, &new.senders, &[]).await?;
             End::Commit(())
         })
     }
@@ -488,13 +517,12 @@ impl Store {
         let senders = json(&record.allowed_senders)?;
         let classes = json(&record.allowed_classes)?;
         audited!(self, std::slice::from_ref(audit), |tx| {
-            let known = tx
-                .row(
-                    "SELECT id FROM projects WHERE id = ? AND workspace_id = ?",
-                    &args![record.tenant.project, record.tenant.workspace],
-                )
-                .await?;
-            known.ok_or(Fault::NotFound)?;
+            if !takes_mail(tx, record.tenant)
+                .await?
+                .ok_or(Fault::NotFound)?
+            {
+                return Err(Fault::Conflict(CLOSED));
+            }
             tx.execute(
                 "INSERT INTO credentials (id, workspace_id, project_id, environment, kind, name, lookup, verifier,
                    allowed_senders, allow_null_sender, allowed_classes, allowed_networks, delivery_mode, created_by,
@@ -524,33 +552,29 @@ impl Store {
         })
     }
 
-    async fn unrouted(&self, account: AccountId) -> Result<Vec<TenantScope>, Fault> {
-        let mut tx = self.db.read().await?;
-        let served = format!(
-            "SELECT p.id, p.workspace_id, b.environment
-             FROM projects p JOIN accounts a ON {}
-             LEFT JOIN policy_bindings b ON b.project_id = p.id
-             WHERE a.id = ? ORDER BY p.id",
-            serves("a", "p.workspace_id")
-        );
-        let mut routed = BTreeMap::<(ProjectId, WorkspaceId), Vec<Environment>>::new();
-        for row in tx.rows(served, &args![account]).await? {
-            let project = (row.parse("id")?, row.parse("workspace_id")?);
-            let environments = routed.entry(project).or_default();
-            environments.extend(row.opt_parse::<Environment>("environment")?);
+    async fn load_available(
+        &self,
+        scopes: &[Scope],
+        after: Option<AccountId>,
+        limit: u32,
+    ) -> Result<Vec<Account>, Fault> {
+        let mut arguments = args![after.map(|id| id.to_string()).unwrap_or_default()].to_vec();
+        let mut any = vec![ACCOUNT.within(scopes, &mut arguments)];
+        for workspace in scopes
+            .iter()
+            .filter_map(|s| ScopeColumns::from(*s).workspace)
+        {
+            any.push(format!("(a.workspace_id IS NULL AND {})", serves("a", "?")));
+            arguments.extend(args![workspace, workspace]);
         }
-        let projects = routed.iter();
-        Ok(projects
-            .flat_map(|((project, workspace), routed)| {
-                let all = Environment::ALL.iter();
-                let missing = all.filter(|environment| !routed.contains(environment));
-                missing.map(|environment| TenantScope {
-                    workspace: *workspace,
-                    project: *project,
-                    environment: *environment,
-                })
-            })
-            .collect())
+        arguments.push(i64::from(limit).into());
+        let sql = format!(
+            "{ACCOUNTS} WHERE a.id > ? AND ({}) ORDER BY a.id LIMIT ?",
+            any.join(" OR ")
+        );
+        let mut tx = self.db.read().await?;
+        let rows = tx.rows(sql, &arguments).await?;
+        with_senders(&mut tx, &rows).await
     }
 
     async fn progress(&self, now: Timestamp) -> Result<SetupProgress, Fault> {
@@ -626,6 +650,15 @@ impl AdminStore for Store {
         })
     }
 
+    fn available_accounts<'a>(
+        &'a self,
+        scopes: &'a [Scope],
+        after: Option<AccountId>,
+        limit: u32,
+    ) -> Reading<'a, Vec<Account>> {
+        Box::pin(async move { Ok(self.load_available(scopes, after, limit).await?) })
+    }
+
     fn account<'a>(&'a self, scopes: &'a [Scope], id: AccountId) -> Reading<'a, Option<Account>> {
         Box::pin(async move {
             let mut tx = self.db.read().await?;
@@ -652,7 +685,14 @@ impl AdminStore for Store {
     }
 
     fn unrouted_environments(&self, account: AccountId) -> Reading<'_, Vec<TenantScope>> {
-        Box::pin(async move { Ok(self.unrouted(account).await?) })
+        Box::pin(async move {
+            let served = format!(
+                "EXISTS (SELECT 1 FROM accounts a WHERE a.id = ? AND {})",
+                serves("a", "p.workspace_id")
+            );
+            let mut tx = self.db.read().await?;
+            Ok(unrouted(&mut tx, &served, &args![account]).await?)
+        })
     }
 
     fn change_account_state(
@@ -728,17 +768,65 @@ impl AdminStore for Store {
         })
     }
 
+    fn rotate_credential(
+        &self,
+        scope: Scope,
+        id: CredentialId,
+        secret: NewSecret,
+        audit: AuditEntry,
+    ) -> Changing<'_, Credential> {
+        Box::pin(async move {
+            let rotated = audited!(self, std::slice::from_ref(&audit), |tx| {
+                let place = (&CREDENTIAL, &[scope][..]);
+                let row = find(tx, CREDENTIALS, ("c.id", id), place).await?;
+                row.ok_or(Fault::NotFound)?;
+                // MySQL assigns from left to right, so the old secret is copied before the new one is set.
+                let changed = tx
+                    .execute(
+                        "UPDATE credentials SET previous_lookup = lookup, previous_verifier = verifier,
+                           previous_expires_at = ?, lookup = ?, verifier = ?
+                         WHERE id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+                        &args![
+                            secret.previous_expires_at,
+                            &secret.lookup,
+                            &secret.verifier[..],
+                            id,
+                            audit.at
+                        ],
+                    )
+                    .await?;
+                if changed == 0 {
+                    return Err(Fault::Conflict(
+                        "The credential has expired or is revoked. Create a new one.",
+                    ));
+                }
+                let row = find(tx, CREDENTIALS, ("c.id", id), place).await?;
+                End::Commit(credential(&row.ok_or(Fault::NotFound)?)?)
+            });
+            Ok(rotated?)
+        })
+    }
+
     fn login<'a>(&'a self, lookup: &'a str) -> Reading<'a, Option<(Credential, Vec<u8>)>> {
         Box::pin(async move {
             let mut tx = self.db.read().await?;
             let sql = format!(
                 "{CREDENTIALS} JOIN projects p ON p.id = c.project_id JOIN workspaces w ON w.id = c.workspace_id
-                 WHERE c.lookup = ? AND p.archived_at IS NULL AND w.archived_at IS NULL"
+                 WHERE (c.lookup = ? OR c.previous_lookup = ?) AND p.archived_at IS NULL
+                   AND w.archived_at IS NULL"
             );
-            let Some(row) = tx.row(sql, &args![lookup]).await? else {
+            let Some(row) = tx.row(sql, &args![lookup, lookup]).await? else {
                 return Ok(None);
             };
-            Ok(Some((credential(&row)?, row.bytes("verifier")?.to_vec())))
+            let mut found = credential(&row)?;
+            if found.lookup == lookup {
+                return Ok(Some((found, row.bytes("verifier")?.to_vec())));
+            }
+            // The secret before the last rotation ends on its own, or with the credential.
+            let end = row.time("previous_expires_at")?;
+            found.expires_at = Some(found.expires_at.map_or(end, |own| own.min(end)));
+            found.lookup = lookup.to_owned();
+            Ok(Some((found, row.bytes("previous_verifier")?.to_vec())))
         })
     }
 

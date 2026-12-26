@@ -1,7 +1,9 @@
 //! Deterministic stand-ins for everything the application reaches through a port.
 
 mod entropy;
+pub mod factor;
 pub mod fixture;
+pub mod oidc;
 mod payloads;
 mod store;
 mod time;

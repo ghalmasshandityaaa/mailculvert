@@ -4,26 +4,73 @@
 use std::{str::FromStr, time::Duration};
 
 use axum::{
-    body::Body,
+    body::{Body, BodyDataStream},
     extract::{FromRequest, FromRequestParts, Path, Request, rejection::QueryRejection},
     http::{HeaderMap, header, request::Parts},
 };
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
+use mailculvert_app::identity::FieldError;
 use mailculvert_domain::{error::ErrorCode, time::Timestamp};
 use serde::de::DeserializeOwned;
+use tokio::time::Instant;
 
-use crate::{App, problem::Failure};
+use crate::{App, edge::overloaded, places::Place, problem::Failure};
 
 /// Enough for every management request.
-const MAX_JSON: usize = 256 * 1024;
+pub const MAX_JSON: usize = 256 * 1024;
+
+/// How fast the body of a stranger has to arrive, on average. Bytes in a second.
+const SLOWEST: u64 = 1024 * 1024;
 
 /// The next piece of a request body. A client that stalls must not hold its place for ever.
 pub async fn next_chunk(
-    body: &mut axum::body::BodyDataStream,
+    body: &mut BodyDataStream,
     idle: Duration,
 ) -> Result<Option<Bytes>, Failure> {
-    match tokio::time::timeout(idle, body.next()).await {
+    chunk_before(body, Instant::now() + idle).await
+}
+
+/// Reads the body of somebody who has not proved who they are. All of it must arrive within a short time,
+/// which only grows with what has arrived. It ends early when others need the place.
+pub async fn read_unproven<K: Ord + Clone>(
+    app: &App,
+    place: &Place<K>,
+    headers: &HeaderMap,
+    body: Body,
+    limit: u64,
+) -> Result<Vec<u8>, Failure> {
+    let too_large = || Failure::from(ErrorCode::MessageTooLarge);
+    if announces_more_than(headers, limit) {
+        return Err(too_large());
+    }
+    let end = Instant::now() + app.config.arrival_timeout;
+    let mut body = body.into_data_stream();
+    let mut bytes = Vec::new();
+    loop {
+        let earned = Duration::from_millis(bytes.len() as u64 * 1000 / SLOWEST);
+        let chunk = tokio::select! {
+            biased;
+            () = place.pushed_out() => return Err(overloaded()),
+            chunk = chunk_before(&mut body, end + earned) => chunk?,
+        };
+        let Some(chunk) = chunk else {
+            return Ok(bytes);
+        };
+        if (bytes.len() + chunk.len()) as u64 > limit {
+            return Err(too_large());
+        }
+        let charged = place.charge(chunk.len() as u64);
+        let charged = tokio::time::timeout_at(end + earned, charged).await;
+        if !charged.unwrap_or(false) {
+            return Err(overloaded());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+}
+
+async fn chunk_before(body: &mut BodyDataStream, end: Instant) -> Result<Option<Bytes>, Failure> {
+    match tokio::time::timeout_at(end, body.next()).await {
         Ok(None) => Ok(None),
         Ok(Some(Ok(chunk))) => Ok(Some(chunk)),
         Ok(Some(Err(_))) => Err(Failure::with_detail(
@@ -106,6 +153,33 @@ fn malformed(error: &serde_json::Error) -> Failure {
     )
 }
 
+/// A value that is checked only when [`Loose::at`] says where it stands: serde itself names no field when a value
+/// is wrong. Never repeats the value.
+pub struct Loose<T>(Option<T>);
+
+impl<T: Default> Default for Loose<T> {
+    fn default() -> Self {
+        Self(Some(T::default()))
+    }
+}
+
+impl<'de, T: DeserializeOwned> serde::Deserialize<'de> for Loose<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(Self(serde_json::from_value(value).ok()))
+    }
+}
+
+impl<T> Loose<T> {
+    pub fn at(self, path: impl Into<String>, errors: &mut Vec<FieldError>) -> Option<T> {
+        if self.0.is_none() {
+            let message = "This is not a valid value.";
+            errors.push(FieldError::new(path, "invalid", message));
+        }
+        self.0
+    }
+}
+
 pub struct Json<T>(pub T);
 
 impl<T: DeserializeOwned> FromRequest<App> for Json<T> {
@@ -146,6 +220,22 @@ impl<T: FromStr, S: Send + Sync> FromRequestParts<S> for Id<T> {
         let text = Path::<String>::from_request_parts(parts, state).await;
         let id = text.ok().and_then(|Path(text)| text.parse().ok());
         id.map(Self).ok_or_else(|| ErrorCode::NotFound.into())
+    }
+}
+
+/// Two identifiers in the path.
+pub struct Pair<A, B>(pub A, pub B);
+
+impl<A: FromStr, B: FromStr, S: Send + Sync> FromRequestParts<S> for Pair<A, B> {
+    type Rejection = Failure;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Failure> {
+        let texts = Path::<(String, String)>::from_request_parts(parts, state).await;
+        let ids = texts
+            .ok()
+            .and_then(|Path((a, b))| Some((a.parse().ok()?, b.parse().ok()?)));
+        ids.map(|(a, b)| Self(a, b))
+            .ok_or_else(|| ErrorCode::NotFound.into())
     }
 }
 

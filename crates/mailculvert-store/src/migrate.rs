@@ -64,6 +64,18 @@ impl Db {
         migrate(self, MIGRATIONS, now).await
     }
 
+    /// What [`Self::migrate`] would do.
+    pub async fn upgrade(&self) -> Result<Upgrade, MigrateError> {
+        Ok(match upgrade(self, MIGRATIONS).await? {
+            0 => Upgrade::New,
+            count if count == MIGRATIONS.len() => Upgrade::Nothing,
+            count => Upgrade::Needed {
+                from: MIGRATIONS[count - 1].version,
+                to: supported(MIGRATIONS),
+            },
+        })
+    }
+
     /// For commands that run next to a server: fails unless the schema is exactly the one of this program.
     /// Takes no lock and changes nothing.
     pub async fn check_schema(&self) -> Result<(), MigrateError> {
@@ -80,6 +92,27 @@ impl Db {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Upgrade {
+    /// There is no schema yet.
+    New,
+    Nothing,
+    Needed {
+        from: i64,
+        to: i64,
+    },
+}
+
+/// How many of the migrations are in the database.
+pub(crate) async fn upgrade(db: &Db, migrations: &[Migration]) -> Result<usize, MigrateError> {
+    let mut tx = db.read().await?;
+    let table = tx.dialect().find_table();
+    if tx.row(table, &args!["schema_migrations"]).await?.is_none() {
+        return Ok(0);
+    }
+    Ok(applied(&mut tx, migrations).await?.len())
 }
 
 fn supported(migrations: &[Migration]) -> i64 {
@@ -195,6 +228,6 @@ async fn apply(tx: &mut Tx, migrations: &[Migration], now: Timestamp) -> Result<
     Ok(())
 }
 
-fn checksum(migration: &Migration) -> String {
+pub(crate) fn checksum(migration: &Migration) -> String {
     hex(&sha256(migration.source.as_bytes()))
 }

@@ -12,7 +12,7 @@ use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::{
     body::Incoming,
     client::conn::http1::{self, SendRequest},
-    header::{self, HeaderValue},
+    header,
 };
 use hyper_util::rt::TokioIo;
 use mailculvert_app::ports::CommitPoint;
@@ -28,7 +28,10 @@ use tokio_rustls::TlsConnector;
 use tokio_util::task::AbortOnDropHandle;
 use url::{Host, Position, Url};
 
-pub use hyper::{HeaderMap, Method, StatusCode, header::InvalidHeaderValue};
+pub use hyper::{
+    HeaderMap, Method, StatusCode,
+    header::{HeaderValue, InvalidHeaderValue},
+};
 
 use crate::egress::{Destination, Egress, EgressError, host_text, parse_host};
 use pool::Pool;

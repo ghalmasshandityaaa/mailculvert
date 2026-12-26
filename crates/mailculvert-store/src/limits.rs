@@ -126,7 +126,7 @@ async fn select(
 }
 
 /// Locks a limit of this scope like a reservation does.
-async fn lock(tx: &mut Tx, scope: Scope, id: LimitId) -> Result<LimitRecord, Fault> {
+pub(crate) async fn lock(tx: &mut Tx, scope: Scope, id: LimitId) -> Result<LimitRecord, Fault> {
     let lock =
         "UPDATE quota_limits SET lock_seq = lock_seq + 1 WHERE id = ? AND deleted_at IS NULL";
     tx.execute(lock, &args![id]).await?;
@@ -218,7 +218,7 @@ impl Store {
             "INSERT INTO quota_adjustments (id, limit_id, bucket_at, delta, source, reason, actor, at)
              VALUES (?, ?, ?, ?, 'operator', ?, ?, ?)",
             &args![
-                self.ids(new.now).adjustment(),
+                self.ids(new.now).event(),
                 new.id,
                 window.bucket(),
                 new.delta,
@@ -236,7 +236,9 @@ impl Store {
         let sql = match owner {
             LimitOwner::Provider(_) => return Ok(Some(Scope::Instance)),
             LimitOwner::QuotaGroup(_) => "SELECT id FROM quota_groups WHERE id = ?",
-            LimitOwner::Account(_) => "SELECT id, workspace_id FROM accounts WHERE id = ?",
+            LimitOwner::Account(_) => {
+                "SELECT id, workspace_id FROM accounts WHERE id = ? AND archived_at IS NULL"
+            }
             LimitOwner::Workspace(_) => {
                 "SELECT id, id AS workspace_id FROM workspaces WHERE id = ?"
             }
@@ -266,7 +268,7 @@ impl Store {
 }
 
 /// Adds to what is consumed and reserved. The caller has locked the limit.
-async fn add_use(
+pub(crate) async fn add_use(
     tx: &mut Tx,
     limit: LimitId,
     bucket: Timestamp,

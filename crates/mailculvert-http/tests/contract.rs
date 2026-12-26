@@ -135,6 +135,33 @@ fn periods() -> Value {
     json!(periods)
 }
 
+/// Every condition, as the alerting crate writes it.
+fn conditions() -> Value {
+    let mut conditions: Vec<_> = mailculvert_alerts::default_rules()
+        .into_iter()
+        .map(|rule| rule.condition)
+        .collect();
+    conditions.push(mailculvert_alerts::Condition::QuotaLow {
+        remaining_percent: 10,
+        runs_out_within_minutes: None,
+    });
+    json!(conditions)
+}
+
+fn targets() -> Value {
+    let channel = support::inputs::channel_id(1);
+    let workspace = fixture::tenant(1).workspace;
+    let targets = json!([
+        { "kind": "in_app" }, { "kind": "channel", "channel": channel },
+        { "kind": "contact", "channel": channel, "address": "ops@example.net" },
+        { "kind": "members", "channel": channel, "role": { "builtin": "admin" } },
+        { "kind": "members", "channel": channel, "role": { "custom": { "workspace": workspace, "name": "On call" } } },
+        { "kind": "members", "channel": channel, "role": { "custom": { "workspace": null, "name": "On call" } } },
+    ]);
+    let targets: Vec<mailculvert_alerts::Target> = serde_json::from_value(targets).unwrap();
+    json!(targets)
+}
+
 /// `openapi-typescript`, which the dashboard will use, does not run with its TypeScript 7 yet. So the
 /// types are written here, and the dashboard's own compiler decides whether they fit.
 #[test]
@@ -150,6 +177,22 @@ fn responses_fit_the_types_of_the_dashboard() {
         ("get", "/api/v1/setup", "{ state: Web.SetupState }"),
         ("get", "/api/v1/session", "Web.Session"),
         ("get", "/api/v1/projects", "Web.Page<Web.Project>"),
+        ("post", "/api/v1/projects", "Web.Project"),
+        ("put", "/api/v1/projects/{id}", "Web.Project"),
+        ("post", "/api/v1/projects/{id}/archive", "Web.Project"),
+        ("post", "/api/v1/projects/{id}/unarchive", "Web.Project"),
+        ("get", "/api/v1/workspaces", "Web.Page<Web.Workspace>"),
+        ("post", "/api/v1/workspaces", "Web.Workspace"),
+        ("put", "/api/v1/workspaces/{id}", "Web.Workspace"),
+        ("post", "/api/v1/workspaces/{id}/archive", "Web.Workspace"),
+        ("post", "/api/v1/workspaces/{id}/unarchive", "Web.Workspace"),
+        ("get", "/api/v1/quota-groups", "Web.Page<Web.QuotaGroup>"),
+        ("post", "/api/v1/quota-groups", "Web.QuotaGroup"),
+        ("put", "/api/v1/quota-groups/{id}", "Web.QuotaGroup"),
+        ("put", "/api/v1/accounts/{id}", "Web.Account"),
+        ("delete", "/api/v1/accounts/{id}", "Web.AccountRemoval"),
+        ("get", "/api/v1/accounts/{id}/access", "Web.AccountAccess"),
+        ("put", "/api/v1/accounts/{id}/access", "Web.AccountAccess"),
         ("get", "/api/v1/providers", "Web.Page<Web.ProviderManifest>"),
         ("get", "/api/v1/accounts", "Web.Page<Web.Account>"),
         ("post", "/api/v1/accounts", "Web.Account"),
@@ -228,6 +271,155 @@ fn responses_fit_the_types_of_the_dashboard() {
             "/api/v1/suppressions/import",
             "Web.SuppressionImport",
         ),
+        ("get", "/api/v1/accounts/{id}/events", "Web.AccountEvents"),
+        (
+            "post",
+            "/api/v1/accounts/{id}/events/renew",
+            "Web.AccountEvents",
+        ),
+        ("put", "/api/v1/accounts/{id}/events", "Web.AccountEvents"),
+        ("get", "/api/v1/overview", "Web.Overview"),
+        ("get", "/api/v1/problems", "Web.Page<Web.KnownProblem>"),
+        ("get", "/api/v1/audit", "Web.Page<Web.AuditEntry>"),
+        ("get", "/api/v1/audit/export", "Web.AuditEntry[]"),
+        ("get", "/api/v1/audit/chain", "Web.AuditChainCheck"),
+        ("post", "/api/v1/audit/chain", "Web.AuditChainCheck"),
+        ("get", "/api/v1/logs", "Web.RecentLogs"),
+        ("get", "/api/v1/domains", "Web.Page<Web.SendingDomain>"),
+        ("post", "/api/v1/domains/diagnose", "Web.SendingDomain"),
+        (
+            "get",
+            "/api/v1/session/filters",
+            "Web.Page<Web.SavedFilter>",
+        ),
+        ("post", "/api/v1/session/filters", "{ id: string }"),
+        ("get", "/api/v1/messages/{id}/content", "Web.MessageContent"),
+        ("get", "/api/v1/metrics", "Web.MetricAnswer"),
+        ("get", "/api/v1/metrics/anomaly", "Web.MetricAnomaly"),
+        ("get", "/api/v1/metrics/cost", "Web.CostEstimate"),
+        (
+            "get",
+            "/api/v1/metrics/runtime",
+            "Web.Page<Web.RuntimeReading>",
+        ),
+        ("get", "/api/v1/metrics/database", "Web.MetricsDatabase"),
+        ("get", "/api/v1/source-kinds", "Web.Page<Web.SourceKind>"),
+        ("get", "/api/v1/inputs", "Web.Inputs"),
+        ("patch", "/api/v1/inputs", "Web.Inputs"),
+        ("post", "/api/v1/sources/{id}/test", "Web.AccountTest"),
+        (
+            "get",
+            "/api/v1/quarantine",
+            "Web.Page<Web.QuarantinedMessage>",
+        ),
+        (
+            "get",
+            "/api/v1/alert-channel-kinds",
+            "Web.Page<Web.AlertChannelKind>",
+        ),
+        ("get", "/api/v1/alerts", "Web.Alerting"),
+        ("patch", "/api/v1/alerts", "Web.Alerting"),
+        (
+            "post",
+            "/api/v1/alert-channels/{id}/test",
+            "Web.AlertChannelTest",
+        ),
+        ("get", "/api/v1/incidents", "Web.Page<Web.Incident>"),
+        ("get", "/api/v1/incidents/{id}", "Web.IncidentReport"),
+        ("get", "/api/v1/notices", "Web.Page<Web.InAppNotice>"),
+        ("get", "/api/v1/storage", "Web.Storage"),
+        ("post", "/api/v1/storage/check", "Web.AccountTest"),
+        ("post", "/api/v1/storage/moves", "{ id: string }"),
+        ("get", "/api/v1/backups", "Web.Backups"),
+        ("post", "/api/v1/backups", "{ id: string }"),
+        ("put", "/api/v1/backups/settings", "Web.Backups"),
+        ("get", "/api/v1/restoration", "Web.Restoration"),
+        ("post", "/api/v1/restoration/decide", "{ messages: number }"),
+        ("post", "/api/v1/restoration/quotas", "{ limits: number }"),
+        ("get", "/api/v1/keys", "Web.MasterKeys"),
+        ("post", "/api/v1/keys", "{ version: number }"),
+        ("get", "/api/v1/session/options", "Web.SignInOptions"),
+        (
+            "post",
+            "/api/v1/session/passkey/challenge",
+            "Web.PasskeyChallenge",
+        ),
+        ("post", "/api/v1/session/passkey", "Web.Session"),
+        (
+            "post",
+            "/api/v1/session/oidc",
+            "{ authorization_url: string }",
+        ),
+        ("post", "/api/v1/session/oidc/complete", "Web.Session"),
+        ("post", "/api/v1/invitations/accept", "Web.Session"),
+        ("post", "/api/v1/recovery", "Web.Session"),
+        ("get", "/api/v1/session/factors", "Web.Factors"),
+        ("post", "/api/v1/session/totp", "Web.TotpEnrollment"),
+        ("post", "/api/v1/session/totp/confirm", "Web.Enrolled"),
+        (
+            "post",
+            "/api/v1/session/passkeys/challenge",
+            "Web.PasskeyChallenge",
+        ),
+        ("post", "/api/v1/session/passkeys", "Web.Enrolled"),
+        ("post", "/api/v1/session/recovery-codes", "Web.Enrolled"),
+        ("get", "/api/v1/sessions", "Web.Page<Web.OpenSession>"),
+        (
+            "get",
+            "/api/v1/session/history",
+            "Web.Page<Web.SignInEvent>",
+        ),
+        (
+            "get",
+            "/api/v1/session/identities",
+            "Web.Page<Web.IdentityLink>",
+        ),
+        (
+            "post",
+            "/api/v1/session/identities",
+            "{ authorization_url: string }",
+        ),
+        ("get", "/api/v1/members", "Web.Page<Web.Member>"),
+        (
+            "get",
+            "/api/v1/members/{id}/permissions",
+            "Web.Page<Web.EffectivePermission>",
+        ),
+        ("post", "/api/v1/grants", "Web.Grant"),
+        ("get", "/api/v1/roles", "Web.Page<Web.CustomRole>"),
+        ("get", "/api/v1/invitations", "Web.Page<Web.Invitation>"),
+        ("post", "/api/v1/invitations", "Web.IssuedInvitation"),
+        ("get", "/api/v1/security", "Web.Security"),
+        (
+            "get",
+            "/api/v1/workspaces/{id}/security",
+            "{ require_second_factor: boolean }",
+        ),
+        (
+            "get",
+            "/api/v1/identity-providers",
+            "Web.Page<Web.IdentityProvider>",
+        ),
+        (
+            "get",
+            "/api/v1/service-accounts",
+            "Web.Page<Web.ServiceAccount>",
+        ),
+        (
+            "post",
+            "/api/v1/service-accounts/{id}/tokens",
+            "Web.IssuedServiceToken",
+        ),
+        (
+            "post",
+            "/api/v1/credentials/{id}/rotate",
+            "Web.IssuedCredential",
+        ),
+        (
+            "get",
+            "/api/v1/credentials/expiring",
+            "Web.Page<Web.ExpiringCredential>",
+        ),
     ] {
         let responses = api["paths"][route][method]["responses"]
             .as_object()
@@ -243,6 +435,8 @@ fn responses_fit_the_types_of_the_dashboard() {
         for (name, values) in [
             ("PolicyDocument", policy_documents()),
             ("Period", periods()),
+            ("AlertCondition", conditions()),
+            ("AlertTarget", targets()),
         ] {
             let constant = format!("{owner}{name}").replace('.', "_");
             code.push_str(&format!(
@@ -479,7 +673,7 @@ async fn unknown_paths_and_methods_are_problems() {
         .problem(404, "not_found");
     browser.get("/v1/nothing").await.problem(404, "not_found");
     let reply = browser
-        .delete("/api/v1/projects")
+        .delete("/api/v1/providers")
         .await
         .problem(405, "not_found");
     assert_eq!(reply.header("allow"), "GET,HEAD");
@@ -527,10 +721,19 @@ async fn the_dashboard_answers_its_own_routes_only() {
 
 #[tokio::test]
 async fn overload_is_refused_at_once_but_health_still_answers() {
-    let site = site_with(|config| config.max_requests = 0, None).await;
+    let none = |config: &mut mailculvert_http::Config| {
+        config.max_requests = 0;
+        config.max_public_requests = 0;
+    };
+    let site = site_with(none, None).await;
     let browser = site.browser();
-    let reply = browser.get("/api/v1/setup").await;
-    let reply = reply.problem(503, "capacity_exhausted");
-    assert_eq!(reply.header("retry-after"), "1");
+    let app = site.application(site.api_key(1, 1, |_| {}));
+    for reply in [
+        browser.get("/api/v1/setup").await,
+        app.get(&format!("/v1/messages/{}", message_id(1))).await,
+    ] {
+        let reply = reply.problem(503, "capacity_exhausted");
+        assert_eq!(reply.header("retry-after"), "1");
+    }
     browser.get("/healthz").await.is(200);
 }

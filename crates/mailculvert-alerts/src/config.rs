@@ -77,7 +77,7 @@ impl Target {
 }
 
 /// Holds no secret.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Channel {
     pub id: AlertChannelId,
     /// Rules of exactly this scope can use it.
@@ -102,8 +102,9 @@ impl Channel {
     }
 }
 
-/// Everything at once, for the whole installation.
-#[derive(Clone, Debug, PartialEq)]
+/// Everything at once, for the whole installation. Contacts are addresses, so its serialized form belongs in
+/// encrypted storage.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Configuration {
     /// Rises with every change.
     pub version: i64,

@@ -1,6 +1,8 @@
 //! A complete site behind a real socket: the real use cases, the real submit facade, and stores in memory.
 #![allow(dead_code, reason = "each test file uses a part of it")]
 
+pub mod inputs;
+pub mod insight;
 #[path = "../../../mailculvert-app/tests/memory/mod.rs"]
 pub mod memory;
 
@@ -8,34 +10,39 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
 };
 
 use mailculvert_app::{
     admin::{
-        Account, AdminStore as _, Administration, AttemptRecord, Changes, Credential,
-        CredentialAccess, CredentialKind, MessageDetail, MessageSummary, NewAccount,
+        Account, AccountSender, AdminStore as _, Administration, AttemptRecord, Changes,
+        Credential, CredentialAccess, CredentialKind, MessageDetail, MessageSummary, NewAccount,
         RecipientDetail, TimelineEvent,
     },
+    backup::Backups,
     dispatch::{Config as Dispatching, Dispatcher},
-    identity::{Actor, AuditEntry, Identity},
+    identity::{Actor, AuditEntry, Directory, Identity},
+    insight::LogBuffer,
+    keys::Keys,
     operate::{
         LimitRecord, LimitStore as _, NewPolicy, NewSuppressions, Operations, PolicyStore as _,
         Reason, SuppressionStore as _,
     },
     ports::{
-        AcceptRequest, BoxFuture, Clock, CommitPoint, OutboundMessage, SealedPayload, SendReport,
-        SubmissionStore, TestStatus, TestStep, Transport, TransportKind,
+        AcceptRequest, Accepted, BoxFuture, Clock, CommitPoint, OutboundMessage, SealedPayload,
+        SendReport, SubmissionStore, TestStatus, TestStep, Transport, TransportKind,
     },
-    runtime::{Manifest, Providers},
+    runtime::{Manifest, Providers, Trial},
+    storage::{Address, StorageControl},
+    tenancy::Tenancy,
 };
-use mailculvert_crypto::{Keyring, TokenKind};
+use mailculvert_crypto::{Keyring, NoEncryptedData, Secret, TokenKind};
 use mailculvert_domain::{
     error::DomainError,
     id::*,
-    permission::{BuiltinRole, Scope},
+    permission::{BuiltinRole, Scope, ScopeColumns},
     quota::{Limit, LimitOwner, Period, Provider, Purpose, Unit},
     routing::{AccountKind, PolicyDocument},
     rules::Name,
@@ -43,16 +50,22 @@ use mailculvert_domain::{
     submission::*,
 };
 use mailculvert_http::{Config, Intake, Services, router, serve};
-use mailculvert_store::{Db, Store, sql::Arg};
+use mailculvert_store::{
+    BackupPlace, ConnectError, Db, Keeper, Mover, MoverConfig, ReadBody, Rotation, Store, sql::Arg,
+};
 use mailculvert_testkit::{
     MemoryPayloads, MemoryStore, ScriptedProviders, SeededEntropy, TestClock, fixture,
+    oidc::ScriptedIdp,
 };
-use memory::{MemoryAdmin, PlainPasswords, keyring};
+use memory::{MemoryAdmin, PlainPasswords};
 use reqwest::{Method, StatusCode, header::HeaderMap};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 pub const PASSWORD: &str = "correct horse battery";
+/// Where the dashboard is for passkeys and links.
+pub const ORIGIN: &str = "http://localhost:8080";
 
 /// Every connection test passes.
 pub struct PassingProviders;
@@ -70,6 +83,15 @@ impl Providers for PassingProviders {
         _: i64,
     ) -> BoxFuture<'_, Result<Arc<dyn Transport>, DomainError>> {
         Box::pin(async { Ok(Arc::new(PassingTransport) as Arc<dyn Transport>) })
+    }
+
+    fn trial(
+        &self,
+        account: AccountId,
+        version: i64,
+        _: Trial,
+    ) -> BoxFuture<'_, Result<Arc<dyn Transport>, DomainError>> {
+        self.connect(account, version)
     }
 }
 
@@ -95,9 +117,9 @@ impl Transport for PassingTransport {
 }
 
 /// The SQLite file of one site, removed at the end.
-pub struct Directory(std::path::PathBuf);
+pub struct Folder(std::path::PathBuf);
 
-impl Directory {
+impl Folder {
     fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let next = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -108,17 +130,19 @@ impl Directory {
     }
 }
 
-impl Drop for Directory {
+impl Drop for Folder {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
 pub struct Site {
-    /// What operators work on. A real store, because its rules are in SQL.
+    /// What operators work on, and who may sign in. A real store, because its rules are in SQL.
     pub store: Store,
     pub db: Db,
-    _directory: Directory,
+    _folder: Folder,
+    /// They work in the background of a gateway. A test runs them itself.
+    pub jobs: (Mover, Keeper),
     pub address: SocketAddr,
     pub clock: Arc<TestClock>,
     pub keyring: Arc<Keyring>,
@@ -127,7 +151,13 @@ pub struct Site {
     pub mail: MemoryStore,
     pub providers: ScriptedProviders,
     pub identity: Arc<Identity>,
+    pub directory: Directory,
+    /// The only identity provider that can be reached.
+    pub idp: Arc<ScriptedIdp>,
     pub changes: Changes,
+    pub logs: Arc<LogBuffer>,
+    /// Whether REST is an input.
+    pub rest: Arc<AtomicBool>,
     pub stopping: CancellationToken,
     pub server: tokio::task::JoinHandle<()>,
 }
@@ -139,17 +169,10 @@ pub fn site() -> impl Future<Output = Site> {
 pub async fn site_with(change: impl FnOnce(&mut Config), intake: Option<Arc<dyn Intake>>) -> Site {
     let clock = Arc::new(TestClock::new(fixture::START));
     let admin = MemoryAdmin::default();
-    let keyring = keyring();
+    let folder = Folder::new();
+    let none = NoEncryptedData::attest(0).unwrap();
+    let keyring = Arc::new(Keyring::create(&folder.0.join("keys"), none).unwrap());
     let changes = Changes::default();
-    let identity = |seed| {
-        Identity::new(
-            Arc::new(admin.clone()),
-            keyring.clone(),
-            Arc::new(PlainPasswords::default()),
-            clock.clone(),
-            Arc::new(SeededEntropy::new(seed)),
-        )
-    };
     let payloads = MemoryPayloads::new(clock.clone());
     let mail = MemoryStore::new(payloads.clone());
     let manifest = ScriptedProviders::manifest();
@@ -172,21 +195,95 @@ pub async fn site_with(change: impl FnOnce(&mut Config), intake: Option<Arc<dyn 
         },
     );
     let dispatcher = dispatcher.unwrap();
-    let directory = Directory::new();
-    let db = Db::sqlite(&directory.0.join("site.db")).await.unwrap();
+    let db = Db::sqlite(&folder.0.join("site.db")).await.unwrap();
     db.migrate(fixture::START).await.unwrap();
+    let installation = InstallationId::new(fixture::START, [1; 10]);
+    db.found(installation).await.unwrap();
     let entropy = Arc::new(SeededEntropy::new(6));
     let store = Store::open(db.clone(), keyring.clone(), entropy);
     let store = store.await.unwrap();
+    let origin = Url::parse(ORIGIN).unwrap();
+    let identity = Identity::new(
+        Arc::new(store.clone()),
+        keyring.clone(),
+        Arc::new(PlainPasswords::default()),
+        clock.clone(),
+        Arc::new(SeededEntropy::new(1)),
+    );
+    let identity = Arc::new(identity.with_passkeys(&origin));
+    let idp = ScriptedIdp::new("https://id.example.com", clock.clone());
+    let directory = || {
+        Directory::new(
+            Arc::new(store.clone()),
+            identity.clone(),
+            idp.clone(),
+            changes.clone(),
+            origin.clone(),
+        )
+    };
+    let own = directory();
+    let instance = InstanceId::new(fixture::START, [1; 10]);
+    let target = folder.0.join("target.db");
+    let bodies: ReadBody = Arc::new(|_| Box::pin(async { Ok(None) }));
+    let mover = Mover::new(
+        store.clone(),
+        instance,
+        Address::Url(Secret::new("postgres://db.example.com/mail".to_owned())),
+        true,
+        Arc::new(move |_| {
+            let target = target.clone();
+            Box::pin(async move {
+                let opened = Db::sqlite(&target).await;
+                opened.map_err(|_| ConnectError::new("not a database"))
+            })
+        }),
+        bodies.clone(),
+        clock.clone(),
+        MoverConfig {
+            poll: Duration::from_millis(10),
+            lease: Duration::from_secs(30),
+            refresh: Duration::from_secs(300),
+            drain: Duration::from_secs(5),
+            largest_body: 1 << 20,
+        },
+    );
+    let place = BackupPlace {
+        directory: folder.0.clone(),
+        bodies,
+        has_room: Arc::new(|| true),
+    };
+    let keeper = Keeper::new(store.clone(), instance, place, clock.clone());
+    let rotation = Rotation::new(store.clone(), instance, true, clock.clone());
+    let jobs = (mover.clone(), keeper.clone());
     let mut config = Config::new("mx.example.com".parse().unwrap());
     change(&mut config);
+    let stopping = CancellationToken::new();
+    let logs = Arc::new(LogBuffer::default());
+    let directory_of_site = folder.0.clone();
+    let metrics = insight::metrics(&store, directory_of_site, clock.clone(), stopping.clone());
+    let inputs = inputs::inputs(&store, clock.clone());
+    let rest = inputs.rest.clone();
     let services = Services {
-        identity: identity(1),
+        sources: inputs.sources,
+        webhooks: inputs.webhooks,
+        alerts: inputs.alerts,
+        rest: inputs.rest,
+        insights: insight::insights(&store, logs.clone(), changes.clone()),
+        metrics: metrics.await,
+        receiver: Arc::new(insight::Receiver),
+        identity: identity.clone(),
+        directory: directory(),
         admin: Administration::new(
             Arc::new(admin.clone()),
             keyring.clone(),
             Arc::new(PassingProviders),
             Arc::new(SeededEntropy::new(4)),
+            changes.clone(),
+        ),
+        tenancy: Tenancy::new(
+            Arc::new(store.clone()),
+            Arc::new(PassingProviders),
+            Arc::new(SeededEntropy::new(11)),
             changes.clone(),
         ),
         operations: Operations::new(
@@ -196,28 +293,39 @@ pub async fn site_with(change: impl FnOnce(&mut Config), intake: Option<Arc<dyn 
             changes.clone(),
         ),
         credentials: CredentialAccess::new(Arc::new(admin.clone()), keyring.clone(), clock.clone()),
+        storage: StorageControl::new(Arc::new(mover), Arc::new(SeededEntropy::new(8))),
+        backups: Backups::new(Arc::new(keeper), Arc::new(SeededEntropy::new(9))),
+        keys: Keys::new(
+            keyring.clone(),
+            Arc::new(rotation),
+            Arc::new(SeededEntropy::new(10)),
+        ),
         intake: intake.unwrap_or_else(|| Arc::new(dispatcher)),
         clock: clock.clone(),
         entropy: Arc::new(SeededEntropy::new(5)),
     };
-    let stopping = CancellationToken::new();
-    let router = router(config, services, stopping.clone());
+    let router = router(config.clone(), services, stopping.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let grace = Duration::from_secs(2);
-    let server = tokio::spawn(serve(listener, router, stopping.clone(), grace));
+    let server = tokio::spawn(serve(listener, router, config, stopping.clone(), grace));
     Site {
         store,
         db,
-        _directory: directory,
+        _folder: folder,
+        jobs,
+        directory: own,
+        idp,
         address,
         clock: clock.clone(),
-        identity: Arc::new(identity(2)),
+        identity,
         keyring: keyring.clone(),
         admin: admin.clone(),
         mail,
         providers,
         changes,
+        logs,
+        rest,
         stopping,
         server,
     }
@@ -388,6 +496,35 @@ pub fn suppression_id(n: u8) -> SuppressionId {
     SuppressionId::new(fixture::START, [n; 10])
 }
 
+/// Not the user `n` of [`Site::user`].
+pub fn member_id(n: u8) -> UserId {
+    UserId::new(fixture::START, [n + 200; 10])
+}
+
+pub fn grant_id(n: u8) -> GrantId {
+    GrantId::new(fixture::START, [n + 200; 10])
+}
+
+pub fn role_id(n: u8) -> RoleId {
+    RoleId::new(fixture::START, [n; 10])
+}
+
+pub fn invitation_id(n: u8) -> InvitationId {
+    InvitationId::new(fixture::START, [n; 10])
+}
+
+pub fn service_account_id(n: u8) -> ServiceAccountId {
+    ServiceAccountId::new(fixture::START, [n; 10])
+}
+
+pub fn service_token_id(n: u8) -> ServiceTokenId {
+    ServiceTokenId::new(fixture::START, [n; 10])
+}
+
+pub fn provider_id(n: u8) -> IdentityProviderId {
+    IdentityProviderId::new(fixture::START, [n; 10])
+}
+
 /// Sends everything through account `n`.
 pub fn policy_document(n: u8) -> PolicyDocument {
     let pool = vec![fixture::pool(n, &[n]).unwrap()];
@@ -400,6 +537,21 @@ fn random() -> [u8; 10] {
     let mut bytes = [250; 10];
     bytes[..4].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes());
     bytes
+}
+
+fn fixture_entry() -> AuditEntry {
+    AuditEntry {
+        id: AuditId::new(fixture::START, random()),
+        at: fixture::START,
+        actor: Actor::Console,
+        scope: Scope::Instance,
+        action: "fixture",
+        resource: String::new(),
+        before: None,
+        after: None,
+        source: None,
+        request: None,
+    }
 }
 
 impl Site {
@@ -426,7 +578,37 @@ impl Site {
         let email = format!("user{n}@example.com");
         let end = expires.map(|s| fixture::START.plus(Duration::from_secs(s)));
         let id = UserId::new(fixture::START, [n; 10]);
-        self.admin.add_user(id, &email, PASSWORD, role, scope, end);
+        // Users without any audit entry would mean that the entries were removed.
+        self.store.record(vec![fixture_entry()]).await.unwrap();
+        let place = ScopeColumns::from(scope);
+        if let Some(workspace) = place.workspace {
+            self.found_workspace(workspace).await;
+            if let Some(project) = place.project {
+                self.found_project(workspace, project).await;
+            }
+        }
+        let new = "INSERT INTO users (id, email, display_name, password_hash, created_at) VALUES (?, ?, 'User', ?, 0)";
+        let hash = format!("plain:{PASSWORD}");
+        self.sql(
+            new,
+            &[id.into(), email.as_str().into(), hash.as_str().into()],
+        )
+        .await;
+        let new = "INSERT INTO role_grants (id, principal_kind, principal_id, role, workspace_id, project_id,
+                     granted_by, created_at, expires_at) VALUES (?, 'user', ?, ?, ?, ?, 'console', 0, ?)";
+        let grant = GrantId::new(fixture::START, [n; 10]);
+        self.sql(
+            new,
+            &[
+                grant.into(),
+                id.into(),
+                role.as_str().into(),
+                place.workspace.into(),
+                place.project.into(),
+                end.into(),
+            ],
+        )
+        .await;
         let mut browser = self.browser();
         browser.sign_in(&email).await;
         browser
@@ -448,10 +630,11 @@ impl Site {
             breaker: BreakerState::Closed,
             settings: json!({ "host": canary }),
             secrets_set: vec!["password".to_owned()],
-            senders: vec![("@example.com".parse().unwrap(), Some(fixture::START))],
+            senders: vec![(fixture::identity().unwrap(), Some(fixture::START))],
             max_concurrency: 5,
             cost: None,
             version: 1,
+            last_event_at: None,
         };
         let recipient = RecipientDetail {
             id: RecipientId::new(fixture::START, [n; 10]),
@@ -529,13 +712,112 @@ impl Site {
 
     /// A workspace, if it is new, and its project in the store of the operators.
     pub async fn found(&self, tenant: TenantScope) {
-        let (workspace, project) = (tenant.workspace, tenant.project);
+        self.found_workspace(tenant.workspace).await;
+        self.found_project(tenant.workspace, tenant.project).await;
+    }
+
+    async fn found_workspace(&self, workspace: WorkspaceId) {
         let new = "INSERT INTO workspaces (id, name, created_at) SELECT ?, 'w', 0
                    WHERE NOT EXISTS (SELECT 1 FROM workspaces WHERE id = ?)";
         self.sql(new, &[workspace.into(), workspace.into()]).await;
-        let new = "INSERT INTO projects (id, workspace_id, name, created_at) VALUES (?, ?, ?, 0)";
-        self.sql(new, &[project.into(), workspace.into(), project.into()])
+    }
+
+    async fn found_project(&self, workspace: WorkspaceId, project: ProjectId) {
+        let new = "INSERT INTO projects (id, workspace_id, name, created_at) SELECT ?, ?, ?, 0
+                   WHERE NOT EXISTS (SELECT 1 FROM projects WHERE id = ?)";
+        let project = Arg::from(project);
+        self.sql(
+            new,
+            &[project.clone(), workspace.into(), project.clone(), project],
+        )
+        .await;
+    }
+
+    /// The column `value` of every row that a query finds.
+    pub async fn texts(&self, sql: &'static str) -> Vec<String> {
+        let mut tx = self.db.read().await.unwrap();
+        let rows = tx.rows(sql, &[]).await.unwrap();
+        rows.iter()
+            .map(|row| row.text("value").unwrap().to_owned())
+            .collect()
+    }
+
+    /// Puts into workspace `n` who can work there: a member, a custom role, an invitation, a service
+    /// account with a grant and a token, and beside them an identity provider. Texts contain `canary-<n>`.
+    pub async fn populate(&self, n: u8) {
+        // As in `user`.
+        self.store.record(vec![fixture_entry()]).await.unwrap();
+        let workspace = fixture::tenant(n).workspace;
+        self.found_workspace(workspace).await;
+        let canary = format!("canary-{n}");
+        let (name, workspace) = (|| Arg::from(canary.as_str()), || Arg::from(workspace));
+        let email = format!("{canary}@example.com");
+        let later = fixture::START.plus(Duration::from_secs(86_400));
+        let (member, account) = (member_id(n), service_account_id(n));
+        self.sql(
+            "INSERT INTO users (id, email, display_name, created_at) VALUES (?, ?, ?, 0)",
+            &[member.into(), email.as_str().into(), name()],
+        )
+        .await;
+        self.sql(
+            "INSERT INTO service_accounts (id, workspace_id, name, created_at) VALUES (?, ?, ?, 0)",
+            &[account.into(), workspace(), name()],
+        )
+        .await;
+        let grants: [(&str, GrantId, Arg<'_>); 2] = [
+            (
+                "user",
+                GrantId::new(fixture::START, random()),
+                member.into(),
+            ),
+            ("service_account", grant_id(n), account.into()),
+        ];
+        for (kind, grant, principal) in grants {
+            self.sql(
+                "INSERT INTO role_grants (id, principal_kind, principal_id, role, workspace_id, granted_by, created_at)
+                 VALUES (?, ?, ?, 'viewer', ?, 'console', 0)",
+                &[grant.into(), kind.into(), principal, workspace()],
+            )
             .await;
+        }
+        self.sql(
+            "INSERT INTO custom_roles (id, workspace_id, name, permissions, version)
+             VALUES (?, ?, ?, '[\"message.read\"]', 1)",
+            &[role_id(n).into(), workspace(), name()],
+        )
+        .await;
+        self.sql(
+            "INSERT INTO invitations (id, lookup, verifier, email, role, workspace_id, invited_by, created_at, expires_at)
+             VALUES (?, ?, x'00', ?, 'viewer', ?, ?, 0, ?)",
+            &[
+                invitation_id(n).into(),
+                name(),
+                email.as_str().into(),
+                workspace(),
+                member.into(),
+                later.into(),
+            ],
+        )
+        .await;
+        self.sql(
+            "INSERT INTO service_account_tokens (id, service_account_id, name, lookup, verifier, allowed_networks,
+               created_at, expires_at) VALUES (?, ?, ?, ?, x'00', '[]', 0, ?)",
+            &[
+                service_token_id(n).into(),
+                account.into(),
+                name(),
+                name(),
+                later.into(),
+            ],
+        )
+        .await;
+        self.sql(
+            "INSERT INTO identity_providers (id, name, issuer, client_id, groups_claim, domains, rules,
+               satisfies_second_factor, allow_internal, enabled, version, created_at)
+             VALUES (?, 'Company', 'https://id.example.com', 'mailculvert', 'groups', '[]', '[]', 0, 0, 1, 1, 0)",
+            &[provider_id(n).into()],
+        )
+        .await;
     }
 
     /// Puts into tenant `n` what operators work on: an account, a bound policy, a waiting message, a
@@ -544,18 +826,7 @@ impl Site {
         let tenant = fixture::tenant(n);
         let canary = format!("canary-{n}");
         self.found(tenant).await;
-        let audit = || AuditEntry {
-            id: AuditId::new(fixture::START, random()),
-            at: fixture::START,
-            actor: Actor::Console,
-            scope: Scope::Instance,
-            action: "fixture",
-            resource: String::new(),
-            before: None,
-            after: None,
-            source: None,
-            request: None,
-        };
+        let audit = fixture_entry;
         let name = || Name::try_from(canary.clone()).unwrap();
         let account = NewAccount {
             id: fixture::account_id(n),
@@ -565,7 +836,11 @@ impl Site {
             name: name(),
             settings: json!({}),
             secrets: Vec::new(),
-            senders: Vec::new(),
+            senders: vec![AccountSender {
+                pattern: "@example.com".parse().unwrap(),
+                method: "declared",
+                verified_at: Some(fixture::START),
+            }],
             max_concurrency: 5,
             created_at: fixture::START,
         };
@@ -582,6 +857,23 @@ impl Site {
         self.sql(
             "INSERT INTO policy_bindings (project_id, environment, policy_id) VALUES (?, 'production', ?)",
             &[tenant.project.into(), policy_id(n).into()],
+        )
+        .await;
+        self.sql(
+            "INSERT INTO credentials (id, workspace_id, project_id, environment, kind, name, lookup, verifier,
+               allowed_senders, allow_null_sender, allowed_classes, allowed_networks, delivery_mode, created_by,
+               created_at)
+             VALUES (?, ?, ?, ?, 'smtp', ?, ?, X'', '[\"@example.com\"]', 0, '[\"transactional\"]', '[]', 'durable',
+               ?, 0)",
+            &[
+                credential_id(n).into(),
+                tenant.workspace.into(),
+                tenant.project.into(),
+                tenant.environment.as_str().into(),
+                canary.as_str().into(),
+                canary.as_str().into(),
+                canary.as_str().into(),
+            ],
         )
         .await;
         for (message, parent) in [(message_id(n), None), (replay_id(n), Some(message_id(n)))] {
@@ -626,9 +918,12 @@ impl Site {
             send_at: None,
             expires_at: None,
             idempotency_key: None,
-            content: Content::RawMime(BodyRef {
-                sha256: [1; 32],
-                size: 9,
+            content: Content::RawMime(RawContent {
+                body: BodyRef {
+                    sha256: [1; 32],
+                    size: 9,
+                },
+                authors: "app@example.com".parse::<EmailAddress>().unwrap().into(),
             }),
         };
         let request = AcceptRequest {
@@ -640,6 +935,7 @@ impl Site {
             external_request_id: None,
             external_message_id: None,
             smtp_session_id: None,
+            client: None,
             parent_message_id: parent,
             submission: parts.try_into().unwrap(),
             payload: SealedPayload {
@@ -654,7 +950,8 @@ impl Site {
             idempotency_expires_at: now,
             lease: None,
         };
-        SubmissionStore::accept(&self.store, request).await.unwrap();
+        let accepted = SubmissionStore::accept(&self.store, request).await;
+        assert!(matches!(accepted, Ok(Accepted::Created { .. })));
     }
 
     /// Credential `n` for tenant `t`; the return value is its secret.
@@ -673,6 +970,7 @@ impl Site {
             created_at: self.clock.now(),
             expires_at: None,
             revoked_at: None,
+            previous_expires_at: None,
         };
         change(&mut credential);
         let row = (credential, issued.verifier.to_vec());
@@ -687,4 +985,30 @@ impl Site {
             ..self.browser()
         }
     }
+}
+
+/// A service account with a role on workspace 1, set up by an administrator over the API.
+pub async fn service(
+    site: &Site,
+    owner: &Browser,
+    role: BuiltinRole,
+    networks: &[&str],
+) -> Browser {
+    site.found(fixture::tenant(1)).await;
+    let place = fixture::tenant(1).workspace;
+    let body = json!({ "workspace_id": place, "name": "Robot" });
+    let account = owner.post("/api/v1/service-accounts", &body).await;
+    let account = account.is(201).json()["id"].clone();
+    let body = json!({ "principal_id": account, "role": role.as_str(), "workspace_id": place });
+    owner.post("/api/v1/grants", &body).await.is(201);
+    let end = site.clock.now().plus(Duration::from_secs(86_400));
+    let end = jiff::Timestamp::from_microsecond(end.as_micros()).unwrap();
+    let body =
+        json!({ "name": "token", "allowed_networks": networks, "expires_at": end.to_string() });
+    let path = format!(
+        "/api/v1/service-accounts/{}/tokens",
+        account.as_str().unwrap()
+    );
+    let issued = owner.post(&path, &body).await.is(201).json();
+    site.application(issued["secret"].as_str().unwrap().to_owned())
 }

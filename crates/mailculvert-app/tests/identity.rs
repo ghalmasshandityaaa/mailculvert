@@ -143,15 +143,18 @@ async fn a_code_expires_and_a_new_one_replaces_it() {
     assert!(world.setup(&fresh).await.is_ok());
 }
 
+/// Wrong in its last character.
+fn near_miss(code: &str) -> String {
+    let last = if code.ends_with('0') { "1" } else { "0" };
+    code[..code.len() - 1].to_owned() + last
+}
+
 #[tokio::test(start_paused = true)]
 async fn five_wrong_attempts_invalidate_a_code() {
     let world = world();
     let code = world.code().await;
-    let mut guess = code.clone();
-    guess.pop();
-    guess.push(if code.ends_with('0') { '1' } else { '0' });
     for _ in 0..4 {
-        assert_bad_code(world.setup(&guess).await);
+        assert_bad_code(world.setup(&near_miss(&code)).await);
     }
     let four = world.setup(&code).await;
     assert!(four.is_ok(), "four wrong attempts leave the fifth");
@@ -159,9 +162,24 @@ async fn five_wrong_attempts_invalidate_a_code() {
     let world = self::world();
     let code = world.code().await;
     for _ in 0..5 {
-        assert_bad_code(world.setup(&guess).await);
+        assert_bad_code(world.setup(&near_miss(&code)).await);
     }
     assert_bad_code(world.setup(&code).await);
+}
+
+/// Only somebody who saw a part of the code can come near it.
+#[tokio::test(start_paused = true)]
+async fn strangers_cannot_use_up_a_code() {
+    let world = world();
+    let other = self::world().code().await;
+    let old = world.code().await;
+    let code = world.code().await;
+    for _ in 0..10 {
+        for junk in ["", "guess", "mc_setup_none", &other, &old] {
+            assert_bad_code(world.setup(junk).await);
+        }
+    }
+    assert!(world.setup(&code).await.is_ok());
 }
 
 #[tokio::test(start_paused = true)]
@@ -314,7 +332,11 @@ async fn a_verification_lasts_ten_minutes() {
         let password = secret(password);
         let identity = &world.identity;
         let session = &signed_in.session;
-        async move { identity.verify(session, password, &visit(1)).await }
+        async move {
+            identity
+                .verify(session, Some(password), None, &visit(1))
+                .await
+        }
     };
     assert!(verify("wrong").await.is_err());
     assert_eq!(recent().await, Err(Refusal::VerificationRequired));

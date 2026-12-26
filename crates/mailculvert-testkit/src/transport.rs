@@ -11,7 +11,7 @@ use mailculvert_app::{
         BoxFuture, CommitPoint, OutboundMessage, Reply, SendReport, TestStep, Transport,
         TransportKind,
     },
-    runtime::{Manifest, Providers},
+    runtime::{Manifest, Providers, Trial},
 };
 use mailculvert_domain::{
     error::DomainError,
@@ -107,6 +107,7 @@ impl ScriptedProviders {
                 failed: Charge::Free,
             },
             idempotency: None,
+            reports_delivery: true,
             capture_only: false,
         }
     }
@@ -163,6 +164,15 @@ impl Providers for ScriptedProviders {
                 upstream: Arc::clone(&self.upstream),
             }) as Arc<dyn Transport>)
         })
+    }
+
+    fn trial(
+        &self,
+        account: AccountId,
+        version: i64,
+        _: Trial,
+    ) -> BoxFuture<'_, Result<Arc<dyn Transport>, DomainError>> {
+        self.connect(account, version)
     }
 }
 

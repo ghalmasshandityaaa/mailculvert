@@ -25,7 +25,18 @@ const RETRY: Duration = Duration::from_secs(5);
 /// A database that does not answer for so long is treated as gone.
 const PATIENCE: Duration = Duration::from_secs(60);
 const TRIM_EVERY: Duration = Duration::from_secs(30);
+/// How an opener says that the active database does not exist any more.
+const GONE: &str = "the metrics database is gone";
 const EXPIRE_EVERY: Duration = Duration::from_secs(3600);
+
+/// Why there are no numbers. Mail goes on without them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// It does not answer, or cannot be opened.
+    Unavailable,
+    /// Its file is gone, or it is not the database that holds the numbers so far.
+    Lost,
+}
 
 /// The metrics of this process.
 pub struct Metrics {
@@ -34,6 +45,8 @@ pub struct Metrics {
     retention: Retention,
     backlog: BacklogLimit,
     store: Mutex<Option<MetricsStore>>,
+    /// Since when, and what.
+    trouble: Mutex<Option<(Timestamp, Trouble)>>,
 }
 
 impl Metrics {
@@ -49,7 +62,24 @@ impl Metrics {
             retention,
             backlog,
             store: Mutex::new(None),
+            trouble: Mutex::new(None),
         }
+    }
+
+    pub fn trouble(&self) -> Option<(Timestamp, Trouble)> {
+        *self.trouble.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn note(&self, trouble: Option<Trouble>) {
+        let mut noted = self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
+        if noted.map(|(_, what)| what) != trouble {
+            *noted = trouble.map(|what| (self.clock.now(), what));
+        }
+    }
+
+    /// Lets go of the connection, because its database is not where it was. It is opened again.
+    pub fn disconnect(&self) {
+        self.set_store(None);
     }
 
     /// `None` while there is no connection. Then there are no numbers to show, which is not zero.
@@ -81,6 +111,8 @@ impl Metrics {
     where
         O: Fn(Option<DatabaseId>) -> BoxFuture<'static, Result<MetricsStore, MigrateError>>,
     {
+        // The same problem every five seconds would fill the log.
+        let mut told = String::new();
         loop {
             // A move leaves its new database here.
             while let Some(store) = self.store() {
@@ -93,11 +125,33 @@ impl Metrics {
             match timeout(PATIENCE, self.connect(open)).await {
                 Ok(Ok(Some(store))) => {
                     self.set_store(Some(store));
+                    self.note(None);
+                    if !std::mem::take(&mut told).is_empty() {
+                        tracing::info!(event = "metrics.available");
+                    }
                     continue;
                 }
-                Ok(Ok(None)) => tracing::error!(event = "metrics.other_database_active"),
-                Ok(Err(error)) => tracing::warn!(event = "metrics.unavailable", %error),
-                Err(_) => tracing::warn!(event = "metrics.unavailable", error = "no answer"),
+                Ok(Ok(None)) => {
+                    self.note(Some(Trouble::Lost));
+                    if told != "lost" {
+                        "lost".clone_into(&mut told);
+                        tracing::error!(event = "metrics.other_database_active");
+                    }
+                }
+                failed => {
+                    let (trouble, error) = match failed {
+                        Ok(Err(MigrateError::Store(StoreError::Corrupt(GONE)))) => {
+                            (Trouble::Lost, GONE.to_owned())
+                        }
+                        Ok(Err(error)) => (Trouble::Unavailable, error.to_string()),
+                        _ => (Trouble::Unavailable, "no answer".to_owned()),
+                    };
+                    self.note(Some(trouble));
+                    if told != error {
+                        tracing::warn!(event = "metrics.unavailable", error);
+                        told = error;
+                    }
+                }
             }
             sleep(RETRY).await;
         }
@@ -185,6 +239,11 @@ impl Metrics {
         };
         self.outbox.activate(change).await
     }
+}
+
+/// For an opener that finds no database where the active one was.
+pub fn lost() -> MigrateError {
+    StoreError::Corrupt(GONE).into()
 }
 
 fn failed(error: &StoreError) {

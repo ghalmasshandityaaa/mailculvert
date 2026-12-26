@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use mailculvert_app::{
     dispatch::Dispatcher,
+    header::Scan,
     ports::{BoxFuture, DispatchStore, PayloadStore, SubmissionStore},
     runtime::Providers,
     submit::{Envelope, Structured, SubmitError, Submitted, Submitter},
@@ -15,7 +16,7 @@ pub enum Content<'a> {
         /// Complete header lines, stored in front of the body.
         trace: &'a str,
         body: &'a [u8],
-        message_id: Option<String>,
+        scan: Scan,
     },
 }
 
@@ -47,18 +48,14 @@ where
                 Content::Structured(message) => {
                     self.submit_structured(submitter, envelope, message).await
                 }
-                Content::Mime {
-                    trace,
-                    body,
-                    message_id,
-                } => {
+                Content::Mime { trace, body, scan } => {
                     // Inherent, not this trait's.
                     let dispatcher: &Arc<Dispatcher<S, P, A>> = self;
                     let draft =
                         Dispatcher::submit(dispatcher, submitter, envelope, trace.as_bytes());
                     let mut draft = draft.await?;
                     draft.write(body).await?;
-                    draft.finish(message_id).await
+                    draft.finish(scan).await
                 }
             }
         })

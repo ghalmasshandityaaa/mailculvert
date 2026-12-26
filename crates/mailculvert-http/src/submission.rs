@@ -9,6 +9,7 @@ use axum::{
 use mailculvert_app::{
     admin::{Credential, Subject},
     dispatch::{Delivery, Dispatcher, Verdict},
+    header::Scan,
     identity::{FieldError, right},
     ports::{BoxFuture, DispatchStore, PayloadStore, SubmissionStore},
     runtime::Providers,
@@ -67,10 +68,7 @@ pub trait Intake: Send + Sync + 'static {
 /// A message whose body is still arriving. Dropping it leaves nothing behind.
 pub trait Incoming: Send {
     fn write<'a>(&'a mut self, chunk: &'a [u8]) -> BoxFuture<'a, Result<(), DomainError>>;
-    fn finish(
-        self: Box<Self>,
-        external_message_id: Option<String>,
-    ) -> BoxFuture<'static, Result<Submitted, SubmitError>>;
+    fn finish(self: Box<Self>, scan: Scan) -> BoxFuture<'static, Result<Submitted, SubmitError>>;
 }
 
 impl<S, P, A> Intake for Arc<Dispatcher<S, P, A>>
@@ -111,11 +109,8 @@ where
         Box::pin(self.write(chunk))
     }
 
-    fn finish(
-        self: Box<Self>,
-        external_message_id: Option<String>,
-    ) -> BoxFuture<'static, Result<Submitted, SubmitError>> {
-        Box::pin((*self).finish(external_message_id))
+    fn finish(self: Box<Self>, scan: Scan) -> BoxFuture<'static, Result<Submitted, SubmitError>> {
+        Box::pin((*self).finish(scan))
     }
 }
 
@@ -319,6 +314,7 @@ impl Sender<'_> {
             request_id: self.arrival.request,
             external_request_id: self.arrival.external.clone(),
             smtp_session_id: None,
+            client: Some(self.arrival.source),
             sender,
             recipients,
             class,
@@ -410,6 +406,7 @@ pub async fn submit(
     Query(options): Query<RawOptions>,
     request: Request,
 ) -> Result<Answer, Failure> {
+    app.takes_submissions()?;
     let (parts, body) = request.into_parts();
     let headers = &parts.headers;
     let sender = Sender {
@@ -473,6 +470,7 @@ pub async fn submit_batch(
     arrival: Arrival,
     request: Request,
 ) -> Result<(StatusCode, axum::Json<BatchResult>), Failure> {
+    app.takes_submissions()?;
     let (parts, body) = request.into_parts();
     let key = idempotency_key(&parts.headers)?;
     let idle = app.config.body_idle_timeout;

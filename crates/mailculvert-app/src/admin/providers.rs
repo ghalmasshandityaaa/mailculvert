@@ -125,6 +125,19 @@ impl ProviderManifest {
         }
     }
 
+    /// The fields that exist for the transport that these settings choose.
+    pub(crate) fn fields_for(
+        &self,
+        settings: &Map<String, Value>,
+    ) -> impl Iterator<Item = &'static Field> + use<> {
+        let transport = settings.get(TRANSPORT.name).and_then(Value::as_str);
+        let transport = transport.map(str::to_owned);
+        let fields = self.fields.iter();
+        fields.filter(move |field| {
+            field.transport.is_none() || field.transport == transport.as_deref()
+        })
+    }
+
     /// Checks the settings and secrets of a request against the fields. The errors never repeat a
     /// value, because a secret may have been put into the wrong place.
     pub(super) fn check(
@@ -135,9 +148,7 @@ impl ProviderManifest {
     ) -> (Map<String, Value>, SecretSettings) {
         let mut checked = Map::new();
         let mut kept = SecretSettings::new();
-        let transport = settings.get(TRANSPORT.name).and_then(Value::as_str);
-        let exists = |field: &&Field| field.transport.is_none() || field.transport == transport;
-        for field in self.fields.iter().filter(exists) {
+        for field in self.fields_for(settings) {
             let group = if field.secret { "secrets" } else { "settings" };
             let path = format!("{group}.{}", field.name);
             if field.secret {
@@ -169,7 +180,7 @@ impl ProviderManifest {
             }
         }
         let is_setting = |name: &String| {
-            let mut fields = self.fields.iter().filter(exists);
+            let mut fields = self.fields_for(settings);
             fields.any(|field| !field.secret && field.name == name.as_str())
         };
         if !settings.keys().all(is_setting) {

@@ -43,6 +43,9 @@ async fn every_form_that_can_be_filled_in_makes_a_transport() {
             assert_eq!(manifest.is_some(), is_offered, "{} {name}", form.kind);
             let Some(manifest) = manifest else { continue };
             assert_eq!(manifest.capture_only, form.capture_only, "{}", form.kind);
+            let is_webhook = |name| matches!(name, "webhook_secret" | "sns_topics");
+            let takes_events = form.fields.iter().any(|field| is_webhook(field.name));
+            assert_eq!(manifest.reports_delivery, takes_events, "{}", form.kind);
             // Which of its fields are needed depends on the sign-in; gmail.rs covers them.
             if form.kind == "gmail" {
                 continue;

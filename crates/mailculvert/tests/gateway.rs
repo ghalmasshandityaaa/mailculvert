@@ -1,11 +1,21 @@
 //! The program as an operator runs it: first start, configuration errors, restarts.
 
+// The exemption in clippy.toml covers test functions, not their helpers.
+#![allow(clippy::unwrap_used)]
+
 mod support;
 
-use std::{fs, sync::atomic::Ordering, time::Duration};
+use std::{
+    fs,
+    sync::{Arc, atomic::Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
+use mailculvert_app::ports::Clock;
+use mailculvert_domain::time::Timestamp;
+use mailculvert_testkit::oidc::{CLIENT, CLIENT_SECRET, ScriptedIdp};
 use reqwest::Method;
-use serde_json::Value;
+use serde_json::{Value, json};
 use support::*;
 use testcontainers::{
     GenericImage, ImageExt,
@@ -218,6 +228,138 @@ async fn a_second_signal_ends_the_shutdown_at_once() {
     let (_, messages) = api.call(Method::GET, "/api/v1/messages", Value::Null).await;
     assert_eq!(messages["items"], Value::Array(Vec::new()));
     gateway.kill().await;
+}
+
+/// The first administrator, signed in.
+async fn first_administrator(installation: &mut Installation, gateway: &Gateway) -> Api {
+    let code = installation.run("setup-code").stdout;
+    let code = String::from_utf8(code).unwrap().trim().to_owned();
+    let admin =
+        json!({ "code": code, "email": ADMIN, "display_name": "Ann", "password": PASSWORD });
+    let mut api = Api::new(gateway, None);
+    api.post("/api/v1/setup/admin", admin, 201).await;
+    installation.secrets.push(code);
+    api
+}
+
+#[tokio::test]
+async fn an_administrator_comes_back_through_the_host_while_the_server_runs() {
+    let mut installation = Installation::new("recovery");
+    let early = installation.run("recover-admin someone@example.com");
+    assert!(!early.status.success() && early.stdout.is_empty());
+    let gateway = installation.start().await;
+    let mut api = first_administrator(&mut installation, &gateway).await;
+    let options = api.get("/api/v1/session/options").await;
+    assert_eq!(options["passkeys"], true);
+
+    let unknown = installation.run("recover-admin nobody@example.com");
+    assert!(!unknown.status.success() && unknown.stdout.is_empty());
+    let issued = installation.run(&format!("recover-admin {ADMIN}"));
+    assert!(issued.status.success(), "{issued:?}");
+    let code = String::from_utf8(issued.stdout).unwrap().trim().to_owned();
+    let hint = String::from_utf8(issued.stderr).unwrap();
+    assert!(
+        hint.contains("15 minutes") && !hint.contains(&code),
+        "{hint}"
+    );
+    installation.secrets.push(code.clone());
+
+    let (status, _) = api.call(Method::GET, "/api/v1/session", Value::Null).await;
+    assert_eq!(status, 401, "the command ends the sessions of that user");
+    let new = "canary-new-password-1177";
+    installation.secrets.push(new.to_owned());
+    let body = json!({ "code": code, "password": new });
+    let mut api = Api::new(&gateway, None);
+    api.post("/api/v1/recovery", body.clone(), 201).await;
+    api.get("/api/v1/members").await;
+    let mut again = Api::new(&gateway, None);
+    again.post("/api/v1/recovery", body, 422).await;
+    let sign_in = |password: &str| json!({ "email": ADMIN, "password": password });
+    again.post("/api/v1/session", sign_in(PASSWORD), 401).await;
+    again.post("/api/v1/session", sign_in(new), 200).await;
+
+    let database = installation.directory.join("data/mailculvert.db");
+    let db = mailculvert_store::Db::sqlite(&database).await.unwrap();
+    let mut tx = db.read().await.unwrap();
+    let sql = "SELECT action, actor_kind, resource || COALESCE(after_value, '') AS text FROM audit_entries
+               WHERE action LIKE 'admin_recovery.%' ORDER BY seq";
+    let entries = tx.rows(sql, &[]).await.unwrap();
+    let entries: Vec<_> = entries
+        .iter()
+        .map(|row| {
+            let text = row.text("text").unwrap();
+            assert!(!text.contains("canary") && !text.contains(&code), "{text}");
+            (row.text("action").unwrap(), row.text("actor_kind").unwrap())
+        })
+        .collect();
+    assert_eq!(
+        entries[0],
+        ("admin_recovery.create", "console"),
+        "{entries:?}"
+    );
+    assert_eq!(entries[1].0, "admin_recovery.complete");
+    assert_eq!(entries.len(), 2);
+    assert!(gateway.terminate().await.0.success());
+    installation.assert_no_secret_was_logged();
+}
+
+struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Timestamp {
+        let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        Timestamp::from_micros(since.as_micros() as i64)
+    }
+}
+
+/// Over real connections, through the rules for destinations.
+#[tokio::test]
+async fn an_identity_provider_in_the_own_network_needs_permission() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let idp = ScriptedIdp::new(&issuer, Arc::new(SystemClock));
+    tokio::spawn(idp.clone().serve(listener));
+    let mut installation = Installation::new("identity-provider");
+    let gateway = installation.start().await;
+    let mut api = first_administrator(&mut installation, &gateway).await;
+    let provider = |internal: bool| {
+        json!({ "name": "Company", "issuer": issuer, "client_id": CLIENT, "client_secret": CLIENT_SECRET,
+            "groups_claim": "groups", "domains": ["example.com"], "satisfies_second_factor": false, "rules": [],
+            "allow_internal_destination": internal, "enabled": true })
+    };
+    api.post("/api/v1/identity-providers", provider(false), 422)
+        .await;
+    let provider = api
+        .post("/api/v1/identity-providers", provider(true), 201)
+        .await;
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", gateway.http);
+    let send = async |path: &str, cookie: Option<&str>, body: Value| {
+        let request = client.post(format!("{base}/api/v1/session/oidc{path}"));
+        let request = request.header("origin", &base).json(&body);
+        let request = match cookie {
+            Some(cookie) => request.header("cookie", cookie),
+            None => request,
+        };
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let cookie = response.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        (cookie, response.json::<Value>().await.unwrap())
+    };
+    let body = json!({ "identity_provider_id": provider["id"] });
+    let (cookie, departure) = send("", None, body).await;
+    let link = departure["authorization_url"].as_str().unwrap().parse();
+    let person = json!({ "sub": "canary", "email": RECIPIENT.replace("net", "com"), "email_verified": true });
+    let answer = idp.sign_in(&link.unwrap(), person);
+    let body = json!({ "identity_provider_id": answer.provider, "state": answer.state, "code": answer.code });
+    let (_, session) = send("/complete", cookie.split(';').next(), body).await;
+    assert_eq!(session["user"]["email"], "canary-recipient@example.com");
+    assert!(gateway.terminate().await.0.success());
+    installation.assert_no_secret_was_logged();
 }
 
 /// Two instances may share a server database, and the URL with its password can come from a file.

@@ -1,7 +1,7 @@
 //! The one way into the gateway. Every input authenticates its caller, then submits through here
 //! (architecture section 4).
 
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, net::IpAddr, sync::Arc, time::Duration};
 
 use aws_lc_rs::digest;
 use mailculvert_domain::{
@@ -10,8 +10,8 @@ use mailculvert_domain::{
     rules::SenderPattern,
     submission::{
         self, BodyRef, Content, ContractVersion, DeliveryMode, EmailAddress, EnvelopeSender,
-        HeaderMailbox, HeaderText, Headers, IdempotencyKey, MessageClass, Origin, Recipients,
-        StructuredBody, StructuredContent, Submission, SubmissionParts, TenantScope,
+        HeaderMailbox, HeaderText, Headers, IdempotencyKey, MessageClass, Origin, RawContent,
+        Recipients, StructuredBody, StructuredContent, Submission, SubmissionParts, TenantScope,
     },
     time::Timestamp,
 };
@@ -20,7 +20,7 @@ use tokio::time::Instant;
 
 use crate::{
     dispatch::{Delivery, Dispatcher},
-    header,
+    header::{self, Scan},
     ports::{
         AcceptRequest, Accepted, DispatchStore, PayloadStore, PayloadWriter, StoreError,
         SubmissionStore,
@@ -66,12 +66,25 @@ impl Submitter {
     }
 }
 
+/// Whom readers see as the author. The null sender is no exception: it says where bounces go, not
+/// who wrote.
+fn check_authors(senders: &[SenderPattern], authors: &[EmailAddress]) -> Result<(), DomainError> {
+    let is_allowed = |author| senders.iter().any(|p| p.matches_address(author));
+    if authors.iter().all(is_allowed) {
+        Ok(())
+    } else {
+        Err(ErrorCode::FromNotAuthorized.into())
+    }
+}
+
 /// What the caller asks for, apart from the body.
 #[derive(Clone, Debug)]
 pub struct Envelope {
     pub request_id: RequestId,
     pub external_request_id: Option<String>,
     pub smtp_session_id: Option<SmtpSessionId>,
+    /// The address of whoever holds the credential, which may be limited to some networks.
+    pub client: Option<IpAddr>,
     pub sender: EnvelopeSender,
     pub recipients: Vec<EmailAddress>,
     pub class: MessageClass,
@@ -179,6 +192,7 @@ pub struct Draft<S, P: PayloadStore, A> {
     body: digest::Context,
     size: u64,
     max_size: u64,
+    senders: Vec<SenderPattern>,
     parts: Parts,
 }
 
@@ -222,6 +236,7 @@ where
         trace: &[u8],
     ) -> Result<Draft<S, P, A>, SubmitError> {
         let max_size = submitter.max_size;
+        let senders = submitter.senders.clone();
         let parts = self.check(submitter, envelope)?;
         let mut writer = self.begin(&parts).await?;
         if !trace.is_empty() {
@@ -233,6 +248,7 @@ where
             body: digest::Context::new(&digest::SHA256),
             size: 0,
             max_size,
+            senders,
             parts,
         })
     }
@@ -273,6 +289,10 @@ where
         if named.any(|mailbox| mailbox.address.as_str().contains(['<', '>'])) {
             return Err(ErrorCode::ValidationFailed.into());
         }
+        // The name can spell out another address than the one behind it.
+        submitter.check_sender(&envelope.sender)?;
+        let authors = header::author::of_mailbox(&from).map_err(|_| ErrorCode::ValidationFailed)?;
+        check_authors(&submitter.senders, &authors)?;
         if body.size() > submitter.max_size {
             return Err(ErrorCode::MessageTooLarge.into());
         }
@@ -431,6 +451,7 @@ where
                 external_request_id: envelope.external_request_id,
                 external_message_id,
                 smtp_session_id: envelope.smtp_session_id,
+                client: envelope.client,
                 parent_message_id: None,
                 submission,
                 payload,
@@ -479,6 +500,7 @@ where
             }),
             Accepted::Conflict => Ok(Submitted::Conflict),
             Accepted::Suppressed => Err(ErrorCode::RecipientSuppressed.into()),
+            Accepted::Closed | Accepted::NotAllowed => Err(ErrorCode::PermissionDenied.into()),
         }
     }
 }
@@ -499,14 +521,14 @@ where
         self.writer.write(chunk).await.map_err(DomainError::from)
     }
 
-    /// Accepts the message. When this returns `Created`, the message is durable.
+    /// Accepts the message. When this returns `Created`, the message is durable. `scan` is of the
+    /// header of the same body.
     ///
     /// If the caller drops the future before the commit, no message exists. A body that was
     /// already moved to the spool is then an orphan, which the regular cleanup deletes.
-    pub async fn finish(
-        self,
-        external_message_id: Option<String>,
-    ) -> Result<Submitted, SubmitError> {
+    pub async fn finish(self, scan: Scan) -> Result<Submitted, SubmitError> {
+        let (external_message_id, authors) = scan.into_parts();
+        check_authors(&self.senders, authors.as_slice())?;
         if self.size == 0 {
             return Err(ErrorCode::MessageMalformed.into());
         }
@@ -515,9 +537,12 @@ where
         if !external_message_id.as_ref().is_none_or(is_valid) {
             return Err(ErrorCode::MessageMalformed.into());
         }
-        let content = Content::RawMime(BodyRef {
-            sha256: sha256(self.body)?,
-            size: self.size,
+        let content = Content::RawMime(RawContent {
+            body: BodyRef {
+                sha256: sha256(self.body)?,
+                size: self.size,
+            },
+            authors,
         });
         self.dispatcher
             .accept(self.parts, content, self.writer, external_message_id)

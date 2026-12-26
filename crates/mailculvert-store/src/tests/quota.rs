@@ -1,18 +1,16 @@
 use mailculvert_app::ports::{ClaimedJob, DispatchStore as _, Prepared};
 use mailculvert_domain::{
-    id::{AccountId, QuotaGroupId},
+    id::{AccountId, LimitId},
     quota::{LimitOwner, Period, SlidingLength, Unit},
     state::RecipientOutcome as Outcome,
 };
 use proptest::{prelude::*, test_runner::TestRunner};
 use tokio::task::JoinSet;
 
-use crate::dialect::args;
+use super::support::{Backend, Site, Started, add_limit, at, pending, site};
 
-use super::support::{Backend, Site, Started, add_account, add_limit, at, new_id, pending, site};
-
-/// Spends all but one unit, then lets a thousand jobs reserve at the same time.
-async fn race(site: &Site, accounts: &[AccountId]) {
+/// Spends all but one of the five units of the limit, then lets a thousand jobs reserve at the same time.
+pub async fn race(site: &Site, accounts: &[AccountId], limit: LimitId) {
     let spend = site.submit_leased(4).await;
     let (_, prepared) = site
         .prepare(spend.lease, accounts[0], &pending(&spend), at(1))
@@ -20,12 +18,11 @@ async fn race(site: &Site, accounts: &[AccountId]) {
         .unwrap();
     assert!(matches!(prepared, Prepared::Ready { .. }));
 
-    let mut submissions = JoinSet::new();
+    // One after another: a thousand at once would only wait for a connection.
+    let mut jobs = Vec::new();
     for _ in 0..1000 {
-        let site = site.clone();
-        submissions.spawn(async move { site.submit_leased(1).await });
+        jobs.push(site.submit_leased(1).await);
     }
-    let jobs = submissions.join_all().await;
     let mut attempts = JoinSet::new();
     for (i, job) in jobs.into_iter().enumerate() {
         let (site, account) = (site.clone(), accounts[i % accounts.len()]);
@@ -43,33 +40,15 @@ async fn race(site: &Site, accounts: &[AccountId]) {
     let ready: u32 = attempts.join_all().await.into_iter().sum();
     assert_eq!(ready, 1);
     assert_eq!(site.count("attempts").await, 2);
-    let buckets = site.rows("SELECT consumed, reserved FROM quota_buckets", &[]);
-    let buckets = buckets.await;
-    assert_eq!(buckets.len(), 1);
-    assert_eq!(buckets[0].int("reserved").unwrap(), 5);
+    assert_eq!(site.usage(limit).await, (0, 5));
     site.assert_quota_sums().await;
 }
 
 pub async fn last_unit_goes_to_one_of_a_thousand(backend: &Backend) {
     let site = site(backend).await;
     let owner = LimitOwner::Account(site.account);
-    add_limit(&site.store, owner, Unit::Recipients, 5, Period::Hour).await;
-    race(&site, &[site.account]).await;
-}
-
-pub async fn accounts_of_one_group_share_the_last_unit(backend: &Backend) {
-    let site = site(backend).await;
-    let group = new_id!(QuotaGroupId);
-    let create = "INSERT INTO quota_groups (id, provider, name) VALUES (?, 'smtp', 'shared')";
-    site.run(create, &args![group]).await;
-    let workspace = Some(site.tenant.workspace);
-    let accounts = [
-        add_account(&site.store, workspace, Some(group)).await,
-        add_account(&site.store, workspace, Some(group)).await,
-    ];
-    let owner = LimitOwner::QuotaGroup(group);
-    add_limit(&site.store, owner, Unit::Recipients, 5, Period::Hour).await;
-    race(&site, &accounts).await;
+    let limit = add_limit(&site.store, owner, Unit::Recipients, 5, Period::Hour).await;
+    race(&site, &[site.account], limit).await;
 }
 
 pub async fn exhausted_limit_reserves_nothing_anywhere(backend: &Backend) {

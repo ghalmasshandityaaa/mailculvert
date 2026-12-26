@@ -31,6 +31,8 @@ codes! {
         RecipientSuppressed = "recipient_suppressed",
         /// The routing policy denies or captures it.
         PolicyDenied = "policy_denied",
+        /// The project is archived, or does not use the environment any more.
+        ProjectClosed = "project_closed",
     }
 }
 
@@ -52,6 +54,8 @@ pub struct ReplaySource {
     pub payload_deleted: bool,
     pub payload_damaged: bool,
     pub sender_allowed: bool,
+    /// The project takes new mail in this environment.
+    pub project_open: bool,
     pub recipients: Vec<ReplayRecipient>,
 }
 
@@ -89,6 +93,9 @@ pub fn check(source: &ReplaySource, terms: ReplayTerms) -> Result<Replay, Replay
         .collect();
     if left.is_empty() {
         return Err(ReplayRefusal::NothingToReplay);
+    }
+    if !source.project_open {
+        return Err(ReplayRefusal::ProjectClosed);
     }
     if source.payload_deleted {
         return Err(ReplayRefusal::PayloadDeleted);
@@ -165,6 +172,7 @@ mod tests {
             payload_deleted: false,
             payload_damaged: false,
             sender_allowed: true,
+            project_open: true,
             recipients: states.iter().map(|state| recipient(*state)).collect(),
         }
     }
@@ -250,6 +258,10 @@ mod tests {
         assert_eq!(
             refused(|s| s.has_replay = true),
             ReplayRefusal::AlreadyReplayed
+        );
+        assert_eq!(
+            refused(|s| s.project_open = false),
+            ReplayRefusal::ProjectClosed
         );
         assert_eq!(
             refused(|s| s.payload_deleted = true),
