@@ -281,6 +281,11 @@ impl<S: DispatchStore, P: PayloadStore, A: Providers> Dispatcher<S, P, A> {
         self.runtime.troubled()
     }
 
+    /// Accounts whose provider refuses the credentials, as far as this process knows.
+    pub fn refused_accounts(&self) -> Vec<AccountId> {
+        self.runtime.refused()
+    }
+
     /// Workers that decide about a job now, and all of them.
     pub fn workers(&self) -> (usize, usize) {
         self.slots.usage()

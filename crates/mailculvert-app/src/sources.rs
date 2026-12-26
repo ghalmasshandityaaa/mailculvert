@@ -377,6 +377,8 @@ pub struct SourceHealth {
     pub since: Timestamp,
     /// Why the source is `Failing`. Safe to show.
     pub problem: Option<String>,
+    /// The server refused the credentials at the last try to connect.
+    pub credentials_refused: bool,
     /// Messages waiting at the source, where it can tell.
     pub lag: Option<u64>,
     pub in_flight: u32,

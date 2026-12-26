@@ -20,13 +20,17 @@ All of these are on. They show incidents in the dashboard only, because no chann
 | Connector trouble | a connector is down, or more than 10,000 messages behind | warning | 2 min | 5 min |
 | Disk almost full | free space is at most 1.5 times the reserve | critical | 1 min | 10 min |
 | Database unavailable | the critical store does not answer | critical | 30 s | 2 min |
-| Credential ending or refused | refused, or it ends within 14 days | warning | at once | 5 min |
+| Credential ending or refused | an account's or a source's credentials are refused, or an API key, SMTP password or service account token ended or ends within 14 days | warning | at once | 5 min |
 | Audit trail broken | the chain does not verify | critical | at once | 5 min |
 | Metrics gap | no metrics for 15 minutes | warning | at once | 5 min |
 | Budget reached | 100 % is spent | warning | at once | 1 h |
 | Backup missing | the latest backup failed, or the last good one is older than one and a half periods of the schedule | warning | at once | 5 min |
 
-There are no budgets yet, so that rule stays quiet. "Refused" is not known for a credential either: when a provider refuses the sign-in of an account, its breaker opens, and "Account unhealthy" tells of it.
+There are no budgets yet, so that rule stays quiet.
+
+**Refused credentials.** The gateway learns of them when it uses them: an account at its next message, a source when it connects. This includes OAuth tokens that were revoked at Google or Microsoft, and rights that are missing at the broker or database. The incident ends by itself once the provider takes a message or the source is connected. After a restart, an account counts as fine until its next message.
+
+A key, password or token that ended is told of until somebody revokes or rotates it. One that was revoked is not told of, because somebody wanted that. When a program still uses it, only the log says so: `credential.refused` for API keys and SMTP passwords, `service_token.refused` for service account tokens, with the ID of the credential.
 
 When the gateway cannot find something out, for example the queue length while the database is down, that opens nothing and resolves nothing.
 
@@ -59,6 +63,7 @@ Times are those of a clock on the wall in the time zone of the window. A window 
 | Contact | one address, through an email channel |
 | Members | everybody who holds a role where the subject lies, through an email channel |
 
+- A member who has no rights because a required second factor is missing hears nothing until it is set up.
 - A member hears only of what a grant with that role covers. A notice about one project does not reach members of another. Access is checked again before every attempt.
 - A channel or contact sees what the scope of its rule covers. A rule can use only channels of exactly its own scope.
 - A shared account or limit belongs to the instance. Tenants whose mail uses it are told that something shared is in trouble, without its name, identifier or numbers.

@@ -397,6 +397,10 @@ async fn weak_connections(source: &Source) {
     let mut wrong_password = good.clone();
     wrong_password.password = Some(format!("{CANARY}-wrong"));
     let world = installation.start(&wrong_password, Mood::Normal).await;
+    until("the refusal is known", async || {
+        world.health().credentials_refused
+    })
+    .await;
     until("the source fails", async || {
         world.state() == Some(SourceState::Failing)
     })

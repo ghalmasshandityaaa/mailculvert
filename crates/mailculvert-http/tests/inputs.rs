@@ -147,6 +147,35 @@ async fn all_problems_of_a_change_come_at_once() {
 }
 
 #[tokio::test]
+async fn a_workspace_cannot_have_more_than_fifty_sources() {
+    let site = site().await;
+    for n in [1, 2] {
+        site.furnish(n);
+        site.found(fixture::tenant(n)).await;
+    }
+    let owner = owner(&site).await;
+    let version = owner.get("/api/v1/inputs").await.json()["version"].clone();
+    let version = version.as_i64().unwrap();
+    let nth = |tenant: u8, n: usize| {
+        source(fixture::tenant(tenant), |source| {
+            source["settings"]["queue"] = json!(format!("mail-{n}"));
+        })
+    };
+    let fifty: Vec<_> = (0..50).map(|n| nth(1, n)).collect();
+    let full = patch(&owner, "/api/v1/inputs", version, json!(fifty)).await;
+    full.is(200);
+    let changes = json!([nth(2, 50), nth(1, 50)]);
+    let refused = patch(&owner, "/api/v1/inputs", version + 1, changes).await;
+    let refused = refused.problem(422, "validation_failed").json();
+    let errors = refused["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{refused}");
+    assert_eq!(errors[0]["path"], "changes[1].source");
+    assert_eq!(errors[0]["code"], "too_many_sources");
+    let other = patch(&owner, "/api/v1/inputs", version + 1, json!([nth(2, 50)])).await;
+    other.is(200);
+}
+
+#[tokio::test]
 async fn a_disabled_rest_input_says_so_and_the_rest_goes_on() {
     let site = site().await;
     site.furnish(1);

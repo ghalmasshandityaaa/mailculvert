@@ -12,6 +12,11 @@
 //! the time passes and another consumer takes it with `XAUTOCLAIM`. Redis counts the deliveries. A refused
 //! message is added to the dead-letter stream before it is acknowledged.
 //!
+//! **Size:** an entry can have 512 MiB, and the client reads an answer completely. So scripts look at the
+//! entries, and Redis sends only the size of one that is too large. The commands that would send whole entries
+//! are never called from here: that includes `XINFO STREAM`, which shows the first and the last one, and a
+//! blocking `XREAD`. That is why new entries are looked for every [`POLL`].
+//!
 //! **Loss:** trimming deletes entries, read or not. Each read asks for the counters of the stream in the same
 //! transaction, so entries that were deleted unread are noticed and counted. Whether Redis itself keeps what it
 //! has confirmed depends on its persistence; the connection test says what is set.
@@ -36,9 +41,9 @@ use mailculvert_crypto::Secret;
 use mailculvert_domain::{error::ErrorCode, submission::SourcePosition};
 use mailculvert_providers::egress::Egress;
 use redis::{
-    AsyncConnectionConfig, Cmd, FromRedisValue, RedisConnectionInfo, RedisError,
+    AsyncConnectionConfig, Cmd, ErrorKind, FromRedisValue, RedisConnectionInfo, RedisError,
     aio::MultiplexedConnection,
-    cmd, pipe,
+    cmd,
     streams::{StreamInfoConsumersReply, StreamInfoGroupsReply, StreamPendingCountReply},
 };
 use rustls::pki_types::ServerName;
@@ -51,9 +56,7 @@ use crate::{
     message::ENVELOPE_ATTRIBUTE,
     runner::lock,
     settings::{Server, Settings, TLS_FAILED},
-    source::{
-        Arrival, Client, Outcome, Payload, Receipt, Refusal, Session, SourceError, check_size,
-    },
+    source::{Arrival, Client, Outcome, Payload, Receipt, Refusal, Session, SourceError},
 };
 
 const PAYLOAD: &[u8] = b"payload";
@@ -61,8 +64,8 @@ const REFUSAL_CODE: &str = "x-mailculvert-refusal";
 const REFUSAL_REASON: &str = "x-mailculvert-reason";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long one look for new entries waits. Shorter than any claim.
-const BLOCK: Duration = Duration::from_secs(5);
+/// The pause between two looks for new entries, when there were none.
+const POLL: Duration = Duration::from_millis(200);
 const MARK: &str = "mailculvert-stream:";
 const CONSUMER: &str = "mailculvert:";
 /// Consumers of gateways that died are removed after this time, once nothing is pending with them.
@@ -76,12 +79,79 @@ end
 redis.call('XGROUP', 'CREATECONSUMER', KEYS[1], ARGV[1], ARGV[2] .. ARGV[3])
 return ARGV[2] .. ARGV[3]";
 
+/// With a function in front that puts the size into each entry, and takes the fields out of large ones.
+macro_rules! measuring {
+    ($script:literal) => {
+        concat!(
+            "\
+local function measured(entries, limit)
+  for i, entry in ipairs(entries) do
+    local size = 0
+    for _, part in ipairs(entry[2] or {}) do size = size + #part end
+    entries[i] = {entry[1], size, size <= limit and entry[2] or false}
+  end
+  return entries
+end
+",
+            $script
+        )
+    };
+}
+
+/// New entries, and before them the counters of the stream and the group. Both in one step, so that nothing
+/// is deleted between the counting and the reading. Without a lag there is nothing to read or to count, but an
+/// empty stream never has one, also when its entries were deleted unread.
+const READ: &str = measuring!(
+    "\
+local function named(list)
+  local found = {}
+  for i = 1, #list, 2 do found[list[i]] = list[i + 1] end
+  return found
+end
+local group
+for _, found in ipairs(redis.call('XINFO', 'GROUPS', KEYS[1])) do
+  found = named(found)
+  if found['name'] == ARGV[1] then group = found end
+end
+if not group then return redis.error_reply('NOGROUP the group is missing') end
+if group['lag'] == 0 and redis.call('XLEN', KEYS[1]) > 0 then return {false, {}} end
+local stream = named(redis.call('XINFO', 'STREAM', KEYS[1]))
+local read = redis.call('XREADGROUP', 'GROUP', ARGV[1], ARGV[2], 'COUNT', ARGV[3], 'STREAMS', KEYS[1], '>')
+return {
+  {stream['entries-added'] or false, stream['length'], group['entries-read'] or false},
+  measured(read and read[1][2] or {}, tonumber(ARGV[4]))
+}"
+);
+
+const CLAIM: &str = measuring!(
+    "\
+local got = redis.call('XAUTOCLAIM', KEYS[1], ARGV[1], ARGV[2], ARGV[3], ARGV[4], 'COUNT', ARGV[5])
+return {got[1], measured(got[2], tonumber(ARGV[6])), got[3]}"
+);
+
+/// Copies an entry that the gateway never had to the stream for refused ones. A script can pass on about 8,000
+/// values, so the fields after the first 3,000 are left out.
+const KEEP: &str = "\
+local entry = redis.call('XRANGE', KEYS[1], ARGV[1], ARGV[1])[1]
+local kept = {}
+for i = 1, math.min(entry and #entry[2] or 0, 6000), 2 do
+  local name = entry[2][i]
+  if name ~= ARGV[2] and name ~= ARGV[4] then
+    kept[#kept + 1] = name
+    kept[#kept + 1] = entry[2][i + 1]
+  end
+end
+for i = 2, 5 do kept[#kept + 1] = ARGV[i] end
+return redis.call('XADD', KEYS[2], '*', unpack(kept))";
+
 const LOST: SourceError = SourceError::Failed("the connection to Redis was lost");
 
 /// In their order, with everything the producer wrote.
 type Fields = Vec<(Vec<u8>, Vec<u8>)>;
-/// Without fields when the entry was deleted.
-type Entry = (String, Option<Fields>);
+/// ID, size and fields. Without fields when the entry is too large, or was deleted.
+type Entry = (String, u64, Option<Fields>);
+/// Of the stream: entries that were ever added, and those that are there. Of the group: entries that were read.
+type Counters = (Option<u64>, u64, Option<u64>);
 
 struct RedisStream {
     server: Server,
@@ -133,6 +203,10 @@ fn failed(what: &'static str) -> impl Fn(RedisError) -> SourceError {
         if error.is_io_error() || error.is_connection_dropped() || error.is_timeout() {
             return LOST;
         }
+        let denied = matches!(error.code(), Some("NOAUTH" | "NOPERM" | "WRONGPASS"));
+        if denied || error.kind() == ErrorKind::AuthenticationFailed {
+            return SourceError::SignIn(what);
+        }
         let code = error
             .code()
             .filter(|code| code.len() <= 20 && code.bytes().all(|byte| byte.is_ascii_uppercase()));
@@ -179,8 +253,7 @@ impl RedisStream {
         if let Some(password) = &self.password {
             info = info.set_password(password.expose());
         }
-        let config =
-            AsyncConnectionConfig::new().set_response_timeout(Some(BLOCK + ANSWER_TIMEOUT));
+        let config = AsyncConnectionConfig::new().set_response_timeout(Some(ANSWER_TIMEOUT));
         let refused = failed("the sign-in failed");
         // The same steps for two types of stream.
         macro_rules! start {
@@ -293,7 +366,6 @@ impl RedisStream {
                 place,
                 sweep: Notify::new(),
             }),
-            waiting: self.connect().await?,
             mark,
             sweeping: Mutex::new(Sweeping {
                 cursor: START.to_owned(),
@@ -350,6 +422,13 @@ impl Place {
             command.arg(part);
         }
         command.arg(&self.stream).arg(&self.group).take()
+    }
+
+    /// With the stream as the only key, and the group and the consumer as the first arguments.
+    fn script(&self, script: &str) -> Cmd {
+        let mut command = cmd("EVAL");
+        command.arg(script).arg(1).arg(&self.stream);
+        command.arg(&self.group).arg(&self.consumer).take()
     }
 }
 
@@ -422,20 +501,11 @@ impl Missing {
 
 struct RedisSession {
     shared: std::sync::Arc<Joined>,
-    /// Only waits for new entries, which blocks a connection.
-    waiting: Line,
     mark: String,
     sweeping: Mutex<Sweeping>,
     missing: Mutex<Missing>,
     lost: AtomicU64,
     limit: u64,
-}
-
-/// The parts of `XINFO STREAM` that count.
-type Counters = std::collections::HashMap<String, redis::Value>;
-
-fn counter(counters: &Counters, name: &str) -> Option<u64> {
-    redis::from_redis_value_ref(counters.get(name)?).ok()
 }
 
 impl RedisSession {
@@ -450,13 +520,9 @@ impl RedisSession {
             }
             sweeping.cursor.clone()
         };
-        let mut command = place.command("XAUTOCLAIM", "");
-        command
-            .arg(&place.consumer)
-            .arg(millis(place.claim))
-            .arg(cursor)
-            .arg("COUNT")
-            .arg(max);
+        let mut command = place.script(CLAIM);
+        command.arg(millis(place.claim)).arg(cursor);
+        command.arg(max).arg(self.limit);
         let (cursor, entries, deleted): (String, Vec<Entry>, Vec<String>) =
             self.shared.line.ask(&command, FAILED).await?;
         {
@@ -474,67 +540,26 @@ impl RedisSession {
         Ok(arrivals)
     }
 
-    /// New entries, and the ID of the last one that the group has read.
-    async fn read(&self, max: usize) -> Outcome<(Vec<Arrival>, String)> {
-        const FAILED: &str = "the stream cannot be read";
-        let place = &self.shared.place;
-        let mut connection = self.shared.line.connection.clone();
-        // One transaction, so that nothing is deleted between the counting and the reading.
-        let answer = pipe()
-            .atomic()
-            .cmd("XINFO")
-            .arg("STREAM")
-            .arg(&place.stream)
-            .cmd("XINFO")
-            .arg("GROUPS")
-            .arg(&place.stream)
-            .cmd("XREADGROUP")
-            .arg("GROUP")
-            .arg(&place.group)
-            .arg(&place.consumer)
-            .arg("COUNT")
-            .arg(max)
-            .arg("STREAMS")
-            .arg(&place.stream)
-            .arg(">")
-            .query_async(&mut connection)
-            .await;
-        type Read = Option<Vec<(String, Vec<Entry>)>>;
-        let (stream, groups, read): (Counters, StreamInfoGroupsReply, Read) =
-            answer.map_err(failed(FAILED))?;
-        let mut groups = groups.groups.into_iter();
-        let group = groups.find(|group| group.name == place.group);
-        let group = group.ok_or(SourceError::Failed(FAILED))?;
-        let added = counter(&stream, "entries-added");
-        let added = added.ok_or(SourceError::Failed("Redis 7 or later is needed"))?;
-        let length = counter(&stream, "length").unwrap_or(added);
-        // Unknown after XGROUP SETID, until the group reads something.
-        if let Some(read) = group.entries_read.map(|read| read as u64) {
-            let missing = added.saturating_sub(length).saturating_sub(read);
-            let new = lock(&self.missing).update(read, missing);
-            self.lost.fetch_add(new, Ordering::Relaxed);
+    async fn read(&self, max: usize) -> Outcome<Vec<Arrival>> {
+        let mut command = self.shared.place.script(READ);
+        command.arg(max).arg(self.limit);
+        let answer = self.shared.line.ask(&command, "the stream cannot be read");
+        let (counters, entries): (Option<Counters>, Vec<Entry>) = answer.await?;
+        if let Some((added, length, read)) = counters {
+            let added = added.ok_or(SourceError::Failed("Redis 7 or later is needed"))?;
+            // Unknown after XGROUP SETID, until the group reads something.
+            if let Some(read) = read {
+                let missing = added.saturating_sub(length).saturating_sub(read);
+                let new = lock(&self.missing).update(read, missing);
+                self.lost.fetch_add(new, Ordering::Relaxed);
+            }
         }
-        let entries = read.into_iter().flatten().flat_map(|(_, entries)| entries);
-        let arrivals = entries.map(|entry| self.arrival(entry, 1)).collect();
-        Ok((arrivals, group.last_delivered_id))
+        let arrivals = entries.into_iter().map(|entry| self.arrival(entry, 1));
+        Ok(arrivals.collect())
     }
 
-    /// Returns when there is an entry behind this one, without taking it, or after a while.
-    async fn wait(&self, last: &str) -> Outcome {
-        let mut command = cmd("XREAD");
-        command.arg("COUNT").arg(1).arg("BLOCK").arg(millis(BLOCK));
-        command
-            .arg("STREAMS")
-            .arg(&self.shared.place.stream)
-            .arg(last);
-        let _: redis::Value = self
-            .waiting
-            .ask(&command, "the stream cannot be read")
-            .await?;
-        Ok(())
-    }
-
-    fn arrival(&self, (id, fields): Entry, attempt: u32) -> Arrival {
+    fn arrival(&self, (id, size, fields): Entry, attempt: u32) -> Arrival {
+        let is_too_large = size > self.limit;
         let fields = fields.unwrap_or_default();
         let field = |name: &[u8]| {
             let mut fields = fields.iter();
@@ -542,15 +567,14 @@ impl RedisSession {
                 .find(|(known, _)| known == name)
                 .map(|(_, value)| value.as_slice())
         };
-        // With the fields that mean nothing here, which take memory all the same.
-        let size = fields.iter().map(|(_, value)| value.len()).sum();
-        let message = check_size(size, self.limit).and_then(|()| {
-            let body = field(PAYLOAD).ok_or(Refusal::new(
+        let message = match field(PAYLOAD) {
+            _ if is_too_large => Err(ErrorCode::MessageTooLarge.into()),
+            Some(body) => Payload::copy(field(ENVELOPE_ATTRIBUTE.as_bytes()), body, self.limit),
+            None => Err(Refusal::new(
                 ErrorCode::ValidationFailed,
                 "The entry has no field named payload.",
-            ))?;
-            Payload::copy(field(ENVELOPE_ATTRIBUTE.as_bytes()), body, self.limit)
-        });
+            )),
+        };
         let position = serde_json::to_string(&(&self.shared.place.stream, &self.mark, &id));
         let position = position
             .ok()
@@ -560,15 +584,15 @@ impl RedisSession {
                 ErrorCode::ValidationFailed,
                 "The message has no usable position.",
             )),
-            size: size as u64,
+            size,
             message,
             attempt,
             receipt: Box::new(RedisReceipt {
                 shared: std::sync::Arc::clone(&self.shared),
                 // Only the dead-letter stream needs them again.
                 fields: match self.shared.place.dead_letters {
-                    Some(_) => fields,
-                    None => Fields::new(),
+                    Some(_) if !is_too_large => Some(fields),
+                    _ => None,
                 },
                 id,
                 attempt,
@@ -589,7 +613,7 @@ impl Session for RedisSession {
                 if !abandoned.is_empty() || stop.is_cancelled() {
                     return Ok(abandoned);
                 }
-                let (new, last) = self.read(max).await?;
+                let new = self.read(max).await?;
                 if !new.is_empty() || self.lost.load(Ordering::Relaxed) > 0 {
                     return Ok(new);
                 }
@@ -601,7 +625,7 @@ impl Session for RedisSession {
                         lock(&self.sweeping).next = Instant::now();
                     }
                     () = tokio::time::sleep_until(next_sweep) => {}
-                    waited = self.wait(&last) => waited?,
+                    () = tokio::time::sleep(POLL) => {}
                 }
             }
         })
@@ -642,7 +666,8 @@ impl Session for RedisSession {
 struct RedisReceipt {
     shared: std::sync::Arc<Joined>,
     id: String,
-    fields: Fields,
+    /// `None` when only Redis has them.
+    fields: Option<Fields>,
     attempt: u32,
 }
 
@@ -665,14 +690,25 @@ impl Receipt for RedisReceipt {
             let Some(stream) = &self.shared.place.dead_letters else {
                 return Ok(false);
             };
-            let mut command = cmd("XADD");
-            command.arg(stream).arg("*");
-            let ours = [REFUSAL_CODE.as_bytes(), REFUSAL_REASON.as_bytes()];
-            for (name, value) in &self.fields {
-                if !ours.contains(&name.as_slice()) {
-                    command.arg(name).arg(value);
+            let mut command = match &self.fields {
+                Some(fields) => {
+                    let mut command = cmd("XADD");
+                    command.arg(stream).arg("*");
+                    let ours = [REFUSAL_CODE.as_bytes(), REFUSAL_REASON.as_bytes()];
+                    for (name, value) in fields {
+                        if !ours.contains(&name.as_slice()) {
+                            command.arg(name).arg(value);
+                        }
+                    }
+                    command
                 }
-            }
+                None => {
+                    let mut command = cmd("EVAL");
+                    let from = &self.shared.place.stream;
+                    command.arg(KEEP).arg(2).arg(from).arg(stream).arg(&self.id);
+                    command
+                }
+            };
             command.arg(REFUSAL_CODE).arg(refusal.code.as_str());
             command.arg(REFUSAL_REASON).arg(refusal.reason);
             let added: Outcome<String> = self.shared.line.ask(&command, "").await;

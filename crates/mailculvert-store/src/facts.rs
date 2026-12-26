@@ -231,6 +231,30 @@ async fn load_credentials(tx: &mut Tx) -> Result<Vec<CredentialFact>, Fault> {
         .collect()
 }
 
+/// Also those that ended, until somebody revokes them.
+async fn load_tokens(tx: &mut Tx) -> Result<Vec<CredentialFact>, Fault> {
+    let sql = "SELECT t.id, t.name, a.name AS account, a.workspace_id, t.expires_at
+               FROM service_account_tokens t JOIN service_accounts a ON a.id = t.service_account_id
+               WHERE a.disabled_at IS NULL AND t.revoked_at IS NULL ORDER BY t.id";
+    let rows = tx.rows(sql, &[]).await?;
+    rows.iter()
+        .map(|row| {
+            let workspace = row.opt_parse("workspace_id")?;
+            Ok(CredentialFact {
+                about: About {
+                    subject: Subject::ServiceToken(row.parse("id")?),
+                    scope: workspace
+                        .map_or(Scope::Instance, |workspace| Scope::Workspace { workspace }),
+                    shared_with: Vec::new(),
+                    name: format!("{}, {}", row.text("account")?, row.text("name")?),
+                },
+                expires_at: row.opt_time("expires_at")?,
+                refused: false,
+            })
+        })
+        .collect()
+}
+
 impl Store {
     pub async fn alert_facts(&self, now: Timestamp) -> Result<AlertFacts, StoreError> {
         let quotas = self.alert_limits(now).await?;
@@ -316,7 +340,8 @@ impl Store {
             added_in_last_hour,
         };
         let dead = counted(tx, &names, dead, since, new).await?;
-        let credentials = load_credentials(tx).await?;
+        let mut credentials = load_credentials(tx).await?;
+        credentials.extend(load_tokens(tx).await?);
         let sending = "SELECT x.workspace_id, x.project_id, x.environment FROM (
                          SELECT workspace_id, project_id, environment FROM credentials
                          WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)

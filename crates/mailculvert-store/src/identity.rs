@@ -43,6 +43,23 @@ pub(crate) const USER: &str = "u.id AS user_id, u.email, u.display_name, u.passw
    CAST(CASE WHEN u.totp_secret_enc IS NOT NULL OR EXISTS (SELECT 1 FROM passkeys k WHERE k.user_id = u.id)
      THEN 1 ELSE 0 END AS {INT}) AS second_factor";
 
+/// Who has no rights without a second factor.
+pub(crate) async fn second_factor_rule(tx: &mut Tx) -> Result<SecondFactorRule, Fault> {
+    let rule = tx
+        .row("SELECT require_second_factor FROM identity_settings", &[])
+        .await?;
+    let rule = rule.ok_or(Fault::corrupt("identity_settings"))?;
+    let strict = "SELECT id FROM workspaces WHERE require_second_factor = 1";
+    let strict = tx.rows(strict, &[]).await?;
+    Ok(SecondFactorRule {
+        instance: rule.flag("require_second_factor")?,
+        workspaces: strict
+            .iter()
+            .map(|row| row.parse("id"))
+            .collect::<Result<_, _>>()?,
+    })
+}
+
 pub(crate) const fn totp_place<'a>(user: &'a UserId) -> FieldContext<'a> {
     FieldContext {
         table: "users",
@@ -200,19 +217,11 @@ impl Store {
             return Ok(None);
         };
         let user = user(&row)?;
-        let mut required = SecondFactorRule::default();
         // Whoever has a second factor fulfils every rule.
-        if !user.second_factor {
-            let rule = tx
-                .row("SELECT require_second_factor FROM identity_settings", &[])
-                .await?;
-            let rule = rule.ok_or(Fault::corrupt("identity_settings"))?;
-            required.instance = rule.flag("require_second_factor")?;
-            let strict = "SELECT id FROM workspaces WHERE require_second_factor = 1";
-            for row in tx.rows(strict, &[]).await? {
-                required.workspaces.push(row.parse("id")?);
-            }
-        }
+        let required = match user.second_factor {
+            true => SecondFactorRule::default(),
+            false => second_factor_rule(&mut tx).await?,
+        };
         let grants = grants_of(&mut tx, Principal::User(user.id)).await?;
         Ok(Some(SessionRecord {
             id,

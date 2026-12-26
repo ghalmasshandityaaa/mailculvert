@@ -19,6 +19,8 @@ const USUAL_MAX: u64 = 16 * 1024 * 1024;
 pub(crate) struct Memory {
     total: u64,
     held: watch::Sender<u64>,
+    /// How many sources are enabled.
+    sources: watch::Sender<usize>,
 }
 
 impl Memory {
@@ -27,17 +29,28 @@ impl Memory {
         Self {
             total: BUDGET.max(max_source_size(max_size).saturating_mul(2)),
             held: watch::Sender::new(0),
+            sources: watch::Sender::new(0),
         }
     }
 
-    /// What one of so many sources may ask for in one go.
-    pub fn share(&self, sources: usize) -> u64 {
-        self.total / (sources.max(1) as u64)
+    pub fn set_sources(&self, count: usize) {
+        self.sources
+            .send_if_modified(|known| std::mem::replace(known, count) != count);
+    }
+
+    /// Changes with the shares.
+    pub fn sources(&self) -> watch::Receiver<usize> {
+        self.sources.subscribe()
+    }
+
+    /// Bytes that one source may ask for in one go, or leave waiting in the gateway.
+    pub fn share(&self) -> u64 {
+        self.total / ((*self.sources.borrow()).max(1) as u64)
     }
 
     /// How many messages of up to `limit` bytes that is. Never 0, or the source would stand still.
-    pub fn at_once(&self, sources: usize, limit: u64) -> usize {
-        let count = self.share(sources) / limit.max(USUAL_MAX);
+    pub fn at_once(&self, limit: u64) -> usize {
+        let count = self.share() / limit.max(USUAL_MAX);
         usize::try_from(count).unwrap_or(usize::MAX).max(1)
     }
 
@@ -83,11 +96,14 @@ mod tests {
             let memory = Memory::new(max_size);
             let limit = max_source_size(max_size);
             for sources in 1..4 {
-                let count = memory.at_once(sources, limit) as u64;
+                memory.set_sources(sources);
+                let count = memory.at_once(limit) as u64;
                 assert!(count == 1 || count * limit * sources as u64 <= memory.total);
             }
-            assert!(memory.at_once(1, limit) >= 2);
-            assert_eq!(memory.at_once(1000, limit), 1);
+            memory.set_sources(1);
+            assert!(memory.at_once(limit) >= 2);
+            memory.set_sources(1000);
+            assert_eq!(memory.at_once(limit), 1);
         }
     }
 

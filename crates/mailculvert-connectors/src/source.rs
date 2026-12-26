@@ -23,6 +23,9 @@ pub enum SourceError {
     /// With the code that the server gave.
     #[error("{0} (code {1})")]
     Refused(&'static str, String),
+    /// The server does not accept the credentials, or they do not permit what the source needs.
+    #[error("{0}")]
+    SignIn(&'static str),
     /// Another connection would end in the same way, so the source stops until somebody changes it, or
     /// pauses and resumes it.
     #[error("{0}")]

@@ -134,7 +134,7 @@ async fn connect(options: ConnectOptions, address: SocketAddr) -> Outcome<async_
     let connected = options.connect(format!("nats://{address}")).await;
     connected.map_err(|error| match error.kind() {
         ConnectErrorKind::Authentication | ConnectErrorKind::AuthorizationViolation => {
-            SourceError::Failed("the sign-in to NATS failed")
+            SourceError::SignIn("the sign-in to NATS failed")
         }
         ConnectErrorKind::Tls => SourceError::Failed(TLS_FAILED),
         _ if is_invalid_data(&error) => SourceError::Failed(TLS_FAILED),
@@ -169,7 +169,7 @@ pub(crate) fn client(source: &StoredSource, shared: &Shared) -> Outcome<Box<dyn 
         replies: settings.text("reply")? == "yes",
         buffer: Load {
             items: BUFFER,
-            bytes: shared.share(),
+            bytes: shared.memory.share(),
         },
         limit: shared.limit(&source.record),
         entropy: Arc::clone(&shared.entropy),

@@ -6,6 +6,7 @@ use mailculvert_app::{
     ports::{BoxFuture, TestStatus, TestStep},
     sources::{SourceKinds, SourceState, StoredSource},
 };
+use mailculvert_domain::error::ErrorCode;
 use redis::{
     AsyncConnectionConfig,
     aio::MultiplexedConnection,
@@ -227,6 +228,7 @@ mod containers {
         let source = Redis::start().await;
         weak_connections(&source).await;
         fields_of_an_entry(&source).await;
+        an_entry_that_is_too_large_never_leaves_redis(&source).await;
         without_a_dead_letter_stream(&source).await;
         a_dead_letter_stream_that_does_not_work(&source).await;
         trimmed_entries(&source).await;
@@ -255,6 +257,10 @@ async fn weak_connections(source: &Redis) {
     let mut wrong_password = good.clone();
     wrong_password.password = Some(format!("{CANARY}-wrong"));
     let world = installation.start(&wrong_password, Mood::Normal).await;
+    until("the refusal is known", async || {
+        world.health().credentials_refused
+    })
+    .await;
     until("the source fails", async || {
         world.state() == Some(SourceState::Failing)
     })
@@ -331,6 +337,56 @@ async fn fields_of_an_entry(source: &Redis) {
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].1["order"], "7");
     assert_eq!(refused[0].1["x-mailculvert-refusal"], "validation_failed");
+}
+
+async fn an_entry_that_is_too_large_never_leaves_redis(source: &Redis) {
+    const SIZE: usize = 20 * 1024 * 1024;
+    let sent_by_redis = async || {
+        let stats = cmd("INFO").arg("stats").take();
+        let stats: String = stats.query_async(&mut source.app().await).await.unwrap();
+        let mut lines = stats.lines();
+        let bytes = lines.find_map(|line| line.strip_prefix("total_net_output_bytes:"));
+        bytes.unwrap().parse::<usize>().unwrap()
+    };
+    let huge = ("huge".to_owned(), "A".repeat(SIZE));
+    for dead_letters in [json!(REFUSED), json!(null)] {
+        let installation = Installation::create().await;
+        source.clear(&installation).await;
+        // Large ones at both ends, which is where Redis shows entries in its description of a stream.
+        source
+            .publish(&[huge.clone(), message("good"), huge.clone()])
+            .await;
+        let before = sent_by_redis().await;
+        let connection = source
+            .connection()
+            .with("dead_letter_stream", dead_letters.clone());
+        let world = installation.start(&connection, Mood::Normal).await;
+        until("both are refused", async || world.health().refused == 2).await;
+        until("the good one is stored", async || {
+            installation.messages().await == 1
+        })
+        .await;
+        world.change(|record| record.paused = true);
+        until("the source pauses", async || {
+            world.state() == Some(SourceState::Paused)
+        })
+        .await;
+        let sent = sent_by_redis().await - before;
+        assert!(sent < SIZE / 4, "Redis sent {sent} bytes");
+        if dead_letters.is_null() {
+            let quarantined = world.journal.quarantined.lock().unwrap();
+            assert_eq!(quarantined.len(), 2);
+            assert_eq!(quarantined[0].code, ErrorCode::MessageTooLarge);
+            assert!(quarantined[0].size > SIZE as u64);
+        } else {
+            let kept = source.entries(REFUSED).await;
+            assert_eq!(kept.len(), 2);
+            assert_eq!(kept[0].1["payload"].len(), SIZE);
+            assert_eq!(kept[0].1["x-mailculvert-refusal"], "message_too_large");
+        }
+        world.stop().await;
+        assert_eq!(source.left().await, 0);
+    }
 }
 
 async fn without_a_dead_letter_stream(source: &Redis) {

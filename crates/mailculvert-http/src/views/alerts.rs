@@ -233,10 +233,10 @@ pub struct AlertChannelTest {
 /// What an incident is about, with what it takes to link to it.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct IncidentSubject {
-    /// `limit`, `queue`, `account`, `environment`, `source`, `credential`, `budget`, `disk`, `storage`,
-    /// `audit_chain`, `metrics` or `backup`.
+    /// `limit`, `queue`, `account`, `environment`, `source`, `credential`, `service_token`, `budget`, `disk`,
+    /// `storage`, `audit_chain`, `metrics` or `backup`.
     pub kind: &'static str,
-    /// Of the limit, account, source or credential.
+    /// Of the limit, account, source, credential or token.
     #[schema(required)]
     pub id: Option<String>,
     /// Of a queue, an environment or a budget.
@@ -255,6 +255,7 @@ impl From<Subject> for IncidentSubject {
             Subject::Environment(tenant) => ("environment", None, Some(Scope::Environment(tenant))),
             Subject::Source(id) => ("source", Some(id.to_string()), None),
             Subject::Credential(id) => ("credential", Some(id.to_string()), None),
+            Subject::ServiceToken(id) => ("service_token", Some(id.to_string()), None),
             Subject::Budget(scope) => ("budget", None, Some(scope)),
             Subject::Disk => ("disk", None, None),
             Subject::Storage => ("storage", None, None),

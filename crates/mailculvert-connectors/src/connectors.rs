@@ -1,14 +1,7 @@
 //! Keeps one supervised task per enabled source, and follows the stored set of inputs.
 
 use std::{
-    collections::BTreeMap,
-    panic::AssertUnwindSafe,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
+    collections::BTreeMap, panic::AssertUnwindSafe, path::PathBuf, sync::Arc, time::Duration,
 };
 
 use futures_util::FutureExt;
@@ -57,8 +50,6 @@ pub(crate) struct Shared {
     pub entropy: Arc<dyn Entropy>,
     pub config: Config,
     pub memory: Arc<Memory>,
-    /// How many are enabled.
-    pub sources: AtomicUsize,
     /// No new messages. Those in work are finished.
     pub stopping: CancellationToken,
     #[cfg(feature = "webhook")]
@@ -77,11 +68,6 @@ impl Shared {
         max_source_size(record.max_size.min(self.config.max_size))
     }
 
-    /// Bytes that one source may leave waiting in the gateway.
-    pub fn share(&self) -> u64 {
-        self.memory.share(self.sources.load(Ordering::Relaxed))
-    }
-
     /// How many messages the source may be asked for in one go: its prefetch, or what the memory allows.
     pub fn at_once(&self, record: &SourceRecord) -> usize {
         self.at_once_of(record, self.limit(record))
@@ -89,9 +75,7 @@ impl Shared {
 
     /// The same for a source that may send messages of up to `size` bytes.
     pub fn at_once_of(&self, record: &SourceRecord, size: u64) -> usize {
-        let sources = self.sources.load(Ordering::Relaxed);
-        let allowed = self.memory.at_once(sources, size);
-        allowed.min(record.prefetch as usize)
+        self.memory.at_once(size).min(record.prefetch as usize)
     }
 
     /// Doubles with every try. A random part keeps many sources from trying in step.
@@ -165,7 +149,6 @@ impl Connectors {
                 clock,
                 entropy,
                 memory: Arc::new(Memory::new(config.max_size)),
-                sources: AtomicUsize::new(0),
                 config,
                 stopping: CancellationToken::new(),
                 #[cfg(feature = "webhook")]
@@ -213,7 +196,7 @@ impl Connectors {
         });
         let enabled = set.sources.iter().filter(|record| record.enabled);
         let count = enabled.clone().count();
-        self.shared.sources.store(count, Ordering::Relaxed);
+        self.shared.memory.set_sources(count);
         for record in enabled {
             if let Some(source) = running.get(&record.id) {
                 source.desired.send_if_modified(|current| {

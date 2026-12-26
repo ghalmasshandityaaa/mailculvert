@@ -83,6 +83,8 @@ const OWNERSHIP_CHECK: Duration = Duration::from_secs(3);
 const MAX_AHEAD: usize = 10_000;
 
 const LOST: SourceError = SourceError::Failed("the connection to Kafka was lost");
+/// The topic, the group or the cluster does not permit it, or the sign-in failed.
+const NOT_PERMITTED: [i16; 4] = [29, 30, 31, 58];
 const RECREATED: SourceError = SourceError::Failed("the topic was deleted and created again");
 const ANNOUNCED: SourceError = SourceError::Failed(
     "the cluster names a broker at an address that is not permitted; brokers in your own network must be listed \
@@ -142,6 +144,9 @@ pub(crate) fn client(source: &StoredSource, shared: &Shared) -> Outcome<Box<dyn 
 /// Only the code: the texts name topics, groups and addresses.
 fn failed(what: &'static str) -> impl Fn(KrafkaError) -> SourceError {
     move |error| match &error {
+        KrafkaError::Broker { code, .. } if NOT_PERMITTED.contains(&code.to_i16()) => {
+            SourceError::SignIn(what)
+        }
         KrafkaError::Broker { code, .. } => SourceError::Refused(what, code.to_i16().to_string()),
         // Only TLS has a cause of this kind.
         KrafkaError::Auth {
@@ -153,7 +158,7 @@ fn failed(what: &'static str) -> impl Fn(KrafkaError) -> SourceError {
         {
             SourceError::Failed(TLS_FAILED)
         }
-        KrafkaError::Auth { .. } => SourceError::Failed("the sign-in failed"),
+        KrafkaError::Auth { .. } => SourceError::SignIn("the sign-in failed"),
         _ => SourceError::Failed(what),
     }
 }

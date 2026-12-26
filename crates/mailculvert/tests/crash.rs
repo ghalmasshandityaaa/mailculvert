@@ -11,13 +11,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use support::*;
+use support::{world::settle, *};
 use tokio::task::JoinSet;
 
 const BATCH: usize = 200;
 const CLIENTS: usize = 20;
-/// Less than the minute for which an account rests after a failure of its own: a crash is not one.
-const RECOVERY: Duration = Duration::from_secs(30);
 
 /// Submits a batch over parallel sessions. Adds a token once its message got a 250.
 fn submit(
@@ -52,20 +50,8 @@ fn submit(
 }
 
 /// Waits until every message is final or held, and returns the tokens of the held ones.
-async fn settled(api: &mut Api) -> HashSet<String> {
-    eventually("the messages to settle", async || {
-        // Twice, because a message may move on while this asks.
-        for state in ["queued", "sending", "deferred", "queued", "sending"] {
-            let page = api
-                .get(&format!("/api/v1/messages?state={state}&limit=1"))
-                .await;
-            if !page["items"].as_array().unwrap().is_empty() {
-                return None;
-            }
-        }
-        Some(())
-    })
-    .await;
+async fn settled(api: &mut Api, mailpit: &Mailpit) -> HashSet<String> {
+    settle(api, mailpit).await;
     let mut held = HashSet::new();
     for summary in api.list("/api/v1/messages?state=unknown&limit=200").await {
         let path = format!("/api/v1/messages/{}", summary["id"].as_str().unwrap());
@@ -112,7 +98,7 @@ async fn kill_at(name: &str, moments: &[(usize, u64)]) {
         gateway = installation.start().await;
         api = Api::new(&gateway, api.session);
         let restarted = Instant::now();
-        let held = settled(&mut api).await;
+        let held = settled(&mut api, &mailpit).await;
         let settled_in = restarted.elapsed();
         let messages = mailpit.messages().await;
         println!(
@@ -122,7 +108,9 @@ async fn kill_at(name: &str, moments: &[(usize, u64)]) {
             settled_in,
             held.len(),
         );
-        assert!(settled_in < RECOVERY, "{settled_in:?}");
+        // A crash is no failure of the account, so it does not rest.
+        let accounts = api.get("/api/v1/accounts").await;
+        assert_ne!(accounts["items"][0]["health"], "unhealthy", "{accounts}");
         all.extend(accepted);
         let is_lost = |token: &&String| !messages.contains_key(*token) && !held.contains(*token);
         let lost: Vec<_> = all.iter().filter(is_lost).collect();
@@ -179,7 +167,7 @@ async fn a_termination_during_delivery_is_orderly() {
 
     let gateway = installation.start().await;
     let mut api = Api::new(&gateway, api.session);
-    let held = settled(&mut api).await;
+    let held = settled(&mut api, &mailpit).await;
     assert!(held.is_empty(), "an orderly end leaves no doubt: {held:?}");
     let messages = mailpit.messages().await;
     let accepted = accepted.lock().unwrap().clone();

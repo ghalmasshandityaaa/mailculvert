@@ -1015,6 +1015,33 @@ async fn a_failing_account_is_rested_and_probed() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn refused_credentials_are_known_until_the_provider_takes_them() {
+    let world = World::new(&[1]);
+    let turns = [
+        (refuse(O::AuthFailure), true),
+        // Says nothing about the credentials.
+        (Turn::Fail(Point::Connect, Trouble::Disconnect), true),
+        (refuse(O::PermanentRejection), false),
+        (refuse(O::AuthFailure), true),
+        (Turn::Accept, false),
+    ];
+    world.start();
+    for (turn, is_refused) in turns {
+        world.providers.usually(account(1), turn.clone());
+        let before = world.providers.started().len();
+        world.send(TRANSACTIONAL, &[ANN]).await;
+        world
+            .until("an attempt", |world| {
+                world.providers.started().len() > before
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let expected = if is_refused { vec![account(1)] } else { vec![] };
+        assert_eq!(world.front.refused_accounts(), expected, "{turn:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn parallel_jobs_share_a_rotation_exactly_and_it_survives_a_restart() {
     let world = World::new(&[1, 2, 3]);
     let mut pool = fixture::pool(1, &[1, 2, 3]).unwrap();

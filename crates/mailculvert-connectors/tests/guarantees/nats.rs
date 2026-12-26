@@ -48,6 +48,7 @@ async fn what_nats_core_promises() {
     let application = server.client().await;
     once_per_idempotency_key(&connection, &application).await;
     answered_only_after_the_commit(&connection, &application).await;
+    a_message_that_is_too_large(&connection, &application).await;
     loss_is_counted_or_shown(&server, &connection, &application).await;
     assert_clean_logs();
 }
@@ -123,6 +124,36 @@ async fn answered_only_after_the_commit(connection: &Connection, application: &a
     request(keyed("bad", "bad")).await;
     let given_up = json!({ "status": "refused", "code": "internal" });
     assert_eq!(answer().await, given_up);
+    world.stop().await;
+}
+
+async fn a_message_that_is_too_large(connection: &Connection, application: &async_nats::Client) {
+    const SIZE: usize = 2 * 1024 * 1024;
+    let installation = Installation::create().await;
+    let world = installation.start(connection, Mood::Normal).await;
+    running(&world).await;
+    let inbox = application.new_inbox();
+    let mut answers = application.subscribe(inbox.clone()).await.unwrap();
+    for (body, expected) in [
+        (
+            "A".repeat(SIZE),
+            json!({ "status": "refused", "code": "message_too_large" }),
+        ),
+        (keyed("a", "small"), json!({ "status": "accepted" })),
+    ] {
+        let sent = application.publish_with_reply(SUBJECT, inbox.clone(), body.into());
+        sent.await.unwrap();
+        let answer = timeout(Duration::from_secs(20), answers.next()).await;
+        let answer = answer.unwrap().unwrap();
+        let answer: Value = serde_json::from_slice(&answer.payload).unwrap();
+        assert_eq!(answer, expected);
+    }
+    assert_eq!(installation.messages().await, 1);
+    assert_eq!(
+        world.journal.quarantined.lock().unwrap()[0].size,
+        SIZE as u64
+    );
+    assert_eq!(world.health().loss.unwrap().counted, 0);
     world.stop().await;
 }
 

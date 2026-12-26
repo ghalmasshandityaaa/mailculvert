@@ -34,3 +34,8 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 [[profile.default.overrides]]
 filter = 'package(mailculvert-store) and test(killed_at_every_step)'
 slow-timeout = { period = "120s", terminate-after = 5 }
+
+# Faults of disks and servers, and a build of the next version. Only at night.
+[[profile.default.overrides]]
+filter = 'package(mailculvert) and binary(faults)'
+slow-timeout = { period = "120s", terminate-after = 10 }

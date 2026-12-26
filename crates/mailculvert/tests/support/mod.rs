@@ -3,6 +3,8 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 #![allow(dead_code, reason = "each test file uses a part of it")]
 
+pub mod world;
+
 use std::{
     collections::HashMap,
     ffi::OsString,
@@ -70,6 +72,11 @@ pub async fn within<T>(
 /// Directories and settings that outlive one process, and everything that was logged.
 pub struct Installation {
     pub directory: PathBuf,
+    pub program: PathBuf,
+    /// A command that starts the program as its own process, such as in another mount namespace.
+    pub through: Vec<OsString>,
+    /// Where this process finds the directory of the program.
+    pub seen: PathBuf,
     settings: HashMap<String, OsString>,
     output: Arc<Mutex<String>>,
     /// While it is set, nobody reads the output of the processes.
@@ -91,6 +98,9 @@ impl Installation {
             .create(&directory)
             .unwrap();
         let mut this = Self {
+            program: env!("CARGO_BIN_EXE_mailculvert").into(),
+            through: Vec::new(),
+            seen: directory.clone(),
             settings: HashMap::new(),
             output: Arc::default(),
             stalled: Arc::default(),
@@ -138,6 +148,13 @@ impl Installation {
     /// Runs a command to its end.
     pub fn run(&self, arguments: &str) -> Output {
         self.command(arguments).output().unwrap()
+    }
+
+    /// Starts the gateway without waiting for anything.
+    pub fn launch(&self) -> Child {
+        let mut command = self.command("serve");
+        let command = command.stdout(Stdio::null()).stderr(Stdio::null());
+        command.spawn().unwrap()
     }
 
     /// Expects that the server refuses to start, and returns what it says about that.
@@ -212,7 +229,7 @@ impl Installation {
 
     /// The generated certificate, which a careful client pins.
     pub fn certificate(&self) -> CertificateDer<'static> {
-        let path = self.directory.join("data/tls/mailculvert.localhost.pem");
+        let path = self.seen.join("data/tls/mailculvert.localhost.pem");
         CertificateDer::from_pem_file(path).unwrap()
     }
 

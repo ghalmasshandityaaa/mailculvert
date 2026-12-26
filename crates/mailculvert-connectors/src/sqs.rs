@@ -115,6 +115,27 @@ pub(crate) fn client(source: &StoredSource, shared: &Shared) -> Outcome<Box<dyn 
     }))))
 }
 
+/// Codes for keys that are wrong, ended or withdrawn, or that do not permit the call.
+const NOT_PERMITTED: [&str; 10] = [
+    "AccessDenied",
+    "AccessDeniedException",
+    "ExpiredToken",
+    "ExpiredTokenException",
+    "InvalidAccessKeyId",
+    "InvalidClientTokenId",
+    "InvalidSecurity",
+    "MissingAuthenticationToken",
+    "SignatureDoesNotMatch",
+    "UnrecognizedClientException",
+];
+
+fn refused(what: &'static str, code: String) -> SourceError {
+    match NOT_PERMITTED.contains(&code.as_str()) {
+        true => SourceError::SignIn(what),
+        false => SourceError::Refused(what, code),
+    }
+}
+
 /// The receipt is for a delivery that has ended: its time is over, or somebody else has the message.
 fn is_over(error: &SourceError) -> bool {
     matches!(
@@ -213,7 +234,7 @@ impl Sqs {
         };
         let code = code.filter(is_name);
         let code = code.map_or_else(|| status.as_u16().to_string(), str::to_owned);
-        Err(SourceError::Refused(what, code))
+        Err(refused(what, code))
     }
 
     async fn attributes(&self) -> Outcome<BTreeMap<String, String>> {
@@ -537,7 +558,7 @@ impl Receipt for SqsReceipt {
             }
             match self.sqs.call::<Sent>("SendMessage", body, "").await {
                 Ok(sent) if !sent.id.is_empty() => {}
-                Ok(_) | Err(SourceError::Refused(..)) => return Ok(false),
+                Ok(_) | Err(SourceError::Refused(..) | SourceError::SignIn(_)) => return Ok(false),
                 Err(error) => return Err(error),
             }
             self.accept().await?;

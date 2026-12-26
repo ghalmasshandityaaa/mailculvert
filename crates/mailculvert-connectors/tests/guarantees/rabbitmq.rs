@@ -23,7 +23,8 @@ mod containers {
         ports::{BoxFuture, TestStatus},
         sources::{SourceKinds, SourceState, StoredSource},
     };
-    use mailculvert_domain::error::ErrorCode;
+    use mailculvert_domain::{error::ErrorCode, id::SourceId};
+    use mailculvert_testkit::fixture;
     use serde_json::json;
     use testcontainers::{
         ContainerAsync, GenericImage, ImageExt,
@@ -253,6 +254,7 @@ default_pass = canary-broker-password
         weak_connections(&source).await;
         envelope_in_a_header(&source).await;
         refused_messages(&source).await;
+        the_prefetch_follows_the_number_of_sources(&source).await;
         without_a_dead_letter_queue(&source).await;
         a_missing_dead_letter_queue(&source).await;
         an_outage_uses_up_no_deliveries(&source).await;
@@ -267,6 +269,10 @@ default_pass = canary-broker-password
         let mut wrong_password = good.clone();
         wrong_password.password = Some(format!("{CANARY}-wrong"));
         let world = installation.start(&wrong_password, Mood::Normal).await;
+        until("the refusal is known", async || {
+            world.health().credentials_refused
+        })
+        .await;
         until("the source fails", async || {
             world.state() == Some(SourceState::Failing)
         })
@@ -368,6 +374,53 @@ default_pass = canary-broker-password
         assert_eq!(body, b"canary, not JSON");
         assert_eq!(*properties.content_type(), Some("text/plain".into()));
         assert_eq!(installation.messages().await, 0);
+    }
+
+    /// On the same connection, and without losing what the broker has sent already.
+    async fn the_prefetch_follows_the_number_of_sources(source: &RabbitMq) {
+        let installation = Installation::create().await;
+        source.clear(&installation).await;
+        let mood = Mood::Slow(Duration::from_millis(20));
+        let world = installation.start(&source.connection(), mood).await;
+        // For the gateway of the tests, of the 50 in the settings.
+        let prefetch_is = async |wanted: &str| {
+            let what = format!("a prefetch of {wanted}");
+            until(&what, async || {
+                let columns = ["list_consumers", "prefetch_count", "--no-table-headers"];
+                source.control(&columns).await.trim() == wanted
+            })
+            .await;
+        };
+        let connections = async || {
+            let list = source.control(&["list_connections", "pid"]).await;
+            list.lines().map(str::to_owned).collect::<Vec<_>>()
+        };
+        prefetch_is("16").await;
+        let before = connections().await;
+        source.publish(&messages("m", 200)).await;
+        let others = (8..11).map(|n| {
+            let mut other = source
+                .connection()
+                .with("host", json!("nowhere.invalid"))
+                .record();
+            other.id = SourceId::new(fixture::START, [n; 10]);
+            other
+        });
+        world.inputs.set.lock().unwrap().sources.extend(others);
+        world.instances[0].refresh();
+        prefetch_is("4").await;
+        world.inputs.set.lock().unwrap().sources.truncate(1);
+        world.instances[0].refresh();
+        prefetch_is("16").await;
+        until("all are stored", async || {
+            installation.messages().await == 200
+        })
+        .await;
+        until("the queue is empty", async || source.left().await == 0).await;
+        installation.assert_consistent(200).await;
+        assert_eq!(connections().await, before);
+        assert_eq!(world.health().duplicates, 0);
+        world.stop().await;
     }
 
     async fn without_a_dead_letter_queue(source: &RabbitMq) {
