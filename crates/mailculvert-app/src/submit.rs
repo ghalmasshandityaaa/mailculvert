@@ -9,9 +9,10 @@ use mailculvert_domain::{
     id::{JobId, MessageId, PayloadId, RecipientId, RequestId, SmtpSessionId, SubmissionId},
     rules::SenderPattern,
     submission::{
-        self, BodyRef, Content, ContractVersion, DeliveryMode, EmailAddress, EnvelopeSender,
-        HeaderMailbox, HeaderText, Headers, IdempotencyKey, MessageClass, Origin, RawContent,
-        Recipients, StructuredBody, StructuredContent, Submission, SubmissionParts, TenantScope,
+        self, Attachment, Attachments, BodyRef, Content, ContentId, ContractVersion, DeliveryMode,
+        EmailAddress, EnvelopeSender, FileName, HeaderMailbox, HeaderText, Headers, IdempotencyKey,
+        MediaType, MessageClass, Origin, RawContent, Recipients, StructuredBody, StructuredContent,
+        Submission, SubmissionParts, TenantScope,
     },
     time::Timestamp,
 };
@@ -19,8 +20,9 @@ use serde::Serialize;
 use tokio::time::Instant;
 
 use crate::{
+    base64::Base64Text,
     dispatch::{Delivery, Dispatcher},
-    header::{self, Scan},
+    header::{self, Scan, WithoutOwn},
     ports::{
         AcceptRequest, Accepted, DispatchStore, PayloadStore, PayloadWriter, StoreError,
         SubmissionStore,
@@ -87,8 +89,12 @@ pub struct Envelope {
     pub client: Option<IpAddr>,
     pub sender: EnvelopeSender,
     pub recipients: Vec<EmailAddress>,
-    pub class: MessageClass,
+    /// As asked for outside of the message. A raw message can name one in its header instead.
+    pub class: Option<MessageClass>,
+    /// When nobody asks for one.
+    pub usual_class: MessageClass,
     pub send_at: Option<Timestamp>,
+    /// Like `class`.
     pub expires_at: Option<Timestamp>,
     pub idempotency_key: Option<IdempotencyKey>,
     /// Synchronous mode: deliver before answering, within this time.
@@ -107,6 +113,22 @@ pub struct Structured<'a> {
     pub subject: HeaderText,
     pub headers: Headers,
     pub body: Body<'a>,
+    pub attachments: Vec<File<'a>>,
+}
+
+/// An attachment on its way in.
+#[derive(Clone)]
+pub struct File<'a> {
+    pub name: FileName,
+    pub media_type: MediaType,
+    pub content_id: Option<ContentId>,
+    pub content: Base64Text<'a>,
+}
+
+impl std::fmt::Debug for File<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[file of {} bytes]", self.content.size())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -193,6 +215,10 @@ pub struct Draft<S, P: PayloadStore, A> {
     size: u64,
     max_size: u64,
     senders: Vec<SenderPattern>,
+    classes: BTreeSet<MessageClass>,
+    own_fields: WithoutOwn,
+    /// Of the header, kept for its memory.
+    kept: Vec<u8>,
     parts: Parts,
 }
 
@@ -235,9 +261,7 @@ where
         envelope: Envelope,
         trace: &[u8],
     ) -> Result<Draft<S, P, A>, SubmitError> {
-        let max_size = submitter.max_size;
-        let senders = submitter.senders.clone();
-        let parts = self.check(submitter, envelope)?;
+        let parts = self.check(&submitter, envelope)?;
         let mut writer = self.begin(&parts).await?;
         if !trace.is_empty() {
             writer.write(trace).await.map_err(DomainError::from)?;
@@ -247,8 +271,11 @@ where
             writer,
             body: digest::Context::new(&digest::SHA256),
             size: 0,
-            max_size,
-            senders,
+            max_size: submitter.max_size,
+            senders: submitter.senders,
+            classes: submitter.classes,
+            own_fields: WithoutOwn::default(),
+            kept: Vec::new(),
             parts,
         })
     }
@@ -259,7 +286,7 @@ where
     pub async fn submit_structured(
         self: &Arc<Self>,
         submitter: Submitter,
-        envelope: Envelope,
+        mut envelope: Envelope,
         message: Structured<'_>,
     ) -> Result<Submitted, SubmitError> {
         let Structured {
@@ -270,6 +297,7 @@ where
             subject,
             headers,
             body,
+            mut attachments,
         } = message;
         // JSON transports send as `from`, but accounts are chosen by the envelope sender.
         if !matches!(&envelope.sender, EnvelopeSender::Mailbox(sender) if *sender == from.address) {
@@ -293,10 +321,18 @@ where
         submitter.check_sender(&envelope.sender)?;
         let authors = header::author::of_mailbox(&from).map_err(|_| ErrorCode::ValidationFailed)?;
         check_authors(&submitter.senders, &authors)?;
-        if body.size() > submitter.max_size {
+        let is_shown = |file: &File<'_>| file.content_id.is_some();
+        if attachments.iter().any(is_shown) && matches!(body, Body::Text(_)) {
+            return Err(ErrorCode::ValidationFailed.into());
+        }
+        // As it goes over the wire, like the size of a raw message.
+        let files = attachments.iter();
+        let files: u64 = files.map(|f| render::encoded_len(f.content.size())).sum();
+        if body.size() + files > submitter.max_size {
             return Err(ErrorCode::MessageTooLarge.into());
         }
-        let parts = self.check(submitter, envelope)?;
+        envelope.class.get_or_insert(envelope.usual_class);
+        let parts = self.check(&submitter, envelope)?;
         let mut writer = self.begin(&parts).await?;
         let mut stored = Vec::with_capacity(2);
         for text in body.texts() {
@@ -317,7 +353,31 @@ where
             (Body::TextAndHtml { .. }, &[text, html]) => StructuredBody::TextAndHtml { text, html },
             _ => return Err(ErrorCode::Internal.into()),
         };
+        // In the order that `Attachments` gives them.
+        attachments.sort_by_key(|file| file.content_id.is_none());
+        let mut files = Vec::with_capacity(attachments.len());
+        let mut piece = Vec::new();
+        for file in attachments {
+            let mut hash = digest::Context::new(&digest::SHA256);
+            for decode in file.content.pieces() {
+                decode(&mut piece);
+                hash.update(&piece);
+                writer.write(&piece).await.map_err(DomainError::from)?;
+                tokio::task::consume_budget().await;
+            }
+            files.push(Attachment {
+                name: file.name,
+                media_type: file.media_type,
+                content_id: file.content_id,
+                body: BodyRef {
+                    sha256: sha256(hash)?,
+                    size: file.content.size(),
+                },
+            });
+        }
+        let attachments = Attachments::try_from(files).map_err(|_| ErrorCode::ValidationFailed)?;
         let content = StructuredContent {
+            authors: authors.try_into().map_err(|_| ErrorCode::Internal)?,
             from,
             reply_to,
             to,
@@ -325,17 +385,19 @@ where
             subject,
             headers,
             body,
+            attachments,
         };
         self.accept(parts, Content::Structured(Box::new(content)), writer, None)
             .await
     }
 
-    fn check(&self, submitter: Submitter, mut envelope: Envelope) -> Result<Parts, SubmitError> {
+    fn check(&self, submitter: &Submitter, mut envelope: Envelope) -> Result<Parts, SubmitError> {
         if self.stopping.is_cancelled() {
             return Err(ErrorCode::ShuttingDown.into());
         }
         submitter.check_sender(&envelope.sender)?;
-        if !submitter.classes.contains(&envelope.class) {
+        let is_forbidden = |class| !submitter.classes.contains(class);
+        if envelope.class.as_ref().is_some_and(is_forbidden) {
             return Err(ErrorCode::PermissionDenied.into());
         }
         if envelope.recipients.len() > submitter.max_recipients as usize {
@@ -353,7 +415,7 @@ where
         let received_at = self.clock.now();
         Ok(Parts {
             tenant: submitter.tenant,
-            origin: submitter.origin,
+            origin: submitter.origin.clone(),
             recipients,
             envelope,
             message: MessageId::new(received_at, self.random()),
@@ -392,13 +454,14 @@ where
         } else {
             DeliveryMode::Durable
         };
+        let class = envelope.class.unwrap_or(envelope.usual_class);
 
         let canonical = serde_json::to_vec(&Canonical {
             version: ContractVersion::V1,
             tenant,
             sender: &envelope.sender,
             recipients: recipients.as_slice().iter().map(|r| r.as_str()).collect(),
-            class: envelope.class,
+            class,
             mode,
             send_at: envelope.send_at,
             expires_at: envelope.expires_at,
@@ -417,7 +480,7 @@ where
             origin,
             sender: envelope.sender,
             recipients,
-            class: envelope.class,
+            class,
             mode,
             received_at,
             send_at,
@@ -518,7 +581,14 @@ where
             return Err(ErrorCode::MessageTooLarge.into());
         }
         self.body.update(chunk);
-        self.writer.write(chunk).await.map_err(DomainError::from)
+        self.kept.clear();
+        let body = self.own_fields.push(chunk, &mut self.kept);
+        for part in [&self.kept[..], body] {
+            if !part.is_empty() {
+                self.writer.write(part).await.map_err(DomainError::from)?;
+            }
+        }
+        Ok(())
     }
 
     /// Accepts the message. When this returns `Created`, the message is durable. `scan` is of the
@@ -526,8 +596,13 @@ where
     ///
     /// If the caller drops the future before the commit, no message exists. A body that was
     /// already moved to the spool is then an orphan, which the regular cleanup deletes.
-    pub async fn finish(self, scan: Scan) -> Result<Submitted, SubmitError> {
-        let (external_message_id, authors) = scan.into_parts();
+    pub async fn finish(mut self, scan: Scan) -> Result<Submitted, SubmitError> {
+        let Scan {
+            message_id: external_message_id,
+            authors,
+            class,
+            expires_at,
+        } = scan;
         check_authors(&self.senders, authors.as_slice())?;
         if self.size == 0 {
             return Err(ErrorCode::MessageMalformed.into());
@@ -536,6 +611,18 @@ where
             |id: &String| id.len() <= MAX_EXTERNAL_MESSAGE_ID && !id.chars().any(char::is_control);
         if !external_message_id.as_ref().is_none_or(is_valid) {
             return Err(ErrorCode::MessageMalformed.into());
+        }
+        let envelope = &mut self.parts.envelope;
+        envelope.class = envelope.class.or(class);
+        envelope.expires_at = envelope.expires_at.or(expires_at);
+        let class = envelope.class.unwrap_or(envelope.usual_class);
+        if !self.classes.contains(&class) {
+            return Err(ErrorCode::PermissionDenied.into());
+        }
+        let rest = self.own_fields.finish();
+        if !rest.is_empty() {
+            let written = self.writer.write(&rest).await;
+            written.map_err(DomainError::from)?;
         }
         let content = Content::RawMime(RawContent {
             body: BodyRef {

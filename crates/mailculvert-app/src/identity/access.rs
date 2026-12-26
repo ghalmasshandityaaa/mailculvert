@@ -43,6 +43,7 @@ rights! {
     CredentialManage
     ProjectManage
     SettingsManage
+    PersonalDataManage
     BackupManage
     KeyManage
     MessageReplay

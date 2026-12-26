@@ -128,7 +128,7 @@ pub async fn sign_in_with_passkey(
     let session = app
         .identity
         .sign_in_with_passkey(body.into(), cookie, &visit);
-    Ok(signed_in(StatusCode::OK, &session.await?, &arrival))
+    Ok(signed_in(&app, StatusCode::OK, &session.await?, &arrival))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -167,7 +167,7 @@ pub async fn complete_provider_sign_in(
         .directory
         .complete_provider_sign_in(back, session_cookie(&headers), &visit)
         .await?;
-    let response = signed_in(StatusCode::OK, &session, &arrival);
+    let response = signed_in(&app, StatusCode::OK, &session, &arrival);
     Ok(arrived(response, &arrival))
 }
 
@@ -197,7 +197,7 @@ pub async fn accept_invitation(
         .directory
         .accept_invitation(&token, body.display_name, password, &visit)
         .await?;
-    Ok(signed_in(StatusCode::CREATED, &session, &arrival))
+    Ok(signed_in(&app, StatusCode::CREATED, &session, &arrival))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -227,5 +227,5 @@ pub async fn recover_administrator(
         .directory
         .recover_administrator(&code, body.display_name, password, &visit)
         .await?;
-    Ok(signed_in(StatusCode::CREATED, &session, &arrival))
+    Ok(signed_in(&app, StatusCode::CREATED, &session, &arrival))
 }

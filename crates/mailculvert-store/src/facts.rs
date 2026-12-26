@@ -6,10 +6,13 @@ use std::{
 };
 
 use mailculvert_alerts::{
-    About, AccountFact, CredentialFact, DeadLetterFact, QueueFact, QuotaFact, Snapshot, Subject,
-    UnknownFact,
+    About, AccountFact, BudgetFact, CredentialFact, DeadLetterFact, QueueFact, QuotaFact, Snapshot,
+    Subject, UnknownFact,
 };
-use mailculvert_app::{operate::LimitStore as _, ports::StoreError};
+use mailculvert_app::{
+    operate::{BudgetStore as _, BudgetUse, LimitStore as _},
+    ports::StoreError,
+};
 use mailculvert_domain::{
     id::{AccountId, LimitId, ProjectId, QuotaGroupId, WorkspaceId},
     permission::{Resource, Scope},
@@ -234,7 +237,17 @@ async fn load_credentials(tx: &mut Tx) -> Result<Vec<CredentialFact>, Fault> {
 impl Store {
     pub async fn alert_facts(&self, now: Timestamp) -> Result<AlertFacts, StoreError> {
         let quotas = self.alert_limits(now).await?;
-        Ok(self.load_facts(quotas, now).await?)
+        let mut budgets = Vec::new();
+        loop {
+            let after = budgets.last().map(|b: &BudgetUse| b.record.limit.id());
+            let page = self.budgets(&[Scope::Instance], after, PAGE, now).await?;
+            let is_last = page.len() < PAGE as usize;
+            budgets.extend(page);
+            if is_last {
+                break;
+            }
+        }
+        Ok(self.load_facts(quotas, budgets, now).await?)
     }
 
     /// Limits that are enforced: owner, scope, unit, cap, what is left and when it runs out.
@@ -261,6 +274,7 @@ impl Store {
     async fn load_facts(
         &self,
         limits: Vec<mailculvert_app::operate::LimitUse>,
+        budgets: Vec<BudgetUse>,
         now: Timestamp,
     ) -> Result<AlertFacts, Fault> {
         let mut tx = self.db.read().await?;
@@ -286,6 +300,24 @@ impl Store {
             }
         });
         let quotas = quotas.collect();
+        let budgets = budgets.into_iter().map(|budget| {
+            let limit = &budget.record.limit;
+            let (name, _) = owner(limit.owner(), &names, &accounts);
+            let currency = limit.terms().map(|terms| terms.currency.to_string());
+            BudgetFact {
+                about: About {
+                    subject: Subject::Budget(limit.id()),
+                    scope: budget.record.scope,
+                    // Who only uses a shared account does not see what it costs.
+                    shared_with: Vec::new(),
+                    // Without the amount, which not everybody in the scope may see.
+                    name: format!("{name}, {} a month", currency.unwrap_or_default()),
+                },
+                spent: budget.usage.consumed,
+                budget: limit.cap(),
+            }
+        });
+        let budgets = budgets.collect();
         let sending_accounts = accounts
             .iter()
             .filter(|account| account.state.takes_new_mail());
@@ -339,6 +371,7 @@ impl Store {
                 unknown_outcomes: Some(unknown),
                 dead_letters: Some(dead),
                 credentials: Some(credentials),
+                budgets: Some(budgets),
                 ..Snapshot::default()
             },
         })

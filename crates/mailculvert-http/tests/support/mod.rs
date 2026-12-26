@@ -22,19 +22,24 @@ use mailculvert_app::{
         RecipientDetail, TimelineEvent,
     },
     backup::Backups,
+    certificate::{CertificatePlan, CertificateSource, Certificates, Certified, ServedCertificate},
+    configuration::ConfigurationControl,
     dispatch::{Config as Dispatching, Dispatcher},
     identity::{Actor, AuditEntry, Directory, Identity},
     insight::LogBuffer,
     keys::Keys,
     operate::{
-        LimitRecord, LimitStore as _, NewPolicy, NewSuppressions, Operations, PolicyStore as _,
-        Reason, SuppressionStore as _,
+        BudgetRecord, BudgetStore as _, LimitRecord, LimitStore as _, NewPolicy, NewSuppressions,
+        Operations, PolicyStore as _, Reason, SuppressionStore as _,
     },
+    outcomes::{Destination, OutcomeStore as _, OutcomeTarget, Outcomes, TargetHealth},
+    personal_data::PersonalData,
     ports::{
         AcceptRequest, Accepted, BoxFuture, Clock, CommitPoint, OutboundMessage, SealedPayload,
         SendReport, SubmissionStore, TestStatus, TestStep, Transport, TransportKind,
     },
     runtime::{Manifest, Providers, Trial},
+    settings::{SettingsControl, Startup, StartupChange, StartupSetting, StartupSource},
     storage::{Address, StorageControl},
     tenancy::Tenancy,
 };
@@ -42,8 +47,9 @@ use mailculvert_crypto::{Keyring, NoEncryptedData, Secret, TokenKind};
 use mailculvert_domain::{
     error::DomainError,
     id::*,
-    permission::{BuiltinRole, Scope, ScopeColumns},
-    quota::{Limit, LimitOwner, Period, Provider, Purpose, Unit},
+    outcome::OutcomeEvent,
+    permission::{BuiltinRole, Principal, Scope, ScopeColumns},
+    quota::{Budget, Limit, LimitOwner, Period, Provider, Purpose, Unit},
     routing::{AccountKind, PolicyDocument},
     rules::Name,
     state::*,
@@ -158,6 +164,8 @@ pub struct Site {
     pub logs: Arc<LogBuffer>,
     /// Whether REST is an input.
     pub rest: Arc<AtomicBool>,
+    pub told: Arc<inputs::Told>,
+    pub outcomes: Arc<Outcomes>,
     pub stopping: CancellationToken,
     pub server: tokio::task::JoinHandle<()>,
 }
@@ -190,7 +198,7 @@ pub async fn site_with(change: impl FnOnce(&mut Config), intake: Option<Arc<dyn 
             hostname: "mx.example.com".parse().unwrap(),
             instance: InstanceId::new(fixture::START, [1; 10]),
             lease: Duration::from_secs(60),
-            workers: 4,
+            settings: fixture::settings(4),
             poll: Duration::from_secs(1),
         },
     );
@@ -244,7 +252,7 @@ pub async fn site_with(change: impl FnOnce(&mut Config), intake: Option<Arc<dyn 
             lease: Duration::from_secs(30),
             refresh: Duration::from_secs(300),
             drain: Duration::from_secs(5),
-            largest_body: 1 << 20,
+            settings: Default::default(),
         },
     );
     let place = BackupPlace {
@@ -262,11 +270,13 @@ pub async fn site_with(change: impl FnOnce(&mut Config), intake: Option<Arc<dyn 
     let directory_of_site = folder.0.clone();
     let metrics = insight::metrics(&store, directory_of_site, clock.clone(), stopping.clone());
     let inputs = inputs::inputs(&store, clock.clone());
+    let (told, outcomes) = (inputs.told.clone(), inputs.outcomes.clone());
     let rest = inputs.rest.clone();
     let services = Services {
         sources: inputs.sources,
         webhooks: inputs.webhooks,
         alerts: inputs.alerts,
+        outcomes: inputs.outcomes,
         rest: inputs.rest,
         insights: insight::insights(&store, logs.clone(), changes.clone()),
         metrics: metrics.await,
@@ -295,20 +305,50 @@ pub async fn site_with(change: impl FnOnce(&mut Config), intake: Option<Arc<dyn 
         credentials: CredentialAccess::new(Arc::new(admin.clone()), keyring.clone(), clock.clone()),
         storage: StorageControl::new(Arc::new(mover), Arc::new(SeededEntropy::new(8))),
         backups: Backups::new(Arc::new(keeper), Arc::new(SeededEntropy::new(9))),
+        certificates: Certificates::new(
+            Arc::new(store.clone()),
+            Arc::new(Showing),
+            Arc::new(SeededEntropy::new(12)),
+            true,
+        ),
         keys: Keys::new(
             keyring.clone(),
             Arc::new(rotation),
             Arc::new(SeededEntropy::new(10)),
         ),
+        settings: SettingsControl::new(
+            Arc::new(store.clone()),
+            startup(),
+            Arc::new(SeededEntropy::new(13)),
+        ),
+        configuration: ConfigurationControl::new(
+            Arc::new(store.clone()),
+            dispatcher.clone(),
+            Arc::new(SeededEntropy::new(14)),
+        ),
+        personal_data: PersonalData::new(Arc::new(store.clone()), Arc::new(SeededEntropy::new(15))),
         intake: intake.unwrap_or_else(|| Arc::new(dispatcher)),
         clock: clock.clone(),
         entropy: Arc::new(SeededEntropy::new(5)),
     };
+    let plan = CertificatePlan {
+        directory: "https://ca.example.com/dir".to_owned(),
+        names: vec!["mx.example.com".to_owned()],
+    };
+    let adopted = store.adopt_certificate_plan(&plan, fixture::START);
+    adopted.await.unwrap();
     let router = router(config.clone(), services, stopping.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let grace = Duration::from_secs(2);
-    let server = tokio::spawn(serve(listener, router, config, stopping.clone(), grace));
+    let server = tokio::spawn(serve(
+        listener,
+        None,
+        router,
+        config,
+        stopping.clone(),
+        grace,
+    ));
     Site {
         store,
         db,
@@ -326,8 +366,59 @@ pub async fn site_with(change: impl FnOnce(&mut Config), intake: Option<Arc<dyn 
         changes,
         logs,
         rest,
+        told,
+        outcomes,
         stopping,
         server,
+    }
+}
+
+/// What the gateway claims to be started with.
+fn startup() -> Startup {
+    let setting = |key, value: Option<&str>, source, change| StartupSetting {
+        key,
+        value: value.map(str::to_owned),
+        source,
+        change,
+    };
+    let listen = StartupChange::RestartAndPorts;
+    Startup {
+        settings: vec![
+            setting(
+                "http_listen",
+                Some("0.0.0.0:8080"),
+                StartupSource::Default,
+                listen,
+            ),
+            setting(
+                "workers",
+                Some("4"),
+                StartupSource::Variable,
+                StartupChange::Restart,
+            ),
+            setting(
+                "backup_dir",
+                None,
+                StartupSource::Default,
+                StartupChange::Restart,
+            ),
+        ],
+        workers: Some(4),
+        disk_reserve_mb: None,
+    }
+}
+
+/// The certificate that the gateway claims to use.
+struct Showing;
+
+impl Certified for Showing {
+    fn served(&self) -> ServedCertificate {
+        ServedCertificate {
+            source: CertificateSource::Generated,
+            names: vec!["localhost".to_owned()],
+            issued_at: Some(fixture::START),
+            expires_at: Some(fixture::START.plus(Duration::from_secs(90 * 86_400))),
+        }
     }
 }
 
@@ -490,6 +581,14 @@ pub fn policy_id(n: u8) -> PolicyId {
 
 pub fn limit_id(n: u8) -> LimitId {
     LimitId::new(fixture::START, [n; 10])
+}
+
+pub fn budget_id(n: u8) -> LimitId {
+    LimitId::new(fixture::START, [100 + n; 10])
+}
+
+pub fn target_id(n: u8) -> OutcomeTargetId {
+    OutcomeTargetId::new(fixture::START, [n; 10])
 }
 
 pub fn suppression_id(n: u8) -> SuppressionId {
@@ -703,6 +802,11 @@ impl Site {
         self.api_key(n, n, |_| {});
     }
 
+    /// Where its database file is.
+    pub fn directory_path(&self) -> &std::path::Path {
+        &self._folder.0
+    }
+
     /// Runs one statement on the store of the operators.
     pub async fn sql(&self, sql: &'static str, arguments: &[Arg<'_>]) {
         let mut tx = self.db.begin().await.unwrap();
@@ -884,9 +988,28 @@ impl Site {
             limit: Limit::new(limit_id(n), owner, Unit::Messages, 10, Period::Hour).unwrap(),
             purpose: Purpose::Cap,
             scope: project(n),
+            follows_provider: false,
             version: 1,
         };
         self.store.create_limit(limit, audit()).await.unwrap();
+        let month = Period::Month {
+            zone: "UTC".parse().unwrap(),
+            day: 1.try_into().unwrap(),
+            at: "00:00".parse().unwrap(),
+        };
+        let terms = Budget {
+            currency: "USD".parse().unwrap(),
+            stops: Vec::new(),
+        };
+        let owner = LimitOwner::Project(tenant.project);
+        let budget = BudgetRecord {
+            limit: Limit::budget(budget_id(n), owner, 10, month, terms).unwrap(),
+            scope: project(n),
+            counted_from: fixture::START,
+            version: 1,
+        };
+        let created = self.store.create_budget(budget, 0, fixture::START, audit());
+        created.await.unwrap();
         let suppressions = NewSuppressions {
             workspace: tenant.workspace,
             project: Some(tenant.project),
@@ -900,6 +1023,23 @@ impl Site {
         };
         let added = self.store.add_suppressions(suppressions, audit());
         added.await.unwrap();
+        let target = OutcomeTarget {
+            id: target_id(n),
+            tenant,
+            destination: Destination::Mail {
+                from: "app@example.com".parse().unwrap(),
+                to: format!("{canary}@example.com").parse().unwrap(),
+            },
+            events: [OutcomeEvent::Failed].into(),
+            enabled: true,
+            shows_addresses: false,
+            set_up_by: Principal::User(member_id(n)),
+            verified_at: None,
+            version: 1,
+            health: TargetHealth::default(),
+        };
+        let created = self.store.create_target(target, fixture::START, audit());
+        created.await.unwrap();
     }
 
     async fn waiting(&self, n: u8, message: MessageId, parent: Option<MessageId>) {

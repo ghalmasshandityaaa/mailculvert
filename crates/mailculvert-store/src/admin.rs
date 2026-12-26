@@ -389,6 +389,13 @@ impl Store {
     }
 
     async fn insert_account(&self, new: &NewAccount, audit: &AuditEntry) -> Result<(), Fault> {
+        audited!(self, std::slice::from_ref(audit), |tx| {
+            End::Commit(self.add_account(tx, new).await?)
+        })
+    }
+
+    /// Also for an import, which does more in the same transaction.
+    pub(crate) async fn add_account(&self, tx: &mut Tx, new: &NewAccount) -> Result<(), Fault> {
         let secrets = new.secrets.iter();
         let secrets: BTreeMap<&str, &str> = secrets
             .map(|(name, value)| (*name, value.expose().as_str()))
@@ -397,13 +404,12 @@ impl Store {
         let events_path = self.new_event_path(&new.id, new.workspace)?;
         let names: Vec<&str> = secrets.into_keys().collect();
         let (names, settings) = (json(&names)?, json(&new.settings)?);
-        audited!(self, std::slice::from_ref(audit), |tx| {
-            if let Some(workspace) = new.workspace {
-                let known = "SELECT id FROM workspaces WHERE id = ?";
-                let known = tx.row(known, &args![workspace]).await?;
-                known.ok_or(Fault::NotFound)?;
-            }
-            tx.execute(
+        if let Some(workspace) = new.workspace {
+            let known = "SELECT id FROM workspaces WHERE id = ?";
+            let known = tx.row(known, &args![workspace]).await?;
+            known.ok_or(Fault::NotFound)?;
+        }
+        tx.execute(
                 "INSERT INTO accounts (id, workspace_id, provider, kind, name, state, settings, secret_enc,
                    secret_names, max_concurrency, version, created_at, events_path_enc)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
@@ -423,9 +429,8 @@ impl Store {
                 ],
             )
             .await?;
-            add_senders(tx, new.id, &new.senders, &[]).await?;
-            End::Commit(())
-        })
+        add_senders(tx, new.id, &new.senders, &[]).await?;
+        Ok(())
     }
 
     async fn apply_state(

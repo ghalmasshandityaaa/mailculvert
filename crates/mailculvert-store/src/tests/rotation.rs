@@ -100,6 +100,8 @@ async fn furnish_insight(site: &Site) {
     let saved = site.store.save_filter(user, new, entry("test.save"));
     saved.await.unwrap();
     let id = DatabaseId::new(&super::support::SystemEntropy);
+    super::certificates::furnish(site).await;
+    super::outcomes::furnish(site).await;
     let place = Address::Sqlite;
     let kept = site
         .store
@@ -118,6 +120,8 @@ async fn insight_opens(site: &Site) {
     let row = &site.rows("SELECT id FROM metrics_databases", &[]).await[0];
     let place = store.metrics_place(row.parse("id").unwrap()).await.unwrap();
     assert!(matches!(place, Some(Address::Sqlite)));
+    super::certificates::opens(site).await;
+    super::outcomes::opens(site).await;
 }
 
 /// Reads everything through the ports, as the gateway does.

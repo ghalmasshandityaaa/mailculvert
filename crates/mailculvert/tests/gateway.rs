@@ -440,3 +440,66 @@ async fn a_reader_that_stalls_costs_log_events_and_nothing_else() {
     .await;
     assert!(gateway.terminate().await.0.success());
 }
+
+/// A change in the dashboard counts in a gateway that runs, and survives a restart. A start-up key goes before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_count_without_a_restart() {
+    let mut installation = Installation::new("live-settings");
+    installation.set("DISK_RESERVE_MB", "7");
+    let gateway = installation.start().await;
+    let code = installation.run("setup-code").stdout;
+    let code = String::from_utf8(code).unwrap().trim().to_owned();
+    let mut api = Api::new(&gateway, None);
+    let admin =
+        json!({ "code": code, "email": ADMIN, "display_name": "Ann", "password": PASSWORD });
+    api.post("/api/v1/setup/admin", admin, 201).await;
+    let path = "/api/v1/settings";
+    let before = api.get(path).await;
+    assert_eq!(before["version"], 0);
+    assert_eq!(before["pinned"][0]["path"], "delivery.disk_reserve_mb");
+    let startup = api.get("/api/v1/settings/startup").await;
+    let startup = startup["items"].as_array().unwrap();
+    let reserve = startup.iter().find(|s| s["key"] == "disk_reserve_mb");
+    let reserve = reserve.unwrap();
+    assert_eq!(
+        (&reserve["value"], &reserve["source"]),
+        (&json!("7"), &json!("variable"))
+    );
+
+    let certificate = installation.certificate();
+    let mut old = Smtp::start_tls(gateway.smtp, &certificate).await.unwrap();
+    let session = api.session.clone().unwrap();
+    let changes = json!({ "delivery": { "max_message_bytes": 70_000 }, "dashboard": { "time_zone": "Asia/Jakarta" } });
+    let changed = api
+        .client
+        .patch(format!("{}{path}", api.base))
+        .header("origin", &api.base)
+        .header("cookie", &session.cookie)
+        .header("x-csrf-token", &session.csrf)
+        .header("if-match", "\"0\"")
+        .json(&json!({ "changes": changes, "reason": "smaller" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(changed.status(), 200);
+    eventually("a new session with the new size", async || {
+        let mut smtp = Smtp::start_tls(gateway.smtp, &certificate).await.ok()?;
+        let offer = smtp.ask("EHLO client.example").await.ok()?;
+        offer.contains("SIZE 70000").then_some(())
+    })
+    .await;
+    // One that was open keeps what it was told.
+    let offer = old.ask("EHLO client.example").await.unwrap();
+    assert!(!offer.contains("SIZE 70000"), "{offer}");
+    assert_eq!(
+        api.get("/api/v1/session").await["time_zone"],
+        "Asia/Jakarta"
+    );
+
+    gateway.terminate().await;
+    let gateway = installation.start().await;
+    let mut smtp = Smtp::start_tls(gateway.smtp, &certificate).await.unwrap();
+    let offer = smtp.ask("EHLO client.example").await.unwrap();
+    assert!(offer.contains("SIZE 70000"), "{offer}");
+    installation.assert_no_secret_was_logged();
+}

@@ -5,6 +5,7 @@
 mod email;
 mod fields;
 pub(crate) mod http;
+mod outcome;
 
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 

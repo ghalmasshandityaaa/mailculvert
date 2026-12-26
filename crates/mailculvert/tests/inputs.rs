@@ -22,7 +22,8 @@ use axum::{Router, body::Bytes, extract::State, http::HeaderMap, routing::post};
 use reqwest::{Client, Method};
 use serde_json::{Value, json};
 use support::{
-    Api, Installation, Login, Mailpit, RECIPIENT, SENDER, Smtp, eventually, message, set_up, within,
+    Api, Installation, Login, Mailpit, RECIPIENT, SENDER, Smtp, eventually, free_port, message,
+    set_up, within,
 };
 use testcontainers::{
     ContainerAsync, GenericImage, ImageExt,
@@ -38,12 +39,6 @@ const CONTACT: &str = "canary-contact@example.org";
 const INPUTS: &str = "/api/v1/inputs";
 const ALERTS: &str = "/api/v1/alerts";
 const QUEUE: &str = "mail";
-
-/// Free now. Something else could take it, which is rare enough for a test.
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
 
 // The broker, through its management API ---------------------------------------------------------
 

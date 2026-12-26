@@ -24,7 +24,7 @@ use crate::{
     App,
     edge::{Arrival, Link, is_health, overloaded},
     extract::{MAX_JSON, read_unproven},
-    places::{Arriving, Hold},
+    places::{Arriving, Hold, Place},
     problem::Failure,
 };
 
@@ -109,6 +109,7 @@ pub async fn guard(
     let hold = app.verified.enter_fairly(caller, PATIENCE).await;
     let hold = hold.ok_or_else(overloaded)?;
     let connection = Link::hold(&parts.extensions);
+    parts.extensions.insert(Memory(Arc::clone(hold.place())));
     let body = Arriving::watch(body, hold.place());
     let response = tokio::select! {
         biased;
@@ -298,6 +299,18 @@ impl<S: Sync> FromRequestParts<S> for Key {
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Failure> {
         left(parts).map(Self)
+    }
+}
+
+/// Where a handler counts what it keeps of a large body.
+#[derive(Clone)]
+pub struct Memory(pub Arc<Place<Principal>>);
+
+impl<S: Sync> FromRequestParts<S> for Memory {
+    type Rejection = Failure;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Failure> {
+        left(parts)
     }
 }
 

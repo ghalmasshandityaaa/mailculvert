@@ -28,7 +28,7 @@ pub struct Places<K> {
     total: usize,
     share: usize,
     /// Bytes for each key. All together have twice that.
-    memory: u64,
+    memory: Box<dyn Fn() -> u64 + Send + Sync>,
     state: Mutex<State<K>>,
     /// Told whenever something was given back or can be pushed out.
     changed: Notify,
@@ -102,7 +102,7 @@ impl<K: Ord + Clone> Places<K> {
         Self {
             total,
             share,
-            memory: u64::MAX / 2,
+            memory: Box::new(|| u64::MAX / 2),
             state: Mutex::new(State {
                 next: 0,
                 taken: BTreeMap::new(),
@@ -112,9 +112,10 @@ impl<K: Ord + Clone> Places<K> {
         }
     }
 
-    pub fn with_memory(self, for_each_key: u64) -> Self {
+    /// The memory for each key is asked for each time, because it can change.
+    pub fn with_memory(self, for_each_key: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
         Self {
-            memory: for_each_key,
+            memory: Box::new(for_each_key),
             ..self
         }
     }
@@ -290,10 +291,11 @@ impl<K: Ord + Clone> Place<K> {
         };
         let key = place.key.clone();
         let own = state.sum(&key, |place| place.bytes).saturating_add(bytes);
-        if own > self.places.memory {
+        let memory = (self.places.memory)();
+        if own > memory {
             return Some(false);
         }
-        while state.taken.values().map(|p| p.bytes).sum::<u64>() + bytes > self.places.memory * 2 {
+        while state.taken.values().map(|p| p.bytes).sum::<u64>() + bytes > memory * 2 {
             let is_earlier = |id, place: &Taken<K>| {
                 (id < self.id && place.key != key && place.bytes > 0).then_some(())
             };
@@ -424,7 +426,7 @@ mod tests {
 
     #[test]
     fn memory_is_counted_in_bytes_and_shared_by_key() {
-        let places = Arc::new(Places::new(10, 10).with_memory(100));
+        let places = Arc::new(Places::new(10, 10).with_memory(|| 100));
         let first = places.enter(1).unwrap();
         for _ in 0..100 {
             assert_eq!(first.try_charge(1), Some(true), "it costs what it is");
@@ -445,7 +447,7 @@ mod tests {
 
     #[tokio::test]
     async fn two_keys_cannot_keep_the_memory_from_a_third() {
-        let places = Arc::new(Places::new(10, 10).with_memory(100));
+        let places = Arc::new(Places::new(10, 10).with_memory(|| 100));
         let stalled = [places.enter(1).unwrap(), places.enter(2).unwrap()];
         for place in &stalled {
             assert_eq!(place.try_charge(70), Some(true));

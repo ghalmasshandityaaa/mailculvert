@@ -308,6 +308,7 @@ pub async fn send_test(
         subject: subject.map_err(|_| ErrorCode::Internal)?,
         headers: Headers::default(),
         body: Body::Text(TEST_TEXT),
+        attachments: Vec::new(),
     };
     submit_structured(&app, submitter, envelope, message).await
 }

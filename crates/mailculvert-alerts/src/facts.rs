@@ -23,12 +23,14 @@ pub enum Subject {
     Environment(TenantScope),
     Source(SourceId),
     Credential(CredentialId),
-    Budget(Scope),
+    Budget(LimitId),
     Disk,
     Storage,
     AuditChain,
     Metrics,
     Backup,
+    /// Of the TLS listeners.
+    Certificate,
 }
 
 impl Subject {
@@ -45,7 +47,8 @@ impl Subject {
             | Self::Storage
             | Self::AuditChain
             | Self::Metrics
-            | Self::Backup => Permission::MetricsRead,
+            | Self::Backup
+            | Self::Certificate => Permission::MetricsRead,
         }
     }
 }
@@ -172,7 +175,8 @@ pub struct DiskFact {
     pub reserve_bytes: u64,
 }
 
-/// A credential of the gateway or a client that ends by itself, or that a provider refused.
+/// A credential of a client or the certificate of the gateway, which end by themselves, or something that a
+/// provider refused.
 #[derive(Clone, Debug)]
 pub struct CredentialFact {
     pub about: About,

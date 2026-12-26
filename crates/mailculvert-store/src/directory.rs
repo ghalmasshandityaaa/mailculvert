@@ -143,6 +143,26 @@ pub(crate) async fn grants_of(
     rows.iter().map(grant_record).collect()
 }
 
+/// Whether an active principal holds the permission there now.
+pub(crate) async fn holds(
+    tx: &mut Tx,
+    principal: Principal,
+    permission: Permission,
+    scope: Scope,
+    now: Timestamp,
+) -> Result<bool, Fault> {
+    let held = async {
+        Authority::load(tx, principal, now)
+            .await?
+            .holds(permission, scope)
+    };
+    match held.await {
+        Ok(()) => Ok(true),
+        Err(Fault::Denied(_)) => Ok(false),
+        Err(fault) => Err(fault),
+    }
+}
+
 /// Grants of several principals of one kind inside the scopes.
 pub(crate) async fn grants_within(
     tx: &mut Tx,

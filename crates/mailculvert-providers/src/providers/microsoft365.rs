@@ -29,7 +29,10 @@ use mailculvert_app::{
     ports::{OutboundMessage, Reply, TransportKind},
     runtime::Manifest,
 };
-use mailculvert_domain::{routing::Feature, submission::EmailAddress};
+use mailculvert_domain::{
+    routing::{Feature, HiddenRecipients},
+    submission::EmailAddress,
+};
 use mailculvert_smtp::client::Security;
 use url::Url;
 use zeroize::Zeroizing;
@@ -67,6 +70,9 @@ fn manifest(transport: TransportKind) -> Option<Manifest> {
         max_recipients: NonZeroU32::new(500),
         ..cautious()
     };
+    if transport == TransportKind::Http {
+        manifest.hidden = HiddenRecipients::Refused;
+    }
     manifest.features.remove(&Feature::NullSender);
     Some(manifest)
 }

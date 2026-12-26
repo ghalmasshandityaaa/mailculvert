@@ -25,7 +25,7 @@ async fn main() {
     let config = SpoolConfig {
         directory: base.join("spool"),
         placement: Placement::default(),
-        reserve_bytes: 1 << 30,
+        settings: Default::default(),
     };
     let spool = Spool::open(
         config,

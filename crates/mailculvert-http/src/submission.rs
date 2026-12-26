@@ -1,6 +1,6 @@
 //! REST submission. Everything goes through the one submit facade, like SMTP.
 
-use std::{sync::Arc, time::Duration};
+use std::{borrow::Cow, sync::Arc, time::Duration};
 
 use axum::{
     extract::{Request, State},
@@ -8,12 +8,13 @@ use axum::{
 };
 use mailculvert_app::{
     admin::{Credential, Subject},
+    base64::Base64Text,
     dispatch::{Delivery, Dispatcher, Verdict},
     header::Scan,
     identity::{FieldError, right},
     ports::{BoxFuture, DispatchStore, PayloadStore, SubmissionStore},
     runtime::Providers,
-    submit::{Body, Draft, Envelope, Structured, SubmitError, Submitted, Submitter},
+    submit::{Body, Draft, Envelope, File, Structured, SubmitError, Submitted, Submitter},
 };
 use mailculvert_domain::{
     error::{DomainError, ErrorCode},
@@ -21,25 +22,33 @@ use mailculvert_domain::{
     permission::Scope,
     state::RecipientState,
     submission::{
-        DeliveryMode, EmailAddress, EnvelopeSender, Header, HeaderMailbox, HeaderText, Headers,
-        IdempotencyKey, MessageClass,
+        Attachments, DeliveryMode, EmailAddress, EnvelopeSender, Header, HeaderMailbox, HeaderText,
+        Headers, IdempotencyKey, MessageClass,
     },
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::{
-    App,
-    access::Key,
+    App, Config,
+    access::{Key, Memory},
     edge::Arrival,
-    extract::{Id, Query, announces_more_than, has_type, next_chunk, parse_time, read_json},
+    extract::{Id, Query, announces_more_than, has_type, next_chunk, parse, parse_time, read_text},
     mime::{self, MimeCheck},
     problem::{Failure, Problem},
     views::{self, Addresses, code},
 };
 
-/// JSON has to be read completely before it can be understood. Larger messages go in as raw MIME.
+/// Everything in a JSON message but its files.
 const MAX_STRUCTURED: usize = 4 * 1024 * 1024;
+
+/// JSON has to be read completely before it can be understood. A file takes less room in it than on the
+/// wire, where its Base64 is broken into lines.
+pub fn max_json(config: &Config) -> usize {
+    let files = usize::try_from(config.max_message_size()).unwrap_or(usize::MAX);
+    files.saturating_add(MAX_STRUCTURED)
+}
+
 const MAX_BATCH: usize = 100;
 const ENVELOPE_FROM: &str = "x-envelope-from";
 const ENVELOPE_TO: &str = "x-envelope-to";
@@ -131,10 +140,25 @@ pub struct HeaderField {
     value: String,
 }
 
-/// The envelope is taken from `from`, `to`, `cc` and `bcc`. For attachments send raw MIME.
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub struct StructuredMessage {
+pub struct AttachedFile<'a> {
+    /// With its extension and without a path.
+    name: String,
+    /// Such as `application/pdf`, without parameters.
+    content_type: String,
+    /// Base64 in one line, with padding.
+    #[serde(borrow)]
+    #[schema(value_type = String, format = Byte)]
+    content: Cow<'a, str>,
+    /// For a picture that `html` shows with `<img src="cid:...">`.
+    content_id: Option<String>,
+}
+
+/// The envelope is taken from `from`, `to`, `cc` and `bcc`.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StructuredMessage<'a> {
     from: Mailbox,
     #[serde(default)]
     to: Vec<Mailbox>,
@@ -150,6 +174,10 @@ pub struct StructuredMessage {
     html: Option<String>,
     #[serde(default)]
     headers: Vec<HeaderField>,
+    /// The size limit counts them as Base64.
+    #[serde(borrow, default)]
+    #[schema(max_items = 50)]
+    attachments: Vec<AttachedFile<'a>>,
     /// Defaults to `transactional`, or to the only class of the key.
     #[schema(value_type = Option<code::MessageClass>)]
     class: Option<MessageClass>,
@@ -159,9 +187,10 @@ pub struct StructuredMessage {
 
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Batch {
+pub struct Batch<'a> {
+    #[serde(borrow)]
     #[schema(min_items = 1, max_items = 100)]
-    messages: Vec<StructuredMessage>,
+    messages: Vec<StructuredMessage<'a>>,
 }
 
 /// For raw MIME, whose body has no place for them.
@@ -294,7 +323,7 @@ impl Sender<'_> {
         let caller =
             credential.caller(self.arrival.request, self.arrival.source, app.clock.now())?;
         caller.authorize(right::MessageSubmit, Scope::Environment(credential.tenant))?;
-        Ok(credential.submitter(app.config.max_message_size, app.config.max_recipients))
+        Ok(credential.submitter(app.config.max_message_size(), app.config.max_recipients))
     }
 
     fn envelope(
@@ -308,7 +337,6 @@ impl Sender<'_> {
             [only] => *only,
             _ => MessageClass::Transactional,
         };
-        let class = options.class.unwrap_or(usual);
         let is_synchronous = self.credential.delivery_mode == DeliveryMode::Synchronous;
         Ok(Envelope {
             request_id: self.arrival.request,
@@ -317,7 +345,8 @@ impl Sender<'_> {
             client: Some(self.arrival.source),
             sender,
             recipients,
-            class,
+            class: options.class,
+            usual_class: usual,
             send_at: time("send_at", options.send_at)?,
             expires_at: time("expires_at", options.expires_at)?,
             idempotency_key: options.idempotency_key,
@@ -327,7 +356,7 @@ impl Sender<'_> {
 
     async fn send(
         &self,
-        message: StructuredMessage,
+        message: StructuredMessage<'_>,
         idempotency_key: Option<IdempotencyKey>,
     ) -> Result<Answer, Failure> {
         let options = Options {
@@ -336,7 +365,7 @@ impl Sender<'_> {
             expires_at: message.expires_at.as_deref(),
             idempotency_key,
         };
-        let (parts, recipients) = check(&message)?;
+        let (parts, recipients) = check(&message).await?;
         let sender = EnvelopeSender::Mailbox(parts.from.address.clone());
         let envelope = self.envelope(sender, recipients, options)?;
         submit_structured(self.app, self.submitter()?, envelope, parts).await
@@ -403,6 +432,7 @@ pub async fn submit(
     State(app): State<App>,
     Key(credential): Key,
     arrival: Arrival,
+    Memory(memory): Memory,
     Query(options): Query<RawOptions>,
     request: Request,
 ) -> Result<Answer, Failure> {
@@ -423,11 +453,12 @@ pub async fn submit(
                 "For JSON these options belong into the body, not into the query.",
             ));
         }
-        let message = read_json(headers, body, MAX_STRUCTURED, idle).await?;
-        return sender.send(message, key).await;
+        let limit = max_json(&app.config);
+        let text = read_text(headers, body, limit, idle, Some(&memory)).await?;
+        return sender.send(parse(&text)?, key).await;
     }
 
-    if announces_more_than(headers, app.config.max_message_size) {
+    if announces_more_than(headers, app.config.max_message_size()) {
         return Err(ErrorCode::MessageTooLarge.into());
     }
     let (from, to) = raw_envelope(headers)?;
@@ -468,13 +499,16 @@ pub async fn submit_batch(
     State(app): State<App>,
     Key(credential): Key,
     arrival: Arrival,
+    Memory(memory): Memory,
     request: Request,
 ) -> Result<(StatusCode, axum::Json<BatchResult>), Failure> {
     app.takes_submissions()?;
     let (parts, body) = request.into_parts();
     let key = idempotency_key(&parts.headers)?;
     let idle = app.config.body_idle_timeout;
-    let batch: Batch = read_json(&parts.headers, body, MAX_STRUCTURED, idle).await?;
+    let limit = max_json(&app.config);
+    let text = read_text(&parts.headers, body, limit, idle, Some(&memory)).await?;
+    let batch: Batch<'_> = parse(&text)?;
     if !(1..=MAX_BATCH).contains(&batch.messages.len()) {
         let message = "Send 1 to 100 messages.";
         return Err(Failure::field("messages", "invalid", message));
@@ -626,7 +660,9 @@ fn split_addresses(line: &str) -> Vec<&str> {
 }
 
 /// Names every wrong field at once, and never repeats a value.
-fn check(message: &StructuredMessage) -> Result<(Structured<'_>, Vec<EmailAddress>), Failure> {
+async fn check<'a>(
+    message: &'a StructuredMessage<'_>,
+) -> Result<(Structured<'a>, Vec<EmailAddress>), Failure> {
     let mut errors = Vec::new();
     let from = mailbox("from", &message.from, &mut errors);
     let mut list = |name: &str, mailboxes: &[Mailbox]| -> Vec<HeaderMailbox> {
@@ -680,6 +716,7 @@ fn check(message: &StructuredMessage) -> Result<(Structured<'_>, Vec<EmailAddres
             "Give text, html or both.",
         ));
     }
+    let attachments = files(message, &mut errors).await;
     if message.to.is_empty() && message.cc.is_empty() && message.bcc.is_empty() {
         errors.push(FieldError::new(
             "to",
@@ -702,8 +739,78 @@ fn check(message: &StructuredMessage) -> Result<(Structured<'_>, Vec<EmailAddres
         subject,
         headers,
         body,
+        attachments,
     };
     Ok((parts, recipients))
+}
+
+async fn files<'a>(
+    message: &'a StructuredMessage<'_>,
+    errors: &mut Vec<FieldError>,
+) -> Vec<File<'a>> {
+    let mut files: Vec<File<'a>> =
+        Vec::with_capacity(message.attachments.len().min(Attachments::MAX));
+    if message.attachments.len() > Attachments::MAX {
+        let text = "A message has at most 50 attachments.";
+        errors.push(FieldError::new("attachments", "invalid", text));
+        return files;
+    }
+    for (index, file) in message.attachments.iter().enumerate() {
+        let mut wrong = |field: &str, text: &'static str| {
+            let path = format!("attachments[{index}].{field}");
+            errors.push(FieldError::new(path, "invalid", text));
+        };
+        let name = file.name.parse();
+        if name.is_err() {
+            wrong(
+                "name",
+                "A file name has 1 to 200 bytes and none of < > : \" / \\ | ? *.",
+            );
+        }
+        let media_type = file.content_type.parse();
+        if media_type.is_err() {
+            wrong(
+                "content_type",
+                "Write a type such as application/pdf, without parameters.",
+            );
+        }
+        let content = Base64Text::check(&file.content).await;
+        if content.is_none() {
+            wrong("content", "This is not Base64 in one line, with padding.");
+        }
+        let content_id = file.content_id.as_deref().map(str::parse).transpose();
+        if content_id.is_err() {
+            wrong(
+                "content_id",
+                "A content ID has 1 to 127 letters, digits or characters of .-_@+.",
+            );
+        }
+        if let Ok(Some(id)) = &content_id {
+            if files
+                .iter()
+                .any(|file| file.content_id.as_ref() == Some(id))
+            {
+                wrong("content_id", "Another attachment has this content ID.");
+            }
+            if message.html.is_none() {
+                wrong(
+                    "content_id",
+                    "Only html can show an attachment by its content ID.",
+                );
+            }
+        }
+        if let (Ok(name), Ok(media_type), Ok(content_id), Some(content)) =
+            (name, media_type, content_id, content)
+        {
+            files.push(File {
+                name,
+                media_type,
+                content_id,
+                content,
+            });
+        }
+    }
+    files
 }
 
 fn mailbox(path: &str, mailbox: &Mailbox, errors: &mut Vec<FieldError>) -> Option<HeaderMailbox> {

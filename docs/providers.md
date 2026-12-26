@@ -8,19 +8,19 @@ Verification status: `documentation only` means written from the vendor's docume
 |---|---|---|---|---|---|---|---|
 | Generic SMTP | SMTP | yes | 100 recipients | no | no | no | `local double`: Mailpit v1.35.1 |
 | Mailpit | SMTP | yes | 100 recipients | no | no | no | `local double`: a real Mailpit v1.35.1 in a container |
-| Amazon SES | HTTP | yes, 7-bit only | 50 recipients | no | SNS, signature verified | shown by the connection test | `local double` |
+| Amazon SES | HTTP | yes, 7-bit only | 50 recipients | no | SNS, signature verified | sent in 24 hours, off until turned on | `local double` |
 | Amazon SES | SMTP | yes | 50 recipients | no | SNS, signature verified | no | `local double` |
 | Resend | HTTP | no, structured messages only | 50 recipients | 24 hours | signed (Svix), 5 minutes | no | `local double` |
 | Resend | SMTP | yes | 50 recipients | no | signed (Svix), 5 minutes | no | `local double` |
-| Brevo | HTTP | no, structured messages only | 99 recipients | no | URL secret or basic authentication, body not authenticated | sends left, shown by the connection test | `local double` |
+| Brevo | HTTP | no, structured messages only | 99 recipients | no | URL secret or basic authentication, body not authenticated | sends left | `local double` |
 | Brevo | SMTP | yes | 99 recipients | no | URL secret or basic authentication, body not authenticated | no | `local double` |
 | Postmark | HTTP | no, structured messages only | 50 recipients | no | URL secret or basic authentication, body not authenticated | no | `local double` |
 | Postmark | SMTP (STARTTLS) | yes | 50 recipients | no | URL secret or basic authentication, body not authenticated | no | `local double` |
 | Mailjet | HTTP | no, structured messages only | 50 recipients | no | URL secret or basic authentication, body not authenticated | no | `local double` |
 | Mailjet | SMTP | yes | 50 recipients | no | URL secret or basic authentication, body not authenticated | no | `local double` |
-| SMTP2GO | HTTP | yes | 100 recipients | no | URL secret or basic authentication, body not authenticated | no | `local double` |
+| SMTP2GO | HTTP | yes | 100 recipients | no | URL secret or basic authentication, body not authenticated | sent in the billing cycle, off until turned on | `local double` |
 | SMTP2GO | SMTP | yes | 100 recipients | no | URL secret or basic authentication, body not authenticated | no | `local double` |
-| MailerSend | HTTP | no, structured messages only | 10 recipients | no | signed (HMAC-SHA256), no time | requests of the day, shown by the connection test | `local double` |
+| MailerSend | HTTP | no, structured messages only | 10 recipients | no | signed (HMAC-SHA256), no time | requests left today, off until turned on | `local double` |
 | MailerSend | SMTP (STARTTLS) | yes, but custom header fields are refused | 10 recipients | no | signed (HMAC-SHA256), no time | no | `local double` |
 | Gmail and Google Workspace | HTTP | yes | 500 recipients | no | no | no | `local double` |
 | Gmail and Google Workspace | SMTP | yes | 100 recipients | no | no | no | `local double` |
@@ -28,10 +28,24 @@ Verification status: `documentation only` means written from the vendor's docume
 | Microsoft 365 | SMTP | yes | 500 recipients | no | no | no | `local double` |
 | Mailgun | HTTP | yes | 1,000 recipients | no | signed, timestamp and token only, 9 hours, a token for one body only | no | `local double` |
 | Mailgun | SMTP | yes | 1,000 recipients | no | signed, timestamp and token only, 9 hours, a token for one body only | no | `local double` |
-| SendGrid | HTTP | no, structured messages only | 1,000 recipients | no | signed (ECDSA), 25 hours | no | `local double` |
+| SendGrid | HTTP | no, structured messages only | 1,000 recipients | no | signed (ECDSA), 25 hours | credits used, off until turned on | `local double` |
 | SendGrid | SMTP | yes | 1,000 recipients | no | signed (ECDSA), 25 hours | no | `local double` |
 
 "Batch" is the number of recipients of one message in one request. Batch endpoints for several messages are not used.
+
+## Quota reading
+
+Read in the vendors' documentation on 2026-12-26. "Off until turned on" means that the credentials need more than sending does.
+
+| Provider | Request | Needs | Source |
+|---|---|---|---|
+| Amazon SES | `GET /v2/email/account` | `ses:GetAccount` | <https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_SendQuota.html> |
+| Brevo | `GET /v3/account` | nothing more. When credits come back is not documented: a free plan is read as a day, a subscription as a month | <https://developers.brevo.com/reference/get-account> |
+| SMTP2GO | `POST /v3/stats/email_cycle` | a key that may call it | <https://developers.smtp2go.com/reference/email-cycle> |
+| SendGrid | `GET /v3/user/credits` | `user.credits.read` | <https://www.twilio.com/docs/sendgrid/api-reference/users-api/retrieve-your-credit-balance> |
+| MailerSend | `GET /v1/api-quota` | a scope that is not documented | <https://developers.mailersend.com/guides/checking-api-quota> |
+
+Rate limit headers of an answer lower what is left for Brevo, Resend, SendGrid, MailerSend and Mailgun, over HTTP. For the other providers no such count is read; state it by hand.
 
 ## What vendors change, and what we do about unknowns
 
@@ -55,6 +69,25 @@ Verification status: `documentation only` means written from the vendor's docume
 | MailerSend, SMTP | Drops custom header fields, so a message that has any is refused. Sends permanent errors as 450, classed by their text | Recipients outside the header: such a message is refused |
 
 A refusal of this kind leaves the message to another account. Without one, it is retried until the policy gives up.
+
+## Hidden recipients and attachments
+
+An account that cannot take one of these is not used for the message. The simulator shows the reason, `needs_hidden_recipients` or `needs_attachments`. "Alone" means that the gateway sends to each hidden recipient in a request of its own, so that nobody sees another; each counts as an attempt.
+
+| Provider | Hidden recipients | Attachments of structured messages |
+|---|---|---|
+| Generic SMTP, Mailpit, Amazon SES, Mailgun | yes | all |
+| SendGrid, HTTP | yes | no empty files, and no `;` or `,` in names |
+| SendGrid, SMTP | yes | all |
+| Resend | HTTP: alone. SMTP: no | not the 90 extensions of the vendor's list, such as `exe` or `js` |
+| Brevo | HTTP: alone. SMTP: no | HTTP: only the extensions of the vendor's list, and no pictures inside the text |
+| Postmark | HTTP: alone. SMTP: no | not the extensions that the vendor forbids |
+| Mailjet | HTTP: alone. SMTP: no | all |
+| MailerSend | HTTP: alone. SMTP: no | only the types of the vendor's list |
+| SMTP2GO | no | all |
+| Gmail, Microsoft 365 | HTTP: no. SMTP: yes | all |
+
+Raw MIME is not looked into: a provider that refuses a file in it answers so itself.
 
 ## Webhook setup
 

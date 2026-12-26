@@ -24,7 +24,7 @@ async fn a_large_body_passes_through_one_reused_buffer() {
     let config = SpoolConfig {
         directory: base.join("spool"),
         placement: Placement::default(),
-        reserve_bytes: 0,
+        settings: Default::default(),
     };
     let spool = Spool::open(
         config,

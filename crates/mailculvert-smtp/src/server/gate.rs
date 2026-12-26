@@ -21,14 +21,14 @@ struct Failures {
 
 #[derive(Default)]
 struct State {
+    max_sessions: usize,
+    max_per_address: usize,
     sessions: usize,
     per_address: HashMap<IpAddr, usize>,
     failures: HashMap<IpAddr, Failures>,
 }
 
 pub(crate) struct Gate {
-    max_sessions: usize,
-    max_per_address: usize,
     max_failures: u32,
     window: Duration,
     state: Mutex<State>,
@@ -51,12 +51,21 @@ fn key(address: IpAddr) -> IpAddr {
 impl Gate {
     pub fn new(config: &ServerConfig) -> Self {
         Self {
-            max_sessions: config.max_sessions,
-            max_per_address: config.max_sessions_per_address,
             max_failures: config.max_auth_failures_per_address,
             window: config.auth_failure_window,
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                max_sessions: config.max_sessions,
+                max_per_address: config.max_sessions_per_address,
+                ..State::default()
+            }),
         }
+    }
+
+    /// For new sessions.
+    pub fn configure(&self, config: &ServerConfig) {
+        let mut state = self.state();
+        state.max_sessions = config.max_sessions;
+        state.max_per_address = config.max_sessions_per_address;
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -71,7 +80,7 @@ impl Gate {
         let key = key(address);
         let mut state = self.state();
         let here = state.per_address.get(&key).copied().unwrap_or(0);
-        if state.sessions >= self.max_sessions || here >= self.max_per_address {
+        if state.sessions >= state.max_sessions || here >= state.max_per_address {
             return None;
         }
         state.sessions += 1;
@@ -157,6 +166,13 @@ mod tests {
         assert!(gate.enter(ip("2001:db8::3")).is_none(), "same /64");
         let _other = gate.enter(ip("2001:db8:0:1::1")).unwrap();
         assert!(gate.enter(ip("192.0.2.1")).is_none(), "total");
+        let mut config = ServerConfig::new("mx.example.com".parse().unwrap());
+        gate.configure(&config);
+        drop(gate.enter(ip("192.0.2.1")).unwrap());
+        config.max_sessions = 3;
+        config.max_sessions_per_address = 2;
+        gate.configure(&config);
+        assert!(gate.enter(ip("192.0.2.1")).is_none(), "as before");
         drop(first);
         assert!(gate.enter(ip("2001:db8::3")).is_some());
         assert_eq!(gate.state().per_address.len(), 2);

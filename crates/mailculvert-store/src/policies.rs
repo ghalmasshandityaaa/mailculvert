@@ -43,7 +43,7 @@ const BINDING: Place = Place {
     resource: |_| None,
 };
 
-const POLICIES: &str = "SELECT p.id, p.workspace_id, p.name, p.edit, p.active_version,
+pub(crate) const POLICIES: &str = "SELECT p.id, p.workspace_id, p.name, p.edit, p.active_version,
    (SELECT MAX(v.version) FROM routing_policy_versions v WHERE v.policy_id = p.id) AS latest_version
  FROM routing_policies p";
 
@@ -57,7 +57,7 @@ fn visible(scopes: &[Scope], arguments: &mut Vec<Arg<'_>>) -> String {
     )
 }
 
-fn record(row: &Row) -> Result<PolicyRecord, Fault> {
+pub(crate) fn record(row: &Row) -> Result<PolicyRecord, Fault> {
     Ok(PolicyRecord {
         id: row.parse("id")?,
         workspace: row.parse("workspace_id")?,
@@ -150,7 +150,11 @@ async fn validate(
     Ok(Policy::validate(draft, catalog))
 }
 
-async fn document(tx: &mut Tx, id: PolicyId, version: u32) -> Result<Option<Policy>, Fault> {
+pub(crate) async fn document(
+    tx: &mut Tx,
+    id: PolicyId,
+    version: u32,
+) -> Result<Option<Policy>, Fault> {
     let sql = "SELECT document FROM routing_policy_versions WHERE policy_id = ? AND version = ?";
     let row = tx.row(sql, &args![id, i64::from(version)]).await?;
     row.map(|row| row.json("document")).transpose()
@@ -194,7 +198,11 @@ async fn add_version(
 }
 
 impl Store {
-    async fn insert_policy(&self, tx: &mut Tx, new: &NewPolicy) -> Result<PolicyRecord, Fault> {
+    pub(crate) async fn insert_policy(
+        &self,
+        tx: &mut Tx,
+        new: &NewPolicy,
+    ) -> Result<PolicyRecord, Fault> {
         let known = "SELECT id FROM workspaces WHERE id = ?";
         let known = tx.row(known, &args![new.workspace]).await?;
         known.ok_or(Fault::NotFound)?;
@@ -212,7 +220,11 @@ impl Store {
             .ok_or(Fault::NotFound)
     }
 
-    async fn insert_version(&self, tx: &mut Tx, new: &NewVersion) -> Result<PolicyRecord, Fault> {
+    pub(crate) async fn insert_version(
+        &self,
+        tx: &mut Tx,
+        new: &NewVersion,
+    ) -> Result<PolicyRecord, Fault> {
         let policy = lock(tx, new.scope, new.id).await?;
         if policy.edit != new.edit {
             return Err(Fault::Stale);

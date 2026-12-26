@@ -37,7 +37,7 @@ pub fn event(
     }
 }
 
-async fn record(site: &Site, events: &[WebhookEvent], now: i64) {
+pub async fn record(site: &Site, events: &[WebhookEvent], now: i64) {
     let recorded = site.store.record_events(site.account, events, at(now));
     recorded.await.unwrap();
 }
@@ -53,12 +53,12 @@ pub async fn sent(site: &Site, recipients: usize) -> (ClaimedJob, Started) {
     (job, started)
 }
 
-async fn settle(site: &Site, started: &Started, outcomes: &[Outcome]) {
+pub async fn settle(site: &Site, started: &Started, outcomes: &[Outcome]) {
     let settlement = started.settlement(outcomes, at(3));
     site.store.settle_attempt(settlement).await.unwrap();
 }
 
-async fn release(site: &Site, job: &ClaimedJob, state: JobState, run_at: Timestamp) {
+pub async fn release(site: &Site, job: &ClaimedJob, state: JobState, run_at: Timestamp) {
     let release = ReleaseJob {
         lease: job.lease,
         state,

@@ -18,7 +18,7 @@ use super::{
 };
 
 /// How often each text occurs in the files of the database.
-fn search(directory: &Path, texts: &[&str]) -> Vec<usize> {
+pub fn search(directory: &Path, texts: &[&str]) -> Vec<usize> {
     let mut counts = vec![0; texts.len()];
     for file in std::fs::read_dir(directory).unwrap() {
         let bytes = std::fs::read(file.unwrap().path()).unwrap();
@@ -140,12 +140,14 @@ async fn no_secret_and_no_mail_address_is_readable_in_the_files() {
     };
     let content = StructuredContent {
         from: mailbox("canary-from@sender.example"),
+        authors: address("canary-from@sender.example").into(),
         reply_to: Vec::new(),
         to: vec![mailbox("canary-to@recipient.example")],
         cc: Vec::new(),
         subject: "canary-subject".parse().unwrap(),
         headers: Headers::default(),
         body: StructuredBody::Text { text },
+        attachments: Attachments::default(),
     };
     let recipients = vec![
         address("canary-one@recipient.example"),

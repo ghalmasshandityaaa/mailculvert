@@ -13,10 +13,14 @@ use mailculvert_app::{
     identity::AuditEntry,
     keys::{KeyOperator, KeyState, KeyStore as _, Keys},
     ports::{Clock as _, Entropy as _},
+    settings::LiveSettings,
     storage::Address,
 };
 use mailculvert_crypto::{Keyring, KeyringError, Secret};
-use mailculvert_domain::id::{BackupId, InstallationId, InstanceId};
+use mailculvert_domain::{
+    id::{BackupId, InstallationId, InstanceId},
+    settings::Settings,
+};
 use mailculvert_providers::egress::{Destination, Egress};
 use mailculvert_spool::FreeSpace;
 use mailculvert_store::{
@@ -176,7 +180,7 @@ pub async fn migrate(config: &Config, db: &Db) -> Result<(), Fatal> {
     }
     let keyring = Keyring::open(&config.key_dir, Default::default());
     let keyring = Arc::new(keyring.map_err(|error| explain(config, error))?);
-    let place = backup_place(config)?;
+    let place = backup_place(config, at_start(config))?;
     let entropy = Arc::new(SystemEntropy);
     let backup = back_up_before_upgrade(db, Arc::clone(&keyring), entropy.clone(), &place, now);
     let backup = backup.await.map_err(|error| {
@@ -218,14 +222,23 @@ pub fn body_files(config: &Config) -> ReadBody {
     })
 }
 
-pub fn backup_place(config: &Config) -> Result<BackupPlace, Fatal> {
+pub fn backup_place(config: &Config, settings: LiveSettings) -> Result<BackupPlace, Fatal> {
     let directory = config.backup_dir.clone();
-    place_in(config, directory)
+    place_in(config, directory, settings)
 }
 
-fn place_in(config: &Config, directory: PathBuf) -> Result<BackupPlace, Fatal> {
+/// For a command, which works before it knows what the dashboard says.
+fn at_start(config: &Config) -> LiveSettings {
+    config.startup.apply(Settings::default()).into()
+}
+
+fn place_in(
+    config: &Config,
+    directory: PathBuf,
+    settings: LiveSettings,
+) -> Result<BackupPlace, Fatal> {
     prepare_backups(&directory)?;
-    let space = FreeSpace::new(&directory, config.disk_reserve_bytes).map_err(|error| {
+    let space = FreeSpace::new(&directory, settings).map_err(|error| {
         let advice =
             "the free space of the backup directory is not known; set disk_reserve_mb to 0";
         Fatal::caused(advice, error)
@@ -389,7 +402,7 @@ pub async fn backup(config: &Config, command: BackupCommand) -> Result<(), Fatal
         BackupCommand::Create { directory } => {
             let storage = open_beside(config).await?;
             let directory = directory.unwrap_or_else(|| config.backup_dir.clone());
-            let place = place_in(config, directory)?;
+            let place = place_in(config, directory, at_start(config))?;
             let id = new_id(BackupId::new);
             let now = SystemClock.now();
             let entry =

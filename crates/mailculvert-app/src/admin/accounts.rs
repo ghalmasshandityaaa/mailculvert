@@ -40,9 +40,9 @@ const MAX_SENDERS: usize = 100;
 const TEST_TIMEOUT: Duration = Duration::from_secs(25);
 
 const DEFAULT_LIMITS: AttemptLimits = AttemptLimits {
-    max_attempts: NonZeroU32::MIN.saturating_add(11),
-    // RFC 5321 section 4.5.4.1 asks a sender to try for at least four days.
-    max_elapsed_seconds: NonZeroU32::MIN.saturating_add(4 * 86_400 - 1),
+    // Those of the settings.
+    max_attempts: None,
+    max_elapsed_seconds: None,
     cooldown_seconds: 60,
 };
 
@@ -124,7 +124,7 @@ impl Account {
     }
 }
 
-pub(super) fn parse_senders(
+pub(crate) fn parse_senders(
     field: &str,
     texts: &[String],
     errors: &mut Vec<FieldError>,

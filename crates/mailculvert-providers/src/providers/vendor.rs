@@ -145,6 +145,7 @@ impl VendorTransport {
                 upstream_id: None,
                 reply: None,
                 retry_after: None,
+                figures: Vec::new(),
             }
         };
         let not_sent = (

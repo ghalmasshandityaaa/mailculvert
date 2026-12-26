@@ -19,6 +19,7 @@ use mailculvert_crypto::Secret;
 use mailculvert_domain::{
     id::{AccountId, MessageId, ProjectId, QuotaGroupId, WorkspaceId},
     permission::{Scope, ScopeColumns},
+    quota::LimitOwner,
     routing::{AccountIdentity, AccountKind},
     rules::Name,
     state::{AccountLifecycle, AccountState, OperatorOrder},
@@ -37,6 +38,7 @@ use crate::{
     error::Fault,
     routing::{SENDERS, identity, serves},
     scope::Place,
+    usage::ask_soon,
 };
 
 const WORKSPACE: Place = Place {
@@ -560,6 +562,8 @@ impl Store {
             ],
         )
         .await?;
+        // Other credentials may be allowed to ask.
+        ask_soon(tx, &LimitOwner::Account(edit.id)).await?;
         let sql = "DELETE FROM account_senders WHERE account_id = ?";
         tx.execute(sql, &args![edit.id]).await?;
         add_senders(tx, edit.id, &edit.senders, &old.senders).await?;
@@ -594,8 +598,12 @@ impl Store {
             ));
         }
         delete_limits(tx, "account", id.to_string(), now).await?;
-        let sql = "DELETE FROM account_access WHERE account_id = ?";
-        tx.execute(sql, &args![id]).await?;
+        for sql in [
+            "DELETE FROM account_access WHERE account_id = ?",
+            "DELETE FROM usage_readings WHERE account_id = ?",
+        ] {
+            tx.execute(sql, &args![id]).await?;
+        }
         let sent = "SELECT account_id FROM attempts WHERE account_id = ?
                     UNION ALL SELECT account_id FROM recipient_events WHERE account_id = ? LIMIT 1";
         if !exists(tx, sent.to_owned(), &args![id, id]).await? {

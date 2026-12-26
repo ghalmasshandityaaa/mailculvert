@@ -71,6 +71,11 @@ impl RetryPolicy {
         jitter.max(retry_after.unwrap_or(Duration::ZERO))
     }
 
+    /// Nothing is tried at this moment or later.
+    pub fn end(&self, first_attempt_at: Timestamp, expires_at: Timestamp) -> Timestamp {
+        expires_at.min(first_attempt_at.plus(self.max_elapsed))
+    }
+
     fn stop(&self, attempt: &AttemptReport<'_>, run_at: Timestamp) -> Option<StopReason> {
         if run_at >= attempt.expires_at {
             Some(StopReason::Expired)

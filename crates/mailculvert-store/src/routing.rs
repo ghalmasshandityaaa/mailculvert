@@ -235,7 +235,7 @@ async fn usable_accounts(
                 let known = allowances.entry(account.id).or_insert(left);
                 *known = left.min(*known);
                 account.free_allowance = *known;
-            } else if applies {
+            } else if applies && limit.terms().is_none_or(|budget| !budget.stops.is_empty()) {
                 account.limits.push(LimitUsage {
                     limit: limit.clone(),
                     usage,

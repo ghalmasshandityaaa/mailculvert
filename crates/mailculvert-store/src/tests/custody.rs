@@ -77,13 +77,15 @@ pub fn address(url: &str) -> Address {
     Address::Url(Secret::new(url.to_owned()))
 }
 
-const CONFIG: MoverConfig = MoverConfig {
-    poll: Duration::from_millis(20),
-    lease: Duration::from_secs(5),
-    refresh: Duration::from_secs(5),
-    drain: Duration::from_secs(20),
-    largest_body: 1024 * 1024,
-};
+pub fn config() -> MoverConfig {
+    MoverConfig {
+        poll: Duration::from_millis(20),
+        lease: Duration::from_secs(5),
+        refresh: Duration::from_secs(5),
+        drain: Duration::from_secs(20),
+        settings: Default::default(),
+    }
+}
 
 pub fn no_files() -> ReadBody {
     Arc::new(|_| Box::pin(async { Ok(None) }))
@@ -98,7 +100,7 @@ pub fn mover(store: &Store, url: &str, connect: Connect, bodies: ReadBody) -> Mo
         connect,
         bodies,
         Arc::new(RealClock),
-        CONFIG,
+        config(),
     )
 }
 
@@ -720,7 +722,7 @@ async fn a_cancelled_move_and_a_busy_queue_open_the_gate_again() {
     site.accept(leased).await;
     let config = MoverConfig {
         drain: Duration::from_millis(200),
-        ..CONFIG
+        ..config()
     };
     let mover = Mover::new(
         site.store.clone(),
@@ -798,7 +800,7 @@ async fn with_an_abandoned_job(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_job_of_a_dead_instance_is_recovered_before_the_switch() {
     let lease = Duration::from_secs(2);
-    let (_backend, _, _, running, to) = with_an_abandoned_job(lease, CONFIG).await;
+    let (_backend, _, _, running, to) = with_an_abandoned_job(lease, config()).await;
     let ended = tokio::time::timeout(Duration::from_secs(20), running).await;
     ended.expect("the switch").unwrap();
     let db = connect_url(&to).await.unwrap();
@@ -812,7 +814,7 @@ async fn a_job_of_a_dead_instance_is_recovered_before_the_switch() {
 async fn a_switch_does_not_wait_for_ever_and_says_why() {
     let config = MoverConfig {
         drain: Duration::from_millis(300),
-        ..CONFIG
+        ..config()
     };
     let lease = Duration::from_secs(600);
     let (_backend, site, mover, running, _) = with_an_abandoned_job(lease, config).await;
@@ -840,7 +842,7 @@ async fn a_copy_that_is_never_fresh_still_switches() {
     let site = installation(&from, &keyring).await;
     let config = MoverConfig {
         refresh: Duration::ZERO,
-        ..CONFIG
+        ..config()
     };
     let mover = Mover::new(
         site.store.clone(),
@@ -1070,7 +1072,7 @@ async fn moving_child() {
     super::crash::stop_after(stop_at.parse().unwrap());
     let quick = MoverConfig {
         poll: Duration::from_millis(5),
-        ..CONFIG
+        ..config()
     };
     let mover = Mover::new(
         store,

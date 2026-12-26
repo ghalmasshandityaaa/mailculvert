@@ -32,7 +32,11 @@ use mailculvert_app::{
     ports::{OutboundMessage, Reply, TransportKind},
     runtime::Manifest,
 };
-use mailculvert_domain::{routing::Feature, submission::EmailAddress, time::Timestamp};
+use mailculvert_domain::{
+    routing::{Feature, HiddenRecipients},
+    submission::EmailAddress,
+    time::Timestamp,
+};
 use mailculvert_smtp::client::Security;
 use serde::Deserialize;
 use serde_json::json;
@@ -69,7 +73,10 @@ fn manifest(transport: TransportKind) -> Option<Manifest> {
     let mut manifest = cautious();
     manifest.features.remove(&Feature::NullSender);
     let (size, recipients) = match transport {
-        TransportKind::Http => (36_700_160, 500),
+        TransportKind::Http => {
+            manifest.hidden = HiddenRecipients::Refused;
+            (36_700_160, 500)
+        }
         TransportKind::Smtp => (35_882_577, 100),
     };
     manifest.max_size = Some(size);

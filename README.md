@@ -75,7 +75,7 @@ To try it without sending mail to anybody, start the test mailbox with `docker c
 
 - **Export the master keys** and keep them apart from the backups: `mailculvert keys export`. Without them nobody can read a backup. See [docs/backup.md](docs/backup.md).
 - **Set the public address** with `MAILCULVERT_PUBLIC_URL` and `MAILCULVERT_PUBLIC_HOST`. Passkeys and invitations belong to it.
-- **Use HTTPS** for the dashboard, through a reverse proxy, before you publish the port. See [docs/operations.md](docs/operations.md).
+- **Use HTTPS** for the dashboard, through a reverse proxy or the gateway's own HTTPS, before you publish the port. See [docs/operations.md](docs/operations.md).
 - **Set up delivery reports** for each account that has them. Without them you do not learn of bounces.
 
 ## Documentation

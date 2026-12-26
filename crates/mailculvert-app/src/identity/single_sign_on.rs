@@ -38,7 +38,7 @@ use super::{
     sessions::limited,
     throttle::Attempt,
 };
-use crate::ports::BoxFuture;
+use crate::{base64, ports::BoxFuture};
 
 use token::Person;
 
@@ -181,34 +181,6 @@ fn unavailable() -> Refusal {
     Refusal::Blocked(
         "The provider does not answer as it should. Try again, or sign in another way.",
     )
-}
-
-/// RFC 4648. `url_safe` is without padding.
-fn base64(bytes: &[u8], url_safe: bool) -> String {
-    const COMMON: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let last = if url_safe { b"-_" } else { b"+/" };
-    let digit = |value: u32| {
-        let value = value as usize & 63;
-        char::from(
-            COMMON
-                .get(value)
-                .copied()
-                .unwrap_or_else(|| last[value - 62]),
-        )
-    };
-    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let byte = |index: usize| u32::from(chunk.get(index).copied().unwrap_or(0));
-        let bits = byte(0) << 16 | byte(1) << 8 | byte(2);
-        for index in 0..4 {
-            if index <= chunk.len() {
-                text.push(digit(bits >> (18 - 6 * index)));
-            } else if !url_safe {
-                text.push('=');
-            }
-        }
-    }
-    text
 }
 
 fn encoded(pairs: &[(&str, &str)]) -> String {
@@ -543,7 +515,7 @@ impl Directory {
             ("scope", "openid email profile"),
             ("state", &state),
             ("nonce", &nonce),
-            ("code_challenge", &base64(digest.as_ref(), true)),
+            ("code_challenge", &base64::encode(digest.as_ref(), true)),
             ("code_challenge_method", "S256"),
         ]);
         Ok(Departure {
@@ -633,7 +605,7 @@ impl Directory {
                     encode(&provider.client_id),
                     encode(secret.expose())
                 ));
-                let pair = Secret::new(base64(pair.expose().as_bytes(), false));
+                let pair = Secret::new(base64::encode(pair.expose().as_bytes(), false));
                 authorization = Some(Secret::new(format!("Basic {}", pair.expose())));
             } else {
                 form.push(("client_secret", secret.expose()));
@@ -886,31 +858,4 @@ pub struct SignInOptions {
     pub password: bool,
     pub passkeys: bool,
     pub providers: Vec<(IdentityProviderId, Name)>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// RFC 4648 section 10, and the example of RFC 7636 appendix B.
-    #[test]
-    fn base64_matches_the_published_vectors() {
-        for (plain, text) in [
-            ("", ""),
-            ("f", "Zg=="),
-            ("fo", "Zm8="),
-            ("foo", "Zm9v"),
-            ("foobar", "Zm9vYmFy"),
-        ] {
-            assert_eq!(base64(plain.as_bytes(), false), text);
-            assert_eq!(base64(plain.as_bytes(), true), text.trim_end_matches('='));
-        }
-        let verifier = b"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-        let digest = digest::digest(&digest::SHA256, verifier);
-        assert_eq!(
-            base64(digest.as_ref(), true),
-            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
-        );
-        assert_eq!(base64(&[0xFB, 0xFF], false), "+/8=");
-    }
 }

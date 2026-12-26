@@ -5,6 +5,7 @@
 //! [`Reach`](crate::identity::Reach), and the store gets its scopes. No order can send a message twice:
 //! the rules are in the domain, and the stores apply them in the transaction that changes the rows.
 
+mod budgets;
 mod dead_letters;
 mod limits;
 mod policies;
@@ -27,12 +28,14 @@ use crate::{
     ports::Entropy,
 };
 
+pub use budgets::{BudgetChange, BudgetDraft, BudgetRecord, BudgetStore, BudgetUse};
 pub use dead_letters::{
-    DeadLetter, DeadLetterCursor, DeadLetterFilter, MAX_REPLAYS, PAYLOAD_RETENTION, ReplayIds,
-    ReplayOptions, ReplayOrder, ReplayOutcome, Replayed, Selection, StoredMessage,
+    DeadLetter, DeadLetterCursor, DeadLetterFilter, MAX_REPLAYS, ReplayIds, ReplayOptions,
+    ReplayOrder, ReplayOutcome, Replayed, Selection, StoredMessage,
 };
 pub use limits::{
-    Adjustment, LimitChange, LimitDraft, LimitRecord, LimitStore, LimitUse, NewAdjustment,
+    Adjustment, LimitChange, LimitDraft, LimitEdit, LimitRecord, LimitStore, LimitUse,
+    NewAdjustment, NewStatement, ProviderReading, Statement,
 };
 pub use policies::{
     Activation, Binding, Difference, NewPolicy, NewVersion, PolicyRecord, PolicyStore,
@@ -53,12 +56,12 @@ pub use suppressions::{
 
 /// Everything the use cases need from storage.
 pub trait OperationsStore:
-    MessageControl + QueueViews + PolicyStore + LimitStore + SuppressionStore
+    MessageControl + QueueViews + PolicyStore + LimitStore + BudgetStore + SuppressionStore
 {
 }
 
-impl<S: MessageControl + QueueViews + PolicyStore + LimitStore + SuppressionStore> OperationsStore
-    for S
+impl<S> OperationsStore for S where
+    S: MessageControl + QueueViews + PolicyStore + LimitStore + BudgetStore + SuppressionStore
 {
 }
 

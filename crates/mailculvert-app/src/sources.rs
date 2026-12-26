@@ -53,8 +53,6 @@ const MAX_CONCURRENCY: u32 = 100;
 const MAX_PREFETCH: u32 = 1000;
 const MAX_RATE: u32 = 10_000;
 const TEST_TIMEOUT: Duration = Duration::from_secs(25);
-/// How long the description of a refused message is kept, as long as the body of a message that ended.
-pub const QUARANTINE_RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// `source.manage` as a type.
 #[derive(Clone, Copy, Debug)]

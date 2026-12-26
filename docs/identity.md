@@ -46,7 +46,7 @@ The issuer must be exactly what the provider writes, including a trailing slash.
 
 - **Who gets in.** Members who linked their account while signed in, people with an invitation, and people whose address is in one of the listed domains and verified by the provider. Without a domain, only the first two.
 - **An equal address links nothing.** A member who already has an account must sign in and link it. Otherwise anybody who can choose their address at the provider could take over that account.
-- **Groups.** A rule gives a role to everybody from this provider, or to one group. The rules are read again with each sign-in, and what they give ends with the session. So a person who leaves a group loses the role within 12 hours; end their sessions by disabling them if that is too late.
+- **Groups.** A rule gives a role to everybody from this provider, or to one group. The rules are read again with each sign-in, and what they give ends with the session. So a person who leaves a group loses the role when the session ends, after 12 hours unless the settings say otherwise; end their sessions by disabling them if that is too late.
 - **Second factor.** Members who have one here are asked for it, unless you say that this provider checks one itself.
 - **A provider that does not answer** is asked again after 30 seconds. More than 30 failed attempts from one network within 15 minutes are refused until that time is over.
 - **A provider in your own network** needs the permission for internal destinations.

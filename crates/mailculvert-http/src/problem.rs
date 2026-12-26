@@ -41,7 +41,7 @@ pub struct Problem {
 pub struct ProblemField {
     pub path: String,
     pub code: &'static str,
-    pub message: &'static str,
+    pub message: Cow<'static, str>,
 }
 
 #[derive(Clone, Debug)]
@@ -109,7 +109,7 @@ impl Failure {
         let errors = self.errors.iter().map(|error| ProblemField {
             path: error.path.clone(),
             code: error.code,
-            message: error.message,
+            message: error.message.clone(),
         });
         Problem {
             kind: format!("urn:mailculvert:problem:{}", self.code),

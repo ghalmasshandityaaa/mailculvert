@@ -363,6 +363,7 @@ arg_from! {
     id::AlertRuleId => Text(value => Cow::Owned(value.to_string()));
     id::AlertChannelId => Text(value => Cow::Owned(value.to_string()));
     id::NoticeId => Text(value => Cow::Owned(value.to_string()));
+    id::OutcomeTargetId => Text(value => Cow::Owned(value.to_string()));
 }
 
 /// Builds the argument list of a statement.

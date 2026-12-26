@@ -26,12 +26,13 @@ use std::{num::NonZeroU32, sync::Arc, time::Duration};
 use aws_lc_rs::{digest, signature};
 use hyper::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
 use mailculvert_app::{
-    ports::{OutboundMessage, Reply, TransportKind},
+    ports::{OutboundMessage, Reply, TransportKind, Unread},
     render,
     runtime::Manifest,
 };
 use mailculvert_domain::{
-    routing::Feature,
+    quota::{Counted, Figure, Span},
+    routing::{Feature, FileRules},
     submission::{EmailAddress, HeaderMailbox},
     time::Timestamp,
 };
@@ -43,15 +44,15 @@ use super::{
     Connected, Context, Fields, Kind,
     api::{
         Answer, Api, Class, Draft, DraftBody, HttpTransport, NOT_STRUCTURED, Refusal, SignIn,
-        Stored, Unsuitable, Verdict,
+        Stored, Unsuitable, Verdict, epoch,
     },
     cautious,
-    content::{Addressed, address},
+    content::{Addressed, address, file_mark},
     invalid,
     vendor::{self, Vendor, VendorLogin},
     webhook::{
         BounceClass, EventKind, Events, Webhook, WebhookCall, WebhookEvent, WebhookRefusal,
-        per_recipient,
+        per_recipient, time,
     },
 };
 use crate::http::{HeaderMap, HttpRequest, Method};
@@ -80,6 +81,13 @@ const RESERVED_HEADERS: [&str; 13] = [
     "message-id",
 ];
 
+/// Of the API. <https://www.twilio.com/docs/sendgrid/api-reference/mail-send/errors#attachment-errors>
+const FILES: FileRules = FileRules {
+    not_in_names: ";,",
+    empty: false,
+    ..FileRules::ANY
+};
+
 fn manifest(transport: TransportKind) -> Option<Manifest> {
     let mut manifest = Manifest {
         max_size: Some(30_000_000),
@@ -89,6 +97,7 @@ fn manifest(transport: TransportKind) -> Option<Manifest> {
     manifest.features.remove(&Feature::NullSender);
     if transport == TransportKind::Http {
         manifest.features.remove(&Feature::RawMime);
+        manifest.files = FILES;
     }
     Some(manifest)
 }
@@ -223,11 +232,29 @@ impl Api for SendGrid {
             [one] => body["reply_to"] = mailbox(one),
             many => body["reply_to_list"] = many.iter().map(mailbox).collect(),
         }
+        let files = content.attachments.as_slice().iter().enumerate();
+        let files = files.map(|(index, file)| {
+            let mut value = json!({
+                "content": file_mark(message, index),
+                "type": file.media_type.as_str(),
+                "filename": file.name.as_str(),
+                "disposition": "attachment",
+            });
+            if let Some(id) = &file.content_id {
+                value["disposition"] = "inline".into();
+                value["content_id"] = id.as_str().into();
+            }
+            value
+        });
+        let files: Vec<Value> = files.collect();
+        if !files.is_empty() {
+            body["attachments"] = files.into();
+        }
         let url = self.base.join("/v3/mail/send");
         Ok(Draft {
             url: url.map_err(|_| Unsuitable("invalid_url"))?,
             headers: headers(),
-            body: DraftBody::Whole(body.to_string().into_bytes()),
+            body: DraftBody::Json(body.to_string()),
         })
     }
 
@@ -281,6 +308,47 @@ impl Api for SendGrid {
         } else {
             Err("The key may not send mail: it lacks the scope mail.send.".to_owned())
         }
+    }
+
+    /// <https://www.twilio.com/docs/sendgrid/api-reference/how-to-use-the-sendgrid-v3-api/rate-limits>
+    fn figures(&self, answer: &Answer, _: Timestamp) -> Vec<Figure> {
+        let until = epoch(answer.number("x-ratelimit-reset"), Duration::from_secs(1));
+        let left = answer.calls_left("x-ratelimit-remaining", until);
+        left.into_iter().collect()
+    }
+
+    fn ask_usage(&self) -> Option<Result<HttpRequest, Unsuitable>> {
+        let url = self.base.join("/v3/user/credits");
+        let request = url.map(|url| HttpRequest {
+            method: Method::GET,
+            url,
+            headers: headers(),
+            body: bytes::Bytes::new(),
+        });
+        Some(request.map_err(|_| Unsuitable("invalid_url")))
+    }
+
+    /// <https://www.twilio.com/docs/sendgrid/api-reference/users-api/retrieve-your-credit-balance>. The
+    /// dates have no zone; UTC is assumed.
+    fn usage(&self, answer: &Answer) -> Result<Vec<Figure>, Unread> {
+        let body = answer.json();
+        if answer.status != 200 {
+            return Err(answer.unread(&messages(&body)));
+        }
+        let used = body["used"].as_u64().ok_or(Unread::Unreadable)?;
+        let bound = |name: &str| {
+            let day = body[name].as_str()?;
+            time(day).or_else(|| time(&format!("{day}T00:00:00Z")))
+        };
+        Ok(vec![Figure {
+            span: Span::Between {
+                since: bound("last_reset"),
+                until: bound("next_reset"),
+            },
+            counted: Counted::Emails,
+            used: Some(used),
+            left: body["remain"].as_u64(),
+        }])
     }
 }
 

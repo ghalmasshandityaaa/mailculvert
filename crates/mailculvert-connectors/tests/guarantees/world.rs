@@ -26,6 +26,7 @@ use mailculvert_crypto::{Keyring, NoEncryptedData, RequiredVersions, Secret};
 use mailculvert_domain::{
     error::ErrorCode,
     id::{InstanceId, SourceId},
+    settings::Settings,
     submission::{MessageClass, SourcePosition},
     time::Timestamp,
 };
@@ -404,7 +405,7 @@ impl Installation {
         connection: &Connection,
         mood: Mood,
         record: SourceRecord,
-        reserve_bytes: u64,
+        reserve_mb: u32,
     ) -> World {
         let db = Db::sqlite(&self.path.join("gateway.db")).await.unwrap();
         let usage = db.key_usage().await.unwrap();
@@ -422,7 +423,11 @@ impl Installation {
             SpoolConfig {
                 directory: self.path.join("spool"),
                 placement: Placement::default(),
-                reserve_bytes,
+                settings: {
+                    let mut settings = Settings::default();
+                    settings.delivery.disk_reserve_mb = reserve_mb;
+                    settings.into()
+                },
             },
             keyring,
             Box::new(move |ids| {
@@ -440,7 +445,7 @@ impl Installation {
                 instance: InstanceId::new(clock.now(), random()),
                 hostname: "mail.example.com".parse().unwrap(),
                 lease: Duration::from_secs(60),
-                workers: 1,
+                settings: fixture::settings(1),
                 poll: Duration::from_secs(1),
             },
         );
@@ -503,7 +508,11 @@ pub fn connectors(
         Arc::new(SystemEntropy),
         Config {
             hostname: "mail.example.com".parse().unwrap(),
-            max_size: 1024 * 1024,
+            settings: {
+                let mut settings = Settings::default();
+                settings.delivery.max_message_bytes = 1024 * 1024;
+                settings.into()
+            },
             max_recipients: 100,
             source_directory: Some(source_directory),
             poll: Duration::from_millis(100),

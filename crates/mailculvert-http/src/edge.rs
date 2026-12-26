@@ -9,9 +9,9 @@ use std::{
 
 use axum::{
     extract::{MatchedPath, Request, State},
-    http::{HeaderMap, HeaderName, HeaderValue, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse as _, Response},
 };
 use mailculvert_app::identity::Visit;
 use mailculvert_domain::{
@@ -21,7 +21,7 @@ use mailculvert_domain::{
 use tokio::time::Instant;
 
 use crate::{
-    App, Config,
+    App, Config, certificate,
     places::{Hold, Place},
     problem::Failure,
 };
@@ -41,6 +41,8 @@ pub struct Link {
     pub place: Arc<Place<IpAddr>>,
     /// Accepted beyond the limits, so that somebody can still ask how the gateway is.
     pub health_only: bool,
+    /// The connection itself is TLS.
+    pub encrypted: bool,
 }
 
 impl Link {
@@ -73,12 +75,12 @@ impl Arrival {
     }
 }
 
-/// Client address and scheme. Forwarding headers count only when a configured proxy sent them, and
+/// Client address, and whether the client used HTTPS. Forwarding headers count only when a configured proxy sent them, and
 /// only up to the first address that is not such a proxy: anybody can write the rest.
-fn origin(config: &Config, peer: IpAddr, headers: &HeaderMap) -> (IpAddr, bool) {
+fn origin(config: &Config, peer: IpAddr, encrypted: bool, headers: &HeaderMap) -> (IpAddr, bool) {
     let mut source = peer.to_canonical();
     if !config.trusts(source) {
-        return (source, false);
+        return (source, encrypted);
     }
     let hops = headers.get_all(FORWARDED_FOR).iter().rev();
     let hops = hops.flat_map(|line| line.to_str().unwrap_or("?").rsplit(','));
@@ -93,7 +95,9 @@ fn origin(config: &Config, peer: IpAddr, headers: &HeaderMap) -> (IpAddr, bool) 
     }
     let scheme = headers.get_all(FORWARDED_PROTO).iter().next_back();
     let scheme = scheme.and_then(|line| line.to_str().ok()?.rsplit(',').next());
-    let secure = scheme.is_some_and(|scheme| scheme.trim().eq_ignore_ascii_case("https"));
+    let secure = scheme.map_or(encrypted, |scheme| {
+        scheme.trim().eq_ignore_ascii_case("https")
+    });
     (source, secure)
 }
 
@@ -112,7 +116,9 @@ pub async fn edge(State(app): State<App>, mut request: Request, next: Next) -> R
     let started = Instant::now();
     let peer = request.extensions().get::<Peer>();
     let peer = peer.map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |peer| peer.0.ip());
-    let (source, secure) = origin(&app.config, peer, request.headers());
+    let link = request.extensions().get::<Link>();
+    let encrypted = link.is_some_and(|link| link.encrypted);
+    let (source, secure) = origin(&app.config, peer, encrypted, request.headers());
     let id = RequestId::new(app.clock.now(), app.random());
     let arrival = Arrival {
         request: id,
@@ -136,8 +142,16 @@ pub async fn edge(State(app): State<App>, mut request: Request, next: Next) -> R
     let link = request.extensions().get::<Link>();
     let is_refused = link.is_some_and(|link| link.health_only) && !is_health;
 
+    // A certificate authority comes without TLS, and so does whoever asks from this machine how it is.
+    let must_encrypt = app.config.redirect_to_https
+        && !secure
+        && !is_health
+        && !path.starts_with(certificate::CHALLENGES);
+
     let mut response = if is_refused {
         overloaded().render(id)
+    } else if must_encrypt {
+        use_https(&app, &request, id)
     } else {
         match tokio::time::timeout(limit, next.run(request)).await {
             Ok(response) => response,
@@ -165,6 +179,27 @@ pub async fn edge(State(app): State<App>, mut request: Request, next: Next) -> R
         tracing::info!(event = "http.request", request = %id, %method, route, status, millis);
     }
     response
+}
+
+/// Sends browsers to the public address. Anything but a page load has sent what it had to say already, and must
+/// not get used to that.
+fn use_https(app: &App, request: &Request, id: RequestId) -> Response {
+    let target = request
+        .uri()
+        .path_and_query()
+        .map_or("/", |path| path.as_str());
+    let target = format!("{}{target}", app.config.public_url.trim_end_matches('/'));
+    match HeaderValue::from_str(&target) {
+        Ok(target) if matches!(*request.method(), Method::GET | Method::HEAD) => {
+            // Not permanent: browsers would keep it after somebody switched it off.
+            (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, target)]).into_response()
+        }
+        _ => {
+            let detail = "This address takes no data without encryption. Use the HTTPS address, and replace \
+                          the password, token or key that was sent here.";
+            Failure::with_detail(ErrorCode::PermissionDenied, detail).render(id)
+        }
+    }
 }
 
 pub fn overloaded() -> Failure {
@@ -218,12 +253,26 @@ mod tests {
     }
 
     #[test]
+    fn tls_counts_unless_a_trusted_proxy_says_otherwise() {
+        let mut config = Config::new("mx.example.com".parse().unwrap());
+        let ip = "10.0.0.1".parse().unwrap();
+        let plain = headers(&[(FORWARDED_PROTO, "http")]);
+        assert!(
+            origin(&config, ip, true, &plain).1,
+            "anybody can write that"
+        );
+        config.trusted_proxies = vec!["10.0.0.0/8".parse().unwrap()];
+        assert!(!origin(&config, ip, true, &plain).1);
+        assert!(origin(&config, ip, true, &headers(&[])).1);
+    }
+
+    #[test]
     fn forwarding_headers_count_only_from_a_trusted_proxy() {
         let mut config = Config::new("mx.example.com".parse().unwrap());
         let forged = headers(&[(FORWARDED_FOR, "198.51.100.1"), (FORWARDED_PROTO, "https")]);
         let ip = |text: &str| text.parse::<IpAddr>().unwrap();
         assert_eq!(
-            origin(&config, ip("10.0.0.1"), &forged),
+            origin(&config, ip("10.0.0.1"), false, &forged),
             (ip("10.0.0.1"), false),
             "off by default"
         );
@@ -253,11 +302,11 @@ mod tests {
             ),
             (vec![(FORWARDED_PROTO, "https, http")], ("10.0.0.1", false)),
         ] {
-            let (source, secure) = origin(&config, ip("::ffff:10.0.0.1"), &headers(&lines));
+            let (source, secure) = origin(&config, ip("::ffff:10.0.0.1"), false, &headers(&lines));
             assert_eq!((source, secure), (ip(expected.0), expected.1), "{lines:?}");
         }
         assert_eq!(
-            origin(&config, ip("192.0.2.1"), &forged),
+            origin(&config, ip("192.0.2.1"), false, &forged),
             (ip("192.0.2.1"), false)
         );
     }

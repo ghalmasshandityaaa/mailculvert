@@ -581,7 +581,7 @@ impl Runner {
         let mut patience = Patience::new(self, stop);
         loop {
             let mut submitter = self.record.submitter(position.clone());
-            submitter.max_size = submitter.max_size.min(config.max_size);
+            submitter.max_size = submitter.max_size.min(self.shared.max_size());
             submitter.max_recipients = submitter.max_recipients.min(config.max_recipients);
             let content = match &message.content {
                 Content::Structured(parts) => intake::Content::Structured(parts.structured()),
@@ -665,7 +665,8 @@ impl Runner {
             client: None,
             sender: message.sender.clone(),
             recipients: message.recipients.clone(),
-            class: message.class.unwrap_or(usual),
+            class: message.class,
+            usual_class: usual,
             send_at: message.send_at,
             expires_at: message.expires_at,
             idempotency_key: message.idempotency_key.clone(),

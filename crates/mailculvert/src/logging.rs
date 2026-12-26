@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -46,6 +46,14 @@ pub struct Logging {
 pub struct Logs {
     pub recent: Arc<LogBuffer>,
     pub dropped: Arc<dyn Fn() -> u64 + Send + Sync>,
+    keep_days: Arc<AtomicU32>,
+}
+
+impl Logs {
+    /// How long files stay. Until this is known none is removed for its age.
+    pub fn keep(&self, days: u32) {
+        self.keep_days.store(days, Ordering::Relaxed);
+    }
 }
 
 impl From<LogLevel> for Level {
@@ -89,7 +97,12 @@ impl Logging {
         let failed = Arc::new(AtomicU64::new(0));
         let directory = config.data_dir.join("logs");
         // Mail goes on without the files.
-        let opened = LogFiles::open(directory, Limits::default(), Arc::clone(&failed));
+        let keep_days = Arc::new(AtomicU32::new(0));
+        let limits = Limits {
+            keep_days: Arc::clone(&keep_days),
+            ..Limits::default()
+        };
+        let opened = LogFiles::open(directory, limits, Arc::clone(&failed));
         let (file, problem) = match opened {
             Ok(files) => {
                 let (file, guard) = queue("log-files", files);
@@ -130,7 +143,11 @@ impl Logging {
             tracing::warn!(event = "log.files_unavailable", %error);
         }
         Ok(Self {
-            logs: Logs { recent, dropped },
+            logs: Logs {
+                recent,
+                dropped,
+                keep_days,
+            },
             _writers: writers,
         })
     }
@@ -211,7 +228,8 @@ struct Limits {
     turn: Duration,
     /// Besides the current one.
     files: u32,
-    keep: Duration,
+    /// Zero while the settings are not loaded.
+    keep_days: Arc<AtomicU32>,
 }
 
 impl Default for Limits {
@@ -219,8 +237,9 @@ impl Default for Limits {
         Self {
             bytes: 10 * 1024 * 1024,
             turn: Duration::from_secs(86_400),
-            files: 10,
-            keep: Duration::from_secs(14 * 86_400),
+            // As many as the longest time has days, and some more for busy ones.
+            files: 375,
+            keep_days: Arc::default(),
         }
     }
 }
@@ -232,6 +251,8 @@ struct LogFiles {
     file: File,
     bytes: u64,
     since: SystemTime,
+    /// By which old files were last looked for.
+    kept_days: u32,
     /// Events that could not be written.
     failed: Arc<AtomicU64>,
 }
@@ -248,16 +269,15 @@ impl LogFiles {
         let path = directory.join("mailculvert.log");
         let file = open_log(&path)?;
         let metadata = file.metadata()?;
-        let files = Self {
+        Ok(Self {
             path,
             limits,
             file,
             bytes: metadata.len(),
             since: metadata.created().unwrap_or_else(|_| SystemTime::now()),
+            kept_days: 0,
             failed,
-        };
-        files.remove_old();
-        Ok(files)
+        })
     }
 
     fn older(&self, number: u32) -> PathBuf {
@@ -266,12 +286,17 @@ impl LogFiles {
         name.into()
     }
 
-    fn remove_old(&self) {
+    fn remove_old(&mut self) {
+        self.kept_days = self.limits.keep_days.load(Ordering::Relaxed);
+        if self.kept_days == 0 {
+            return;
+        }
+        let keep = Duration::from_secs(u64::from(self.kept_days) * 86_400);
         for number in 1..=self.limits.files {
             let path = self.older(number);
             let modified = fs::metadata(&path).and_then(|file| file.modified());
             let age = modified.ok().and_then(|at| at.elapsed().ok());
-            if age.is_some_and(|age| age > self.limits.keep) {
+            if age.is_some_and(|age| age > keep) {
                 let _ = fs::remove_file(path);
             }
         }
@@ -304,6 +329,9 @@ impl Write for LogFiles {
         } else {
             Ok(())
         };
+        if self.kept_days != self.limits.keep_days.load(Ordering::Relaxed) {
+            self.remove_old();
+        }
         match rotated.and_then(|()| self.file.write_all(event)) {
             Ok(()) => self.bytes += event.len() as u64,
             Err(_) => {
@@ -336,11 +364,12 @@ mod tests {
     #[test]
     fn files_turn_over_by_size_and_age_and_old_ones_go() {
         let directory = crate::testing::directory("log-files");
+        let days = Arc::new(AtomicU32::new(0));
         let limits = || Limits {
             bytes: 10,
             turn: Duration::from_secs(60),
             files: 2,
-            keep: Duration::from_secs(1000),
+            keep_days: Arc::clone(&days),
         };
         let failed = Arc::new(AtomicU64::new(0));
         let open = || LogFiles::open(directory.clone(), limits(), Arc::clone(&failed)).unwrap();
@@ -363,10 +392,16 @@ mod tests {
             .write(true)
             .open(directory.join("mailculvert.log.1"))
             .unwrap();
-        old.set_modified(SystemTime::now() - Duration::from_secs(2000))
+        old.set_modified(SystemTime::now() - Duration::from_secs(2 * 86_400))
             .unwrap();
         files.write_all(b"f\n").unwrap();
         assert_eq!(read("mailculvert.log"), "f\n");
+        assert!(directory.join("mailculvert.log.2").exists(), "nobody knows");
+        days.store(3, Ordering::Relaxed);
+        files.write_all(b"g\n").unwrap();
+        assert!(directory.join("mailculvert.log.2").exists(), "not old yet");
+        days.store(1, Ordering::Relaxed);
+        files.write_all(b"h\n").unwrap();
         assert!(!directory.join("mailculvert.log.2").exists(), "it was old");
 
         fs::remove_dir_all(&directory).unwrap();

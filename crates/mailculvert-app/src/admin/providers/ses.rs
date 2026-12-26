@@ -1,4 +1,4 @@
-use super::{Field, FieldKind, ProviderManifest, TRANSPORT, required};
+use super::{Field, FieldKind, ProviderManifest, TRANSPORT, UsageApi, required};
 
 pub(super) const FORM: ProviderManifest = ProviderManifest {
     kind: "ses",
@@ -14,6 +14,9 @@ pub(super) const FORM: ProviderManifest = ProviderManifest {
     ],
     capture_only: false,
     verification: "Verify the sending domain in the SES console first, in the same region.",
+    usage: Some(UsageApi {
+        permission: Some("the IAM action ses:GetAccount"),
+    }),
     fixed: &[],
 };
 

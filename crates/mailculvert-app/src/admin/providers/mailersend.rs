@@ -1,4 +1,4 @@
-use super::{Field, FieldKind, ProviderManifest, TRANSPORT, required};
+use super::{Field, FieldKind, ProviderManifest, TRANSPORT, UsageApi, required};
 
 pub(super) const FORM: ProviderManifest = ProviderManifest {
     kind: "mailersend",
@@ -8,6 +8,11 @@ pub(super) const FORM: ProviderManifest = ProviderManifest {
     capture_only: false,
     verification: "Verify the sending domain in MailerSend first. To register a webhook, save any \
         signing secret here, then replace it with the one that MailerSend shows.",
+    usage: Some(UsageApi {
+        permission: Some(
+            "a token that may read the API quota; MailerSend does not say which scope that is",
+        ),
+    }),
     fixed: &[],
 };
 

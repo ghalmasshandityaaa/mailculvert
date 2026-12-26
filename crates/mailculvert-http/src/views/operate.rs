@@ -2,7 +2,7 @@
 
 use mailculvert_app::operate;
 use mailculvert_domain::{
-    quota::{Forecast, LimitOwner, Period, Purpose, Unit},
+    quota::{Forecast, LimitOwner, Period, Purpose, ReadingState, Unit},
     replay::ReplayRefusal,
     routing::{Decision, Policy, PolicyDocument, Route, Step},
     state::{JobState, OperatorOrder},
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
 
-use super::{Addresses, Attempt, code, texts, time};
+use super::{Addresses, Attempt, Money, code, texts, time};
 
 // Queue -----------------------------------------------------------------------------------
 
@@ -609,13 +609,46 @@ impl From<&LimitOwner> for LimitOwnerRef {
     }
 }
 
+/// The unit of a limit. A budget counts money.
+#[derive(ToSchema)]
+#[schema(rename_all = "snake_case")]
+#[expect(dead_code, reason = "only describes `quota::Unit`")]
+pub enum LimitUnit {
+    Messages,
+    Recipients,
+    Bytes,
+}
+
+#[derive(ToSchema)]
+#[schema(rename_all = "snake_case")]
+#[expect(dead_code, reason = "only describes `quota::Purpose`")]
+pub enum LimitPurpose {
+    Cap,
+    FreeAllowance,
+}
+
+/// How asking the provider for its own count goes.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ProviderReading {
+    #[schema(value_type = code::ReadingState)]
+    pub state: ReadingState,
+    /// What the provider said, if it refused.
+    #[schema(required)]
+    pub detail: Option<String>,
+    /// The last answer that could be read.
+    #[schema(required)]
+    pub read_at: Option<String>,
+    #[schema(required)]
+    pub next_at: Option<String>,
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct QuotaLimit {
     pub id: String,
     pub owner: LimitOwnerRef,
-    #[schema(value_type = code::LimitPurpose)]
+    #[schema(value_type = LimitPurpose)]
     pub purpose: Purpose,
-    #[schema(value_type = code::LimitUnit)]
+    #[schema(value_type = LimitUnit)]
     pub unit: Unit,
     pub cap: u64,
     #[schema(value_type = super::document::Period)]
@@ -627,6 +660,15 @@ pub struct QuotaLimit {
     pub consumed: Option<u64>,
     #[schema(required)]
     pub reserved: Option<u64>,
+    /// What the provider counted beyond `consumed`, because others send through the same account.
+    #[schema(required)]
+    pub elsewhere: Option<u64>,
+    /// Left to those others. What they used comes out of it first.
+    #[schema(required)]
+    pub kept_free: Option<u64>,
+    /// Null when the gateway does not ask the provider.
+    #[schema(required)]
+    pub provider_reading: Option<ProviderReading>,
     pub remaining: u64,
     pub next_reset_at: String,
     /// When it runs out if use goes on like in the last hour. Null when it does not, or when there is
@@ -650,6 +692,17 @@ impl QuotaLimit {
             is_shared,
             consumed: own(usage.consumed),
             reserved: own(usage.reserved),
+            elsewhere: own(usage.elsewhere),
+            kept_free: own(record.limit.kept_free()),
+            provider_reading: limit
+                .reading
+                .filter(|_| !is_shared)
+                .map(|reading| ProviderReading {
+                    state: reading.state,
+                    detail: reading.detail,
+                    read_at: reading.read_at.map(time),
+                    next_at: reading.next_at.map(time),
+                }),
             remaining: record.limit.remaining(usage),
             next_reset_at: time(limit.next_reset_at),
             exhausted_at: match limit.forecast {
@@ -689,6 +742,134 @@ pub struct LimitPeriod {
     pub at: String,
     pub consumed: u64,
     pub reserved: u64,
+    pub elsewhere: u64,
+}
+
+// Budgets ---------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetOwnerKind {
+    Account,
+    Workspace,
+    Project,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetOwnerRef {
+    #[schema(inline)]
+    pub kind: BudgetOwnerKind,
+    pub id: String,
+}
+
+impl BudgetOwnerRef {
+    pub fn parse(&self) -> Option<LimitOwner> {
+        let kind = match self.kind {
+            BudgetOwnerKind::Account => "account",
+            BudgetOwnerKind::Workspace => "workspace",
+            BudgetOwnerKind::Project => "project",
+        };
+        LimitOwner::from_parts(kind, &self.id).ok()
+    }
+}
+
+/// How the month ends if money is spent like so far.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BudgetForecast {
+    #[schema(required)]
+    pub spent: Option<Money>,
+    pub spent_percent: u64,
+    /// Null when the budget lasts.
+    #[schema(required)]
+    pub reached_at: Option<String>,
+}
+
+/// Money for a calendar month, by the prices of the accounts at the time of sending. An estimate, never an invoice.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct Budget {
+    pub id: String,
+    pub owner: BudgetOwnerRef,
+    /// Amounts are null when mail may go through an account that the instance shares and whose price the caller
+    /// may not see.
+    #[schema(required)]
+    pub amount: Option<Money>,
+    #[schema(required)]
+    pub spent: Option<Money>,
+    /// For attempts that run now.
+    #[schema(required)]
+    pub reserved: Option<Money>,
+    pub spent_percent: u64,
+    pub currency: String,
+    /// Of the calendar whose months count.
+    pub zone: String,
+    /// Mail of these classes waits when nothing is left. All other mail goes on.
+    #[schema(value_type = Vec<code::MessageClass>)]
+    pub stops: Vec<MessageClass>,
+    /// What was sent before does not count.
+    pub counted_from: String,
+    pub resets_at: String,
+    /// Null in the first day.
+    #[schema(required)]
+    pub forecast: Option<BudgetForecast>,
+    /// Enabled accounts whose mail does not count, because they have no price or one in another currency. Empty
+    /// when the amounts are left out.
+    pub uncounted_account_ids: Vec<String>,
+    pub version: i64,
+}
+
+impl Budget {
+    pub fn new(budget: operate::BudgetUse, hides_amounts: bool) -> Self {
+        let limit = &budget.record.limit;
+        let terms = limit.terms();
+        let currency = terms.map_or_else(String::new, |terms| terms.currency.to_string());
+        let money = |micros| {
+            (!hides_amounts).then(|| Money {
+                micros,
+                currency: currency.clone(),
+            })
+        };
+        let percent = |micros: u64| {
+            let percent = u128::from(micros) * 100 / u128::from(limit.cap());
+            u64::try_from(percent).unwrap_or(u64::MAX)
+        };
+        let kind = match limit.owner() {
+            LimitOwner::Project(_) => BudgetOwnerKind::Project,
+            LimitOwner::Workspace(_) => BudgetOwnerKind::Workspace,
+            _ => BudgetOwnerKind::Account,
+        };
+        let uncounted = if hides_amounts {
+            Vec::new()
+        } else {
+            budget.uncounted
+        };
+        Self {
+            id: limit.id().to_string(),
+            owner: BudgetOwnerRef {
+                kind,
+                id: limit.owner().id(),
+            },
+            amount: money(limit.cap()),
+            spent: money(budget.usage.consumed),
+            reserved: money(budget.usage.reserved),
+            spent_percent: percent(budget.usage.consumed),
+            zone: match limit.period() {
+                Period::Month { zone, .. } => zone.as_str().to_owned(),
+                _ => String::new(),
+            },
+            stops: terms.map(|terms| terms.stops.clone()).unwrap_or_default(),
+            counted_from: time(budget.record.counted_from),
+            resets_at: time(budget.resets_at),
+            forecast: budget.projection.map(|forecast| BudgetForecast {
+                spent: money(forecast.spent),
+                spent_percent: percent(forecast.spent),
+                reached_at: forecast.reached_at.map(time),
+            }),
+            uncounted_account_ids: uncounted.iter().map(ToString::to_string).collect(),
+            version: budget.record.version,
+            currency,
+        }
+    }
 }
 
 // Suppressions ----------------------------------------------------------------------------

@@ -1,4 +1,5 @@
-//! The certificate of the SMTP listeners: generated on first start, or the operator's own files.
+//! The certificate of the TLS listeners: generated on first start, the operator's own files, or from an
+//! authority (see [`crate::acme`]).
 //!
 //! The generated private key is a file with mode 0600 and not sealed with the keyring. Retiring a master
 //! key counts the encrypted values in the database only, so a sealed file would become unreadable unnoticed,
@@ -13,6 +14,8 @@ use std::{
     time::Duration,
 };
 
+use mailculvert_app::certificate::{CertificateSource, Certified, ServedCertificate};
+use mailculvert_domain::time::Timestamp;
 use rustls::{
     ServerConfig,
     crypto::aws_lc_rs::default_provider,
@@ -20,6 +23,7 @@ use rustls::{
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
 };
+use x509_parser::{extensions::GeneralName, prelude::FromDer as _, prelude::X509Certificate};
 
 use crate::{
     Fatal,
@@ -43,13 +47,87 @@ enum Unusable {
 pub struct Certificate {
     certificate: PathBuf,
     private_key: PathBuf,
-    current: RwLock<Arc<CertifiedKey>>,
+    current: RwLock<Current>,
+}
+
+#[derive(Clone, Debug)]
+struct Current {
+    key: Arc<CertifiedKey>,
+    source: CertificateSource,
 }
 
 impl ResolvesServerCert for Certificate {
     fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(self.current())
+        Some(self.current().key)
     }
+}
+
+impl Certified for Certificate {
+    fn served(&self) -> ServedCertificate {
+        let Current { key, source } = self.current();
+        let described = key.cert.first().map(|leaf| describe_der(leaf));
+        ServedCertificate {
+            source,
+            ..described.unwrap_or_else(unknown)
+        }
+    }
+}
+
+const fn unknown() -> ServedCertificate {
+    ServedCertificate {
+        source: CertificateSource::Managed,
+        names: Vec::new(),
+        issued_at: None,
+        expires_at: None,
+    }
+}
+
+/// Without what cannot be read. The source is up to the caller.
+fn describe_der(leaf: &[u8]) -> ServedCertificate {
+    let Ok((_, parsed)) = X509Certificate::from_der(leaf) else {
+        return unknown();
+    };
+    let names = parsed.subject_alternative_name().ok().flatten();
+    let names = names.map(|extension| &extension.value.general_names);
+    let names = names.into_iter().flatten().filter_map(|name| match name {
+        GeneralName::DNSName(name) => Some((*name).to_owned()),
+        _ => None,
+    });
+    let at = |seconds: i64| Some(Timestamp::from_micros(seconds.checked_mul(1_000_000)?));
+    ServedCertificate {
+        names: names.collect(),
+        issued_at: at(parsed.validity().not_before.timestamp()),
+        expires_at: at(parsed.validity().not_after.timestamp()),
+        ..unknown()
+    }
+}
+
+/// The first certificate of a PEM text.
+pub fn leaf(pem: &[u8]) -> Option<CertificateDer<'static>> {
+    CertificateDer::pem_slice_iter(pem).next()?.ok()
+}
+
+pub fn describe(pem: &[u8]) -> ServedCertificate {
+    leaf(pem).map_or_else(unknown, |leaf| describe_der(&leaf))
+}
+
+/// Certificates and their private key in one text.
+pub fn read_pem(pem: &[u8]) -> Result<Arc<CertifiedKey>, UnusablePem> {
+    let chain = CertificateDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_slice(pem)?;
+    Ok(Arc::new(CertifiedKey::from_der(
+        chain,
+        key,
+        &default_provider(),
+    )?))
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum UnusablePem {
+    #[error("it is not valid PEM")]
+    Unreadable(#[from] rustls::pki_types::pem::Error),
+    #[error("certificate and private key do not fit together")]
+    Rejected(#[from] rustls::Error),
 }
 
 fn read_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>, Unusable> {
@@ -102,39 +180,68 @@ impl Certificate {
             };
             Fatal::caused(advice, error)
         })?;
+        let source = match files {
+            Some(_) => CertificateSource::Files,
+            None => CertificateSource::Generated,
+        };
         Ok(Arc::new(Self {
             certificate,
             private_key,
-            current: RwLock::new(current),
+            current: RwLock::new(Current {
+                key: current,
+                source,
+            }),
         }))
     }
 
-    pub fn server_config(self: &Arc<Self>) -> Result<Arc<ServerConfig>, Fatal> {
+    /// Uses the certificate of an authority from now on. Sessions keep the one that they have.
+    pub fn install(&self, pem: &str) -> Result<(), UnusablePem> {
+        self.replace(Current {
+            key: read_pem(pem.as_bytes())?,
+            source: CertificateSource::Managed,
+        });
+        Ok(())
+    }
+
+    /// `protocols` are those that a client can choose from in the handshake (ALPN).
+    pub fn server_config(
+        self: &Arc<Self>,
+        protocols: &[&[u8]],
+    ) -> Result<Arc<ServerConfig>, Fatal> {
         let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
             .with_safe_default_protocol_versions()
             .map_err(|error| Fatal::caused("TLS cannot be set up", error))?;
         let resolver = Arc::clone(self);
-        let config = config.with_no_client_auth().with_cert_resolver(resolver);
+        let mut config = config.with_no_client_auth().with_cert_resolver(resolver);
+        config.alpn_protocols = protocols.iter().map(|name| name.to_vec()).collect();
         Ok(Arc::new(config))
     }
 
-    fn current(&self) -> Arc<CertifiedKey> {
+    fn current(&self) -> Current {
         let current = self.current.read().unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(&current)
+        current.clone()
+    }
+
+    fn replace(&self, new: Current) {
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = new;
     }
 
     /// Whether there was a new certificate. While only one of the files is replaced this fails and keeps
     /// the old certificate.
     fn reload(&self) -> Result<bool, Unusable> {
         let chain = read_chain(&self.certificate)?;
-        if chain == self.current().cert {
+        let current = self.current();
+        if chain == current.key.cert {
             return Ok(false);
         }
-        let new = read_key(chain, &self.private_key)?;
-        *self.current.write().unwrap_or_else(PoisonError::into_inner) = new;
+        self.replace(Current {
+            key: read_key(chain, &self.private_key)?,
+            ..current
+        });
         Ok(true)
     }
 
+    /// Follows the files. Not for a gateway whose certificate comes from an authority.
     pub async fn watch(self: Arc<Self>) -> Result<(), Fatal> {
         loop {
             tokio::time::sleep(CHECK_INTERVAL).await;
@@ -193,7 +300,12 @@ mod tests {
     #[test]
     fn a_generated_certificate_is_private_and_kept() {
         let data = crate::testing::directory("tls-generated");
-        let open = |name| Certificate::load(None, &data, [name; 2]).unwrap().current();
+        let open = |name| {
+            Certificate::load(None, &data, [name; 2])
+                .unwrap()
+                .current()
+                .key
+        };
         let first = open("mx.example.com");
         assert_eq!(open("mx.example.com").cert, first.cert);
         assert_ne!(open("other.example.com").cert, first.cert);
@@ -220,9 +332,29 @@ mod tests {
 
         fs::write(&files.certificate, new.cert.pem()).unwrap();
         assert!(matches!(used.reload(), Err(Unusable::Rejected(_))));
-        assert_eq!(used.current().cert, [old.cert.der().clone()]);
+        assert_eq!(used.current().key.cert, [old.cert.der().clone()]);
         fs::write(&files.private_key, new.signing_key.serialize_pem()).unwrap();
         assert!(used.reload().unwrap());
-        assert_eq!(used.current().cert, [new.cert.der().clone()]);
+        assert_eq!(used.current().key.cert, [new.cert.der().clone()]);
+    }
+
+    #[test]
+    fn a_managed_certificate_replaces_the_generated_one_and_is_described() {
+        let data = crate::testing::directory("tls-managed");
+        let used = Certificate::load(None, &data, ["mx.example.com"; 2]).unwrap();
+        let served = used.served();
+        assert_eq!(served.source, CertificateSource::Generated);
+        assert_eq!(served.names, ["mx.example.com"]);
+
+        let names = ["mx.example.com", "smtp.example.com"].map(str::to_owned);
+        let new = rcgen::generate_simple_self_signed(names.clone()).unwrap();
+        assert!(used.install(&new.cert.pem()).is_err(), "it has no key");
+        assert_eq!(used.served(), served);
+        let pem = format!("{}{}", new.cert.pem(), new.signing_key.serialize_pem());
+        used.install(&pem).unwrap();
+        let served = used.served();
+        assert_eq!(served.source, CertificateSource::Managed);
+        assert_eq!(served.names, names);
+        assert!(served.expires_at > served.issued_at);
     }
 }

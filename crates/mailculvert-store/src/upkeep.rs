@@ -1,19 +1,21 @@
 //! Removal of rows whose time is over.
 
-use mailculvert_app::{operate::PAYLOAD_RETENTION, ports::StoreError};
-use mailculvert_domain::time::Timestamp;
+use mailculvert_app::ports::StoreError;
+use mailculvert_domain::{settings::cutoff, time::Timestamp};
 
 use crate::{
     Store,
     db::{End, transact},
     dialect::{Arg, args, marks},
     error::Fault,
+    history::BODIES,
+    settings,
 };
 
 impl Store {
     /// Deletes up to `limit` idempotency records, sessions, codes, invitations and used challenges
-    /// each that have expired, and as many bodies whose retention is over. Provider events that wait for an attempt lose the address after
-    /// a day. Goes on with the cancellation of mail in archived projects that was interrupted. Returns how
+    /// each that have expired, and as many bodies, messages and other records whose retention is over.
+    /// Provider events that wait for an attempt lose the address after a day. Goes on with the cancellation of mail in archived projects that was interrupted. Returns how
     /// many; call it again while that is more than zero.
     pub async fn purge_expired(&self, now: Timestamp, limit: u32) -> Result<u64, StoreError> {
         let limit = i64::from(limit);
@@ -71,22 +73,20 @@ impl Store {
         });
         Ok(purged?
             + self.purge_payloads(now, limit).await?
+            + self.purge_history(now, limit).await?
             + self.purge_sources(now, limit).await?
+            + self.purge_outcomes(now, limit).await?
             + self.cancel_waiting(now, limit).await?)
     }
 
-    /// Removes bodies [`PAYLOAD_RETENTION`] after the last message that uses them has ended, with their
-    /// keys. A spooled file goes later, with the orphans. The row stays, for the messages that name it.
+    /// Removes bodies with their keys when no message has needed them for as long as the settings say. A spooled
+    /// file goes later, with the orphans. The row stays, for the messages that name it.
     async fn purge_payloads(&self, now: Timestamp, limit: i64) -> Result<u64, Fault> {
-        let retention = i64::try_from(PAYLOAD_RETENTION.as_micros()).unwrap_or(i64::MAX);
-        let ended = Timestamp::from_micros(now.as_micros().saturating_sub(retention));
-        let in_use = "EXISTS (SELECT 1 FROM messages m WHERE m.payload_id = p.id
-                        AND (m.finished_at IS NULL OR m.finished_at > ?))";
-        let sql = format!(
-            "SELECT p.id FROM payloads p WHERE p.deleted_at IS NULL AND p.created_at <= ? AND NOT {in_use}
-             ORDER BY p.created_at LIMIT ?"
-        );
         let mut tx = self.db.read().await?;
+        let kept = settings::current(&mut tx).await?.settings.retention;
+        let ended = cutoff(now, kept.body_days);
+        let sql =
+            format!("SELECT p.id FROM payloads p WHERE {BODIES} ORDER BY p.created_at LIMIT ?");
         let rows = tx.rows(sql, &args![ended, ended, limit]).await?;
         drop(tx);
         let mut purged = 0;
@@ -98,8 +98,8 @@ impl Store {
                 if tx.execute(lock, &args![id]).await? == 0 {
                     return Ok(End::Rollback(0));
                 }
-                let used = format!("SELECT p.id FROM payloads p WHERE p.id = ? AND {in_use}");
-                if tx.row(used, &args![id, ended]).await?.is_some() {
+                let unused = format!("SELECT p.id FROM payloads p WHERE p.id = ? AND {BODIES}");
+                if tx.row(unused, &args![id, ended, ended]).await?.is_none() {
                     return Ok(End::Rollback(0));
                 }
                 tx.execute(

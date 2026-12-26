@@ -20,8 +20,8 @@ use mailculvert_app::ports::{
 use mailculvert_domain::{
     id::{AttemptId, MessageId},
     submission::{
-        BodyRef, Content, EmailAddress, EnvelopeSender, HeaderMailbox, Headers, RawContent,
-        StructuredBody, StructuredContent,
+        Attachment, Attachments, BodyRef, Content, EmailAddress, EnvelopeSender, HeaderMailbox,
+        Headers, RawContent, StructuredBody, StructuredContent,
     },
     time::Timestamp,
 };
@@ -438,13 +438,37 @@ impl Stored {
                 name: Some("Shop".parse().unwrap()),
                 address: "shop@example.com".parse().unwrap(),
             },
+            authors: "shop@example.com".parse::<EmailAddress>().unwrap().into(),
             reply_to: Vec::new(),
             to: mailboxes(to),
             cc: mailboxes(cc),
             subject: "canary-subject".parse().unwrap(),
             headers: Headers::default(),
             body: StructuredBody::TextAndHtml { text, html },
+            attachments: Attachments::default(),
         }));
+        stored
+    }
+
+    /// A structured message with these files: name, type, content ID and content.
+    pub fn with_files(files: &[(&str, &str, Option<&str>, &[u8])]) -> Self {
+        let mut stored = Self::structured("t", "h", &["a@x.test"], &[]);
+        let contents = files
+            .iter()
+            .map(|(.., content)| Bytes::copy_from_slice(content));
+        // Neither chunks nor groups of three bytes end where a file does.
+        let all: Vec<u8> = stored.chunks.drain(..).chain(contents).flatten().collect();
+        stored.chunks = all.chunks(7).map(Bytes::copy_from_slice).collect();
+        let files = files.iter().map(|(name, kind, id, content)| Attachment {
+            name: name.parse().unwrap(),
+            media_type: kind.parse().unwrap(),
+            content_id: id.map(|id| id.parse().unwrap()),
+            body: part(content),
+        });
+        let Content::Structured(content) = &mut stored.content else {
+            panic!("not structured");
+        };
+        content.attachments = files.collect::<Vec<_>>().try_into().unwrap();
         stored
     }
 

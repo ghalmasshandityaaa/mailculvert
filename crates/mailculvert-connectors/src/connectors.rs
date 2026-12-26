@@ -14,6 +14,7 @@ use std::{
 use futures_util::FutureExt;
 use mailculvert_app::{
     ports::{BoxFuture, Clock, Entropy, TestStatus, TestStep},
+    settings::LiveSettings,
     sources::{
         InputSet, SourceHealth, SourceJournal, SourceKinds, SourceRecord, SourceState, SourceStore,
         StoredSource,
@@ -36,8 +37,8 @@ use crate::{
 pub struct Config {
     /// Named in the `Received` field of raw messages.
     pub hostname: DomainName,
-    /// What the gateway accepts at all. A source may have lower limits.
-    pub max_size: u64,
+    /// Followed while they run: what the gateway accepts at all. A source may have lower limits.
+    pub settings: LiveSettings,
     pub max_recipients: u32,
     /// The only directory whose SQLite files can be sources. `None` turns that kind off.
     pub source_directory: Option<PathBuf>,
@@ -72,9 +73,14 @@ impl Shared {
         bytes
     }
 
+    /// The largest message that the gateway accepts.
+    pub fn max_size(&self) -> u64 {
+        self.config.settings.get().delivery.max_message_bytes
+    }
+
     /// The largest message of this source that is worth reading.
     pub fn limit(&self, record: &SourceRecord) -> u64 {
-        max_source_size(record.max_size.min(self.config.max_size))
+        max_source_size(record.max_size.min(self.max_size()))
     }
 
     /// Bytes that one source may leave waiting in the gateway.
@@ -159,7 +165,7 @@ impl Connectors {
                 egress,
                 clock,
                 entropy,
-                memory: Arc::new(Memory::new(config.max_size)),
+                memory: Arc::new(Memory::new(config.settings.clone())),
                 sources: AtomicUsize::new(0),
                 config,
                 stopping: CancellationToken::new(),

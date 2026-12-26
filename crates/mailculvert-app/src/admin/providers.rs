@@ -46,6 +46,12 @@ pub struct Field {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub struct UsageApi {
+    /// What the credentials need for it beyond sending, in words. Then it is off until somebody turns it on.
+    pub permission: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct ProviderManifest {
     pub kind: &'static str,
     pub name: &'static str,
@@ -53,6 +59,8 @@ pub struct ProviderManifest {
     pub fields: &'static [Field],
     pub capture_only: bool,
     pub verification: &'static str,
+    /// The HTTP connection can ask how much the provider counts as used.
+    pub usage: Option<UsageApi>,
     /// Settings that the operator cannot choose.
     fixed: &'static [(&'static str, &'static str)],
 }
@@ -117,6 +125,11 @@ impl ProviderManifest {
         PROVIDERS.iter().find(|manifest| manifest.kind == kind)
     }
 
+    /// Whether the value of this setting is no choice.
+    pub(crate) fn fixes(&self, setting: &str) -> bool {
+        self.fixed.iter().any(|(name, _)| *name == setting)
+    }
+
     pub const fn account_kind(&self) -> AccountKind {
         if self.capture_only {
             AccountKind::CaptureOnly
@@ -140,7 +153,7 @@ impl ProviderManifest {
 
     /// Checks the settings and secrets of a request against the fields. The errors never repeat a
     /// value, because a secret may have been put into the wrong place.
-    pub(super) fn check(
+    pub(crate) fn check(
         &self,
         settings: &Map<String, Value>,
         mut secrets: Vec<(String, Secret<String>)>,

@@ -14,6 +14,7 @@ use mailculvert_domain::{
     id::{AccountId, InstanceId, JobId, RecipientId},
     retry::InvalidBreakerPolicy,
     routing::{Decision, Policy, Request},
+    settings::Settings,
     state::{BreakerState, InvalidTransition, RecipientState},
     submission::{DomainName, MessageClass, Recipients},
     time::Timestamp,
@@ -33,6 +34,7 @@ use crate::{
     },
     runtime::{LONGEST_QUEUE, Overrides, Providers, Question, Runtime, lock},
     schedule::{Shares, Slot, Slots},
+    settings::LiveSettings,
 };
 
 /// After this many claims that found jobs, every class is asked again. With an endless backlog of
@@ -55,8 +57,9 @@ const RECORDING_TIME: Duration = Duration::from_secs(2);
 pub struct Config {
     pub instance: InstanceId,
     pub lease: Duration,
-    /// Jobs decided at the same time. Sending is bounded by each account's own permits.
-    pub workers: usize,
+    /// Followed while it runs: jobs decided at the same time, how long an attempt may take, and the limits
+    /// of policies that name none. Sending is bounded by each account's own permits.
+    pub settings: LiveSettings,
     /// How often to look for due jobs when nothing announces them. While none is found, the pause
     /// doubles up to eight times this value.
     pub poll: Duration,
@@ -170,7 +173,7 @@ impl<S: DispatchStore, P: PayloadStore, A: Providers> Dispatcher<S, P, A> {
             runtime: Runtime::new(providers)?,
             clock,
             entropy,
-            slots: Slots::new(config.workers),
+            slots: Slots::new(config.settings.get().delivery.workers as usize),
             stopping: CancellationToken::new(),
             aborting: CancellationToken::new(),
             config,
@@ -185,6 +188,10 @@ impl<S: DispatchStore, P: PayloadStore, A: Providers> Dispatcher<S, P, A> {
         let mut bytes = [0; N];
         self.entropy.fill(&mut bytes);
         bytes
+    }
+
+    pub(crate) fn settings(&self) -> Arc<Settings> {
+        self.config.settings.get()
     }
 
     pub(crate) const fn hostname(&self) -> &DomainName {
@@ -311,6 +318,7 @@ impl<S: DispatchStore, P: PayloadStore, A: Providers> Dispatcher<S, P, A> {
         let mut shares = Shares::default();
         let mut poll = self.config.poll;
         while !self.stopping.is_cancelled() {
+            self.slots.resize(self.settings().delivery.workers as usize);
             let now = self.clock.now();
             {
                 let mut due = lock(&self.due);

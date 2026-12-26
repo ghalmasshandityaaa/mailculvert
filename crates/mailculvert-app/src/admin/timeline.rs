@@ -99,6 +99,9 @@ fn tell(events: &[TimelineEvent], position: usize) -> Option<String> {
         "replayed" => {
             return Some(format!("Sent again as {}", code(event, "replay")?));
         }
+        "personal_data_erased" => {
+            "An address and the content were erased, because a person asked for it"
+        }
         "attempt_prepared" => return None,
         // Written by a later version.
         other => return Some(other.replace('_', " ")),

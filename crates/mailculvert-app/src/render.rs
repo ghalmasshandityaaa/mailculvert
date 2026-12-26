@@ -14,7 +14,7 @@ use mail_builder::headers::{
 use mailculvert_domain::{
     id::MessageId,
     submission::{
-        BodyRef, Content, DomainName, EmailAddress, HeaderMailbox, Origin, RawContent,
+        Attachment, BodyRef, Content, DomainName, EmailAddress, HeaderMailbox, Origin, RawContent,
         StructuredBody, StructuredContent, SubmissionParts,
     },
 };
@@ -368,7 +368,7 @@ impl Encoder {
 // Stored bodies ----------------------------------------------------------------------
 
 /// The media types and stored bodies, in the order in which they are stored and sent.
-fn bodies(body: &StructuredBody) -> impl Iterator<Item = (&'static str, BodyRef)> {
+pub fn bodies(body: &StructuredBody) -> impl Iterator<Item = (&'static str, BodyRef)> {
     let (text, html) = match *body {
         StructuredBody::TextAndHtml { text, html } => (Some(text), Some(html)),
         StructuredBody::Text { text } => (Some(text), None),
@@ -378,8 +378,9 @@ fn bodies(body: &StructuredBody) -> impl Iterator<Item = (&'static str, BodyRef)
     text.into_iter().chain(html.map(|html| ("text/html", html)))
 }
 
-/// Cuts the stored bytes at the end of each body.
-struct Stored {
+/// Cuts the stored bytes at the end of each body. The texts come first and then the files, each in the
+/// order of [`StructuredContent`].
+pub struct Stored {
     reader: Box<dyn PayloadReader>,
     chunk: Bytes,
 }
@@ -387,7 +388,7 @@ struct Stored {
 impl Stored {
     const WRONG_SIZE: StoreError = StoreError::Corrupt("a stored body does not have its size");
 
-    async fn open(source: &dyn PayloadSource) -> Result<Self, StoreError> {
+    pub async fn open(source: &dyn PayloadSource) -> Result<Self, StoreError> {
         Ok(Self {
             reader: source.open().await?,
             chunk: Bytes::new(),
@@ -395,7 +396,7 @@ impl Stored {
     }
 
     /// The next bytes of a body of which `left` bytes are missing.
-    async fn take(&mut self, left: &mut u64) -> Result<Bytes, StoreError> {
+    pub async fn take(&mut self, left: &mut u64) -> Result<Bytes, StoreError> {
         while self.chunk.is_empty() {
             self.chunk = self.reader.next_chunk().await?.ok_or(Self::WRONG_SIZE)?;
         }
@@ -405,7 +406,7 @@ impl Stored {
     }
 
     /// Reads to the end, because only that proves that nothing was cut off.
-    async fn end(&mut self) -> Result<(), StoreError> {
+    pub async fn end(&mut self) -> Result<(), StoreError> {
         while self.chunk.is_empty() {
             match self.reader.next_chunk().await? {
                 Some(chunk) => self.chunk = chunk,
@@ -423,6 +424,68 @@ struct Part {
     intro: Bytes,
     stored: u64,
     encoding: Encoding,
+    /// Files are sent as they are.
+    is_text: bool,
+}
+
+/// Bytes on the wire of a body of this length in Base64.
+pub(crate) const fn encoded_len(length: u64) -> u64 {
+    Base64::encoded_len(length)
+}
+
+/// Writes the parts that hold others. Neither encoding can produce `=_`, so no body can contain a boundary.
+struct Multipart(String);
+
+impl Multipart {
+    /// Ends the header of this part.
+    fn open(intro: &mut Vec<u8>, kind: &'static str, message: MessageId, mark: &str) -> Self {
+        let this = Self(format!("=_{mark}{message}"));
+        let mut kind = ContentType::new(kind);
+        if kind.c_type == RELATED {
+            // RFC 2387 section 3.1: the type of the part that shows the others.
+            kind = kind.attribute("type", "text/html");
+        }
+        let kind = kind.attribute("boundary", this.0.as_str());
+        let column = start(intro, "Content-Type");
+        kind.write_header(intro, column);
+        this
+    }
+
+    fn next(&self, intro: &mut Vec<u8>) {
+        intro.extend_from_slice(format!("\r\n--{}\r\n", self.0).as_bytes());
+    }
+
+    fn close(&self, intro: &mut Vec<u8>) {
+        intro.extend_from_slice(format!("\r\n--{}--\r\n", self.0).as_bytes());
+    }
+}
+
+const RELATED: &str = "multipart/related";
+
+fn close<const N: usize>(intro: &mut Vec<u8>, levels: [&Option<Multipart>; N]) {
+    for level in levels.into_iter().flatten() {
+        level.close(intro);
+    }
+}
+
+fn file_header(out: &mut Vec<u8>, file: &Attachment) {
+    let fixed = format!(
+        "Content-Type: {}\r\nContent-Transfer-Encoding: base64\r\n",
+        file.media_type.as_str()
+    );
+    out.extend_from_slice(fixed.as_bytes());
+    let shown = if file.content_id.is_some() {
+        "inline"
+    } else {
+        "attachment"
+    };
+    let column = start(out, "Content-Disposition");
+    let name = ContentType::new(shown).attribute("filename", file.name.as_str());
+    name.write_header(out, column);
+    if let Some(id) = &file.content_id {
+        out.extend_from_slice(format!("Content-ID: <{}>\r\n", id.as_str()).as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
 }
 
 struct Layout {
@@ -452,17 +515,21 @@ impl Rendering {
         let mut hash = digest::Context::new(&digest::SHA256);
         let (mut canonical, mut encoded) = (Vec::new(), Vec::new());
         let mut intro = header(message, parts, content, host);
-        // Neither encoding can produce `=_`, so no body can contain the boundary.
-        let boundary = format!("=_{message}");
-        let is_multipart = matches!(content.body, StructuredBody::TextAndHtml { .. });
-        if is_multipart {
-            let kind = ContentType::new("multipart/alternative");
-            let kind = kind.attribute("boundary", boundary.as_str());
-            let column = start(&mut intro, "Content-Type");
-            kind.write_header(&mut intro, column);
-        }
+        // mixed(alternative(text, related(html, pictures...)), files...), without the levels that would
+        // hold one part only.
+        let files = content.attachments.as_slice();
+        let shown = files.iter().take_while(|file| file.content_id.is_some());
+        let (shown, others) = files.split_at(shown.count());
+        let mixed = (!others.is_empty()).then(|| {
+            let mixed = Multipart::open(&mut intro, "multipart/mixed", message, "m.");
+            mixed.next(&mut intro);
+            mixed
+        });
+        let alternative = matches!(content.body, StructuredBody::TextAndHtml { .. })
+            .then(|| Multipart::open(&mut intro, "multipart/alternative", message, ""));
+        let mut related = None;
 
-        let mut rendered = Vec::with_capacity(2);
+        let mut rendered = Vec::with_capacity(2 + files.len());
         let (mut size, mut stored_size) = (0, 0);
         let mut line_is_open = false;
         for (media_type, body) in bodies(&content.body) {
@@ -493,8 +560,13 @@ impl Rendering {
             };
             line_is_open = encoding == Encoding::QuotedPrintable && quoted.column > 0;
 
-            if is_multipart {
-                intro.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+            if let Some(alternative) = &alternative {
+                alternative.next(&mut intro);
+            }
+            if media_type == "text/html" && !shown.is_empty() {
+                let level = Multipart::open(&mut intro, RELATED, message, "r.");
+                level.next(&mut intro);
+                related = Some(level);
             }
             let column = start(&mut intro, "Content-Type");
             let kind = ContentType::new(media_type).attribute("charset", "utf-8");
@@ -508,17 +580,46 @@ impl Rendering {
                 intro: std::mem::take(&mut intro).into(),
                 stored: body.size,
                 encoding,
+                is_text: true,
+            });
+        }
+        for (index, file) in files.iter().enumerate() {
+            if index == shown.len() {
+                close(&mut intro, [&related, &alternative]);
+            }
+            let holder = if index < shown.len() {
+                &related
+            } else {
+                &mixed
+            };
+            // `mixed` begins with the texts, so every file follows something.
+            holder.iter().for_each(|holder| holder.next(&mut intro));
+            file_header(&mut intro, file);
+            let mut left = file.body.size;
+            while left > 0 {
+                hash.update(&stored.take(&mut left).await?);
+                tokio::task::consume_budget().await;
+            }
+            size += intro.len() as u64 + encoded_len(file.body.size);
+            stored_size += file.body.size;
+            rendered.push(Part {
+                intro: std::mem::take(&mut intro).into(),
+                stored: file.body.size,
+                encoding: Encoding::Base64,
+                is_text: false,
             });
         }
         stored.end().await?;
-        let end = if is_multipart {
-            format!("\r\n--{boundary}--\r\n")
-        } else if line_is_open {
-            // The message must end with a line end that is not part of the text.
-            "=\r\n".to_owned()
+        if others.is_empty() {
+            close(&mut intro, [&related, &alternative]);
         } else {
-            String::new()
-        };
+            close(&mut intro, [&mixed]);
+        }
+        if files.is_empty() && alternative.is_none() && line_is_open {
+            // The message must end with a line end that is not part of the text.
+            intro.extend_from_slice(b"=\r\n");
+        }
+        let end = intro;
         size += end.len() as u64;
         let mut sha256 = [0; 32];
         sha256.copy_from_slice(hash.finish().as_ref());
@@ -533,7 +634,7 @@ impl Rendering {
                     sha256,
                     size: stored_size,
                 },
-                authors: content.from.address.clone().into(),
+                authors: content.authors.clone(),
             }),
         })
     }
@@ -591,7 +692,8 @@ struct RenderedReader {
 
 struct Body {
     left: u64,
-    line_ends: LineEnds,
+    /// For a text only.
+    line_ends: Option<LineEnds>,
     encoder: Encoder,
 }
 
@@ -606,7 +708,7 @@ impl RenderedReader {
                 self.next += 1;
                 self.body = Some(Body {
                     left: part.stored,
-                    line_ends: LineEnds::default(),
+                    line_ends: part.is_text.then(LineEnds::default),
                     encoder: Encoder::new(part.encoding),
                 });
                 return Ok(Some(part.intro.clone()));
@@ -614,10 +716,16 @@ impl RenderedReader {
             let mut out = Vec::new();
             if body.left > 0 {
                 let chunk = self.stored.take(&mut body.left).await?;
-                self.canonical.clear();
-                body.line_ends.push(&chunk, &mut self.canonical);
-                out.reserve(self.canonical.len() + self.canonical.len() / 2);
-                body.encoder.push(&self.canonical, &mut out);
+                let bytes = match &mut body.line_ends {
+                    Some(line_ends) => {
+                        self.canonical.clear();
+                        line_ends.push(&chunk, &mut self.canonical);
+                        &self.canonical[..]
+                    }
+                    None => &chunk,
+                };
+                out.reserve(bytes.len() + bytes.len() / 2);
+                body.encoder.push(bytes, &mut out);
             } else {
                 let is_last = self.next == self.layout.parts.len();
                 if is_last {

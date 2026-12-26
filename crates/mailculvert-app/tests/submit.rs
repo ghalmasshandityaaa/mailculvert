@@ -11,8 +11,9 @@ use std::{sync::Arc, time::Duration};
 
 use common::{BODY, LEASE, World, structured};
 use mailculvert_app::{
+    base64::Base64Text,
     dispatch::{Delivery, Verdict},
-    submit::{Body, Envelope, Structured, SubmitError, Submitted},
+    submit::{Body, Envelope, File, Structured, SubmitError, Submitted},
 };
 use mailculvert_domain::{
     error::ErrorCode,
@@ -92,7 +93,7 @@ async fn one_key_gives_one_message() {
     let other_recipient = submit(&world, keyed(&[ANN]), BODY).await;
     assert!(matches!(other_recipient, Ok(Submitted::Conflict)));
     let mut other_class = keyed(&[ANN, BOB]);
-    other_class.class = MessageClass::Marketing;
+    other_class.class = Some(MessageClass::Marketing);
     let other_class = submit(&world, other_class, BODY).await;
     assert!(matches!(other_class, Ok(Submitted::Conflict)));
     assert_eq!(world.store.jobs().len(), 1);
@@ -203,6 +204,139 @@ async fn the_visible_author_must_be_allowed_too() {
         let refused = world.submit_structured(envelope(), message).await;
         assert_eq!(code(refused), expected, "{name}");
     }
+}
+
+/// SMTP has no other place for it. The field is for the gateway alone.
+#[tokio::test(start_paused = true)]
+async fn a_raw_message_names_its_own_class_and_expiry() {
+    use MessageClass::{Otp, Reset, Transactional};
+    let world = World::new(&[1]);
+    world.start();
+    let own = |class: &str| format!("X-Mailculvert-Class: {class}\r\n");
+    let send = async |asked: Option<MessageClass>, allowed: &[MessageClass], field: &str| {
+        let mut submitter = fixture::submitter(fixture::tenant(1)).unwrap();
+        submitter.classes = allowed.iter().copied().collect();
+        let envelope = Envelope {
+            class: asked,
+            ..envelope()
+        };
+        let mut draft = world.front.submit(submitter, envelope, TRACE).await?;
+        // Cut in the middle of the name.
+        let body = format!("Subject: a\r\n{field}To: b\r\n\r\nHello\r\n");
+        for chunk in body.as_bytes().chunks(17) {
+            draft.write(chunk).await?;
+        }
+        let from = format!("app@example.com\r\n{field}");
+        let scan = fixture::scan(from.trim_end());
+        draft.finish(scan.unwrap()).await
+    };
+    let both = format!(
+        "{}X-Mailculvert-Expires: 2026-01-01T00:05:00Z\r\n",
+        own("otp")
+    );
+    for (asked, allowed, field, expected) in [
+        (None, &[Transactional, Otp][..], &own("otp")[..], Otp),
+        (None, &[Transactional, Otp], &both, Otp),
+        (None, &[Transactional, Otp], "", Transactional),
+        // The usual class is not one of these, but the message does not use it.
+        (None, &[Otp, Reset], &own("reset"), Reset),
+        // What the request says outside of the message counts more.
+        (
+            Some(Transactional),
+            &[Transactional, Otp],
+            &own("otp"),
+            Transactional,
+        ),
+    ] {
+        let Ok(Submitted::Created { message, .. }) = send(asked, allowed, field).await else {
+            panic!("not accepted: {field}");
+        };
+        world.settled(message).await;
+        let sent = world.providers.delivered();
+        let sent = sent.iter().find(|sent| sent.message == message).unwrap();
+        let body = String::from_utf8(sent.body.to_vec()).unwrap();
+        assert_eq!(
+            body,
+            "Received: by gateway\r\nSubject: a\r\nTo: b\r\n\r\nHello\r\n"
+        );
+        let job = world.job(message);
+        assert_eq!(job.class, expected, "{field}");
+        if field == both {
+            assert_eq!(
+                job.expires_at,
+                fixture::START.plus(Duration::from_secs(300))
+            );
+        }
+    }
+    for (allowed, field) in [(&[Transactional][..], own("otp")), (&[Otp], String::new())] {
+        let refused = code(send(None, allowed, &field).await);
+        assert_eq!(refused, ErrorCode::PermissionDenied, "{field}");
+    }
+    let late = "X-Mailculvert-Expires: 2020-01-01T00:00:00Z\r\n";
+    let refused = code(send(None, &[Transactional], late).await);
+    assert_eq!(refused, ErrorCode::ValidationFailed);
+}
+
+async fn file<'a>(name: &str, id: Option<&str>, content: &'a str) -> File<'a> {
+    File {
+        name: name.parse().unwrap(),
+        media_type: "application/pdf".parse().unwrap(),
+        content_id: id.map(|id| id.parse().unwrap()),
+        content: Base64Text::check(content).await.unwrap(),
+    }
+}
+
+/// The limit is that of the message on the wire, whatever way it came in.
+#[tokio::test(start_paused = true)]
+async fn files_are_stored_as_they_are_and_count_as_they_are_sent() {
+    let world = World::new(&[1]);
+    world.start();
+    let mut message = structured(&[ANN]);
+    message.attachments = vec![
+        file("a.pdf", None, "AAEC").await,
+        file("logo.png", Some("logo"), "/w==").await,
+    ];
+    let sent = world.submit_structured(envelope(), message.clone()).await;
+    let Ok(Submitted::Created { message: id, .. }) = sent else {
+        panic!("not accepted");
+    };
+    world.settled(id).await;
+    let mime = String::from_utf8(world.providers.delivered()[0].body.to_vec()).unwrap();
+    let first = mime.find("Content-ID: <logo>\r\n\r\n/w==\r\n").unwrap();
+    let second = mime.find("filename=\"a.pdf\"\r\n\r\nAAEC\r\n").unwrap();
+    assert!(first < second, "{mime}");
+
+    let keyed = || Envelope {
+        idempotency_key: Some("key".parse().unwrap()),
+        ..envelope()
+    };
+    let first = world.submit_structured(keyed(), message.clone()).await;
+    assert!(matches!(first, Ok(Submitted::Created { .. })));
+    let mut other = message.clone();
+    other.attachments[0].content = Base64Text::check("AAED").await.unwrap();
+    let other = world.submit_structured(keyed(), other).await;
+    assert!(matches!(other, Ok(Submitted::Conflict)));
+
+    // 1 MiB may be sent. Base64 with its line ends makes 78 bytes of 57.
+    let texts = "Hello\n<p>Hello</p>".len();
+    for (lines, fits) in [
+        ((1024 * 1024 - texts) / 78, true),
+        (1024 * 1024 / 78 + 1, false),
+    ] {
+        let content = "A".repeat(lines * 76);
+        let mut large = structured(&[ANN]);
+        large.attachments = vec![file("a.pdf", None, &content).await];
+        let result = world.submit_structured(envelope(), large).await;
+        match result {
+            Ok(Submitted::Created { .. }) => assert!(fits),
+            result => assert_eq!((code(result), fits), (ErrorCode::MessageTooLarge, false)),
+        }
+    }
+
+    let mut unseen = message.clone();
+    unseen.body = Body::Text("Hello");
+    let unseen = world.submit_structured(envelope(), unseen).await;
+    assert_eq!(code(unseen), ErrorCode::ValidationFailed);
 }
 
 #[tokio::test(start_paused = true)]

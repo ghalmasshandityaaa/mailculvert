@@ -16,6 +16,7 @@ pub(super) const FORM: ProviderManifest = ProviderManifest {
     capture_only: false,
     verification: "Verify the sending domain in Mailgun first; an unverified one is limited to 300 \
         messages a day.",
+    usage: None,
     fixed: &[],
 };
 

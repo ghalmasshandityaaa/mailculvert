@@ -18,8 +18,8 @@ use tokio_util::sync::CancellationToken;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{
-    Authenticator, BodySummary, Credentials, Identity, Server, SessionInfo, SubmissionSink,
-    TlsMode, Transaction,
+    Authenticator, BodySummary, Credentials, Identity, Server, ServerConfig, SessionInfo,
+    SubmissionSink, TlsMode, Transaction,
     answer::Answer,
     command::{self, Command, Mechanism},
     received::Received,
@@ -54,6 +54,7 @@ struct Open<T> {
 
 struct Session<'s, A, S: SubmissionSink> {
     server: &'s Server<A, S>,
+    config: &'s ServerConfig,
     shutdown: &'s CancellationToken,
     id: SmtpSessionId,
     client: IpAddr,
@@ -74,6 +75,7 @@ struct Session<'s, A, S: SubmissionSink> {
 
 pub(crate) async fn run<A: Authenticator, S: SubmissionSink>(
     server: &Server<A, S>,
+    config: &ServerConfig,
     stream: BoxStream,
     client: IpAddr,
     id: SmtpSessionId,
@@ -82,6 +84,7 @@ pub(crate) async fn run<A: Authenticator, S: SubmissionSink>(
 ) -> End {
     let mut session = Session {
         server,
+        config,
         shutdown,
         id,
         client,
@@ -95,7 +98,7 @@ pub(crate) async fn run<A: Authenticator, S: SubmissionSink>(
         open: None,
         errors: 0,
         auth_failures: 0,
-        sign_in_by: Instant::now() + server.config.sign_in_timeout,
+        sign_in_by: Instant::now() + config.sign_in_timeout,
     };
     match session.converse(mode).await {
         Ok(never) => match never {},
@@ -114,7 +117,7 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
         if mode == TlsMode::Implicit {
             self.start_tls().await?;
         }
-        let greeting = format!("220 {} ESMTP\r\n", self.server.config.hostname.as_str());
+        let greeting = format!("220 {} ESMTP\r\n", self.config.hostname.as_str());
         self.out.extend_from_slice(greeting.as_bytes());
         loop {
             if let Some(line) = self.read_line().await? {
@@ -139,7 +142,7 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
         if self.out.is_empty() {
             return Ok(());
         }
-        let deadline = self.deadline(self.server.config.command_timeout);
+        let deadline = self.deadline(self.config.command_timeout);
         let sent = timeout_at(deadline, self.wire.send(&self.out)).await;
         self.out.clear();
         match sent {
@@ -156,7 +159,7 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
         }
         if answer.code() >= 500 {
             self.errors += 1;
-            if self.errors >= self.server.config.max_errors {
+            if self.errors >= self.config.max_errors {
                 let answer = Answer::fixed(421, "4.7.0", "Too many errors.");
                 return Err(self.close(answer, End::Refused).await);
             }
@@ -185,7 +188,7 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
 
     /// `None` after a line that was refused, with the reply queued.
     async fn read_line(&mut self) -> Result<Option<BytesMut>, End> {
-        let config = &self.server.config;
+        let config = self.config;
         let mut deadline = None;
         loop {
             // Also between lines that are here already, or a flood of them would never end.
@@ -242,7 +245,7 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
 
     async fn start_tls(&mut self) -> Result<(), End> {
         let stream = self.wire.take_stream();
-        let deadline = self.deadline(self.server.config.tls_timeout);
+        let deadline = self.deadline(self.config.tls_timeout);
         let accepted = timeout_at(deadline, self.server.tls.accept(stream));
         let Ok(Ok(stream)) = accepted.await else {
             tracing::info!(session = %self.id, "smtp.server.tls_failed");
@@ -286,7 +289,7 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
                 self.expect_no_input().await?;
                 self.open = None;
                 self.hello = Some(name.to_owned());
-                let reply = format!("250 {}\r\n", self.server.config.hostname.as_str());
+                let reply = format!("250 {}\r\n", self.config.hostname.as_str());
                 self.out.extend_from_slice(reply.as_bytes());
             }
             Command::StartTls => {
@@ -345,7 +348,7 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
 
     fn max_message_size(&self) -> u64 {
         let own = self.info.as_ref().and_then(|i| i.identity.max_message_size);
-        let limit = self.server.config.max_message_size;
+        let limit = self.config.max_message_size;
         own.map_or(limit, |own| own.min(limit))
     }
 
@@ -355,7 +358,7 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
         self.hello = Some(name.to_owned());
         let reply = format!(
             "250-{}\r\n250-SIZE {}\r\n250-PIPELINING\r\n250-8BITMIME\r\n250-ENHANCEDSTATUSCODES\r\n250 {}\r\n",
-            self.server.config.hostname.as_str(),
+            self.config.hostname.as_str(),
             self.max_message_size(),
             if self.in_tls {
                 "AUTH PLAIN LOGIN"
@@ -401,7 +404,7 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
 
     async fn rcpt(&mut self, address: EmailAddress) -> Result<(), End> {
         let own = self.info.as_ref().and_then(|i| i.identity.max_recipients);
-        let limit = self.server.config.max_recipients;
+        let limit = self.config.max_recipients;
         let limit = own.map_or(limit, |own| own.min(limit));
         let Some(open) = &mut self.open else {
             return self.reply(sequence("Send MAIL first.")).await;
@@ -546,8 +549,8 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
         self.server.gate.record_failure(self.client);
         self.auth_failures += 1;
         tracing::warn!(session = %self.id, "smtp.server.auth_failed");
-        sleep(self.server.config.auth_failure_delay).await;
-        if self.auth_failures >= self.server.config.max_auth_failures {
+        sleep(self.config.auth_failure_delay).await;
+        if self.auth_failures >= self.config.max_auth_failures {
             let answer = Answer::fixed(421, "4.7.0", "Too many failed sign-ins.");
             return self.reply(answer).await;
         }
@@ -564,7 +567,7 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
             hello: self.hello.as_deref().unwrap_or_default(),
             client: identity.trace_client.then_some(self.client),
             credential: identity.trace_credential.then_some(identity.credential),
-            by: &self.server.config.hostname,
+            by: &self.config.hostname,
             cipher: cipher.as_deref(),
             session: self.id,
             at: self.server.clock.now(),
@@ -628,7 +631,7 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
         &mut self,
         transaction: S::Transaction,
     ) -> Result<Result<(S::Transaction, BodySummary), Answer>, End> {
-        let config = &self.server.config;
+        let config = self.config;
         let max_size = self.max_message_size();
         let last_call = Instant::now() + config.message_timeout;
         let mut decoder = DataDecoder::new(config.max_data_line);
@@ -679,7 +682,7 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
     }
 
     async fn more_data(&mut self, last_call: Instant, refusal: Option<&Answer>) -> Result<(), End> {
-        let deadline = last_call.min(Instant::now() + self.server.config.data_timeout);
+        let deadline = last_call.min(Instant::now() + self.config.data_timeout);
         match timeout_at(deadline, self.wire.fill()).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) => Err(End::Lost),

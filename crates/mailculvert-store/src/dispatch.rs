@@ -19,7 +19,7 @@ use mailculvert_domain::{
         AccountId, AttemptId, CredentialId, JobId, MessageId, PolicyId, ProjectId, RecipientId,
         WorkspaceId,
     },
-    quota::LimitOwner,
+    quota::{Figure, LimitOwner},
     routing::Cursors,
     rules::SenderPattern,
     state::{
@@ -882,7 +882,7 @@ impl Store {
         );
         owners.extend(job.credential.map(LimitOwner::Credential));
         let mut ids = self.ids(now);
-        let need = (request.load, request.charging);
+        let need = (request.load, request.charging, job.subject.class);
         let reserved =
             match quota::reserve(tx, &mut ids, request.attempt, &owners, need, now).await? {
                 Ok(reserved) => reserved,
@@ -1304,6 +1304,16 @@ impl DispatchStore for Store {
     async fn release(&self, request: ReleaseJob) -> Result<(), LeaseError> {
         let released = transact!(self.db, |tx| self.release_job(tx, &request).await);
         Ok(released?)
+    }
+
+    async fn note_usage(
+        &self,
+        account: AccountId,
+        figures: &[Figure],
+        read_at: Timestamp,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        Ok(self.note(account, figures, read_at, now).await?)
     }
 
     async fn recover_expired(&self, now: Timestamp, limit: u32) -> Result<u32, StoreError> {

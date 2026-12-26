@@ -45,7 +45,9 @@ rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
 rustls-platform-verifier = "0.7.1"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
-instant-acme = { version = "0.8.6", default-features = false, features = ["aws-lc-rs", "hyper-rustls", "rcgen"] }
+# It gets our own HTTP client, because of the egress policy, and our own certificate request.
+instant-acme = { version = "0.8.6", default-features = false, features = ["aws-lc-rs", "time", "x509-parser"] }
+x509-parser = { version = "0.18.1", default-features = false }
 
 # storage
 sqlx = { version = "0.9.1", default-features = false, features = ["migrate", "runtime-tokio", "sqlite-bundled", "tls-rustls-aws-lc-rs-native-roots"] }

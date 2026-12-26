@@ -18,20 +18,25 @@ use mailculvert_app::{
     ports::{OutboundMessage, Reply, TransportKind},
     runtime::Manifest,
 };
-use mailculvert_domain::{routing::Feature, submission::EmailAddress, time::Timestamp};
+use mailculvert_domain::{
+    quota::{Counted, Figure, Span},
+    routing::{Extensions, Feature, FileRules, HiddenRecipients},
+    submission::EmailAddress,
+    time::Timestamp,
+};
 use mailculvert_smtp::{base64, client::Security};
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use url::Url;
 
 use super::{
     Connected, Context, Fields, Kind,
     api::{
         Answer, Api, Class, Draft, DraftBody, HttpTransport, NOT_STRUCTURED, Refusal, SignIn,
-        Stored, Unsuitable, Verdict,
+        Stored, Unsuitable, Verdict, seconds_after,
     },
     cautious,
-    content::{address, mailbox_text},
+    content::{address, file_mark, mailbox_text},
     vendor::{self, Vendor, VendorLogin},
     webhook::{
         BounceClass, EventKind, Events, Webhook, WebhookCall, WebhookRefusal, is_hmac_sha256,
@@ -47,6 +52,21 @@ pub(super) const KIND: Kind = Kind {
     webhook: Webhook::Signed(receive),
 };
 
+/// <https://resend.com/docs/knowledge-base/what-attachment-types-are-not-supported.md>
+const FILES: FileRules = FileRules {
+    extensions: Extensions::Except(&[
+        "adp", "app", "asp", "bas", "bat", "cer", "chm", "cmd", "com", "cpl", "crt", "csh", "der",
+        "exe", "fxp", "gadget", "hlp", "hta", "inf", "ins", "isp", "its", "js", "jse", "ksh",
+        "lib", "lnk", "mad", "maf", "mag", "mam", "maq", "mar", "mas", "mat", "mau", "mav", "maw",
+        "mda", "mdb", "mde", "mdt", "mdw", "mdz", "msc", "msh", "msh1", "msh1xml", "msh2",
+        "msh2xml", "mshxml", "msi", "msp", "mst", "ops", "pcd", "pif", "plg", "prf", "prg", "ps1",
+        "ps1xml", "ps2", "ps2xml", "psc1", "psc2", "reg", "scf", "scr", "sct", "shb", "shs", "sys",
+        "tmp", "url", "vb", "vbe", "vbs", "vps", "vsmacros", "vss", "vst", "vsw", "vxd", "ws",
+        "wsc", "wsf", "wsh", "xnk",
+    ]),
+    ..FileRules::ANY
+};
+
 const BASE: &str = "https://api.resend.com";
 const AGENT: &str = concat!("mailculvert/", env!("CARGO_PKG_VERSION"));
 
@@ -55,9 +75,12 @@ fn manifest(transport: TransportKind) -> Option<Manifest> {
         // 40 MB after base64, for the whole message.
         max_size: Some(40_000_000),
         max_recipients: NonZeroU32::new(50),
+        hidden: HiddenRecipients::Refused,
+        files: FILES,
         ..cautious()
     };
     if transport == TransportKind::Http {
+        manifest.hidden = HiddenRecipients::NotAlone;
         manifest.features.remove(&Feature::RawMime);
         manifest.features.remove(&Feature::NullSender);
         manifest.idempotency = Some(Duration::from_secs(24 * 3600));
@@ -160,6 +183,22 @@ impl Api for Resend {
         if !custom.is_empty() {
             body.insert("headers".to_owned(), custom.into());
         }
+        let files = content.attachments.as_slice().iter().enumerate();
+        let files = files.map(|(index, file)| {
+            let mut value = json!({
+                "filename": file.name.as_str(),
+                "content": file_mark(message, index),
+                "content_type": file.media_type.as_str(),
+            });
+            if let Some(id) = &file.content_id {
+                value["content_id"] = id.as_str().into();
+            }
+            value
+        });
+        let files: Vec<Value> = files.collect();
+        if !files.is_empty() {
+            body.insert("attachments".to_owned(), files.into());
+        }
         let mut headers = headers();
         if let Some(key) = message.idempotency_key {
             let key = HeaderValue::from_str(key).map_err(|_| Unsuitable("idempotency_key"))?;
@@ -168,7 +207,7 @@ impl Api for Resend {
         Ok(Draft {
             url: url("/emails")?,
             headers,
-            body: DraftBody::Whole(Value::Object(body).to_string().into_bytes()),
+            body: DraftBody::Json(Value::Object(body).to_string()),
         })
     }
 
@@ -196,6 +235,8 @@ impl Api for Resend {
             // The domain is not verified, or the account may only write to its owner. Another
             // account may be able to send it.
             (403, "validation_error") => Class::Unsuitable,
+            // A type that was added to the list of [`FILES`].
+            (422, "invalid_attachment") => Class::Unsuitable,
             (409, "concurrent_idempotent_requests") => Class::Transient,
             // An earlier request had this key and may have been accepted.
             (409, "invalid_idempotent_request") => return Verdict::Unclear,
@@ -203,7 +244,6 @@ impl Api for Resend {
             | (
                 422,
                 "validation_error"
-                | "invalid_attachment"
                 | "invalid_parameter"
                 | "missing_required_field"
                 | "missing_required_parameter",
@@ -238,6 +278,25 @@ impl Api for Resend {
                 body["message"].as_str().unwrap_or_default()
             )),
         }
+    }
+
+    /// <https://resend.com/docs/api-reference/rate-limit>. The daily count is there only on the free plan and
+    /// is of a UTC day. The monthly one is of a billing month, whose begin no answer tells, so it is not used.
+    fn figures(&self, answer: &Answer, sent_at: Timestamp) -> Vec<Figure> {
+        const DAY: i64 = 86_400_000_000;
+        let until = seconds_after(sent_at, answer.number("ratelimit-reset"));
+        let rate = answer.calls_left("ratelimit-remaining", until);
+        let today = sent_at.as_micros().div_euclid(DAY) * DAY;
+        let used = answer.number("x-resend-daily-quota").map(|used| Figure {
+            span: Span::Between {
+                since: Some(Timestamp::from_micros(today)),
+                until: None,
+            },
+            counted: Counted::Emails,
+            used: Some(used),
+            left: None,
+        });
+        rate.into_iter().chain(used).collect()
     }
 }
 
@@ -322,7 +381,6 @@ fn read(id: &str, body: &[u8]) -> Option<Vec<super::WebhookEvent>> {
 #[cfg(test)]
 mod tests {
     use mailculvert_domain::state::RecipientOutcome as Outcome;
-    use serde_json::json;
 
     use super::*;
     use crate::{
@@ -558,10 +616,10 @@ mod tests {
             crate::providers::api::Stored::Structured(content, texts),
         )?;
         assert_eq!(draft.headers["idempotency-key"], "key-1");
-        let DraftBody::Whole(body) = draft.body else {
+        let DraftBody::Json(body) = draft.body else {
             panic!("a raw body")
         };
-        Ok(serde_json::from_slice(&body).unwrap())
+        Ok(serde_json::from_str(&body).unwrap())
     }
 
     #[test]

@@ -23,26 +23,27 @@ use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use hyper::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue};
 use mailculvert_app::{
-    ports::{OutboundMessage, Reply, TransportKind},
+    ports::{OutboundMessage, Reply, TransportKind, Unread},
     runtime::Manifest,
 };
 use mailculvert_domain::{
-    routing::Feature,
+    quota::{Counted, Figure, Span},
+    routing::{Extensions, Feature, FileRules, HiddenRecipients},
     submission::{EmailAddress, HeaderMailbox, StructuredContent},
     time::Timestamp,
 };
 use mailculvert_smtp::client::Security;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use url::Url;
 
 use super::{
     Connected, Context, Fields, Kind,
     api::{
         Answer, Api, Class, Draft, DraftBody, HttpTransport, NOT_STRUCTURED, Refusal, SignIn,
-        Stored, Unsuitable, Verdict,
+        Stored, Unsuitable, Verdict, seconds_after, whole,
     },
     cautious,
-    content::address,
+    content::{address, file_mark},
     vendor::{self, Vendor, VendorLogin},
     webhook::{
         BounceClass, EventKind, Events, Webhook, WebhookCall, WebhookEvent, WebhookRefusal,
@@ -62,13 +63,30 @@ const BASE: &str = "https://api.brevo.com/v3/";
 /// The longest display name that the API takes.
 const MAX_NAME: usize = 70;
 
+/// Of the API. The attachment has a name and no content ID.
+/// <https://developers.brevo.com/reference/send-transac-email>
+const FILES: FileRules = FileRules {
+    extensions: Extensions::Only(&[
+        "xlsx", "xls", "ods", "docx", "docm", "doc", "csv", "pdf", "txt", "gif", "jpg", "jpeg",
+        "png", "tif", "tiff", "rtf", "bmp", "cgm", "css", "shtml", "html", "htm", "zip", "xml",
+        "ppt", "pptx", "tar", "ez", "ics", "mobi", "msg", "pub", "eps", "odt", "mp3", "m4a", "m4v",
+        "wma", "ogg", "flac", "wav", "aif", "aifc", "aiff", "mp4", "mov", "avi", "mkv", "mpeg",
+        "mpg", "wmv", "pkpass", "xlsm",
+    ]),
+    shown: false,
+    ..FileRules::ANY
+};
+
 fn manifest(transport: TransportKind) -> Option<Manifest> {
     let mut manifest = Manifest {
         max_size: Some(20_000_000),
         max_recipients: NonZeroU32::new(99),
+        hidden: HiddenRecipients::Refused,
         ..cautious()
     };
     if transport == TransportKind::Http {
+        manifest.hidden = HiddenRecipients::NotAlone;
+        manifest.files = FILES;
         manifest.features.remove(&Feature::RawMime);
         manifest.features.remove(&Feature::NullSender);
     }
@@ -228,6 +246,14 @@ impl Api for Brevo {
                 body.insert(name.to_owned(), text.into());
             }
         }
+        let files = content.attachments.as_slice().iter().enumerate();
+        let files = files.map(|(index, file)| {
+            json!({ "name": file.name.as_str(), "content": file_mark(message, index) })
+        });
+        let files: Vec<Value> = files.collect();
+        if !files.is_empty() {
+            body.insert("attachment".to_owned(), files.into());
+        }
         let mut custom = Map::new();
         for header in content.headers.as_slice() {
             let name = header.name();
@@ -244,7 +270,7 @@ impl Api for Brevo {
         Ok(Draft {
             url: url("smtp/email")?,
             headers: headers(),
-            body: DraftBody::Whole(Value::Object(body).to_string().into_bytes()),
+            body: DraftBody::Json(Value::Object(body).to_string()),
         })
     }
 
@@ -324,6 +350,54 @@ impl Api for Brevo {
             .collect();
         Ok(left.join(", "))
     }
+
+    /// <https://developers.brevo.com/docs/limit-headers>
+    fn figures(&self, answer: &Answer, sent_at: Timestamp) -> Vec<Figure> {
+        let until = seconds_after(sent_at, answer.number("x-sib-ratelimit-reset"));
+        let left = answer.calls_left("x-sib-ratelimit-remaining", until);
+        left.into_iter().collect()
+    }
+
+    fn ask_usage(&self) -> Option<Result<HttpRequest, Unsuitable>> {
+        Some(self.probe())
+    }
+
+    /// <https://developers.brevo.com/reference/get-account>. Free sends come back every day, those of a
+    /// subscription every month; when exactly is not documented. With bought credits beside them, nothing
+    /// ends when they do.
+    fn usage(&self, answer: &Answer) -> Result<Vec<Figure>, Unread> {
+        let body = answer.json();
+        if answer.status != 200 {
+            return Err(answer.unread(body["message"].as_str().unwrap_or_default()));
+        }
+        let plans = body["plan"].as_array().ok_or(Unread::Unreadable)?;
+        let plans = plans
+            .iter()
+            .filter(|plan| plan["creditsType"] == "sendLimit");
+        let left = |kind: &str| {
+            let mut plans = plans.clone().filter(|plan| plan["type"] == kind);
+            plans
+                .next()
+                .and_then(|plan| whole(plan["credits"].as_f64()))
+        };
+        if left("payAsYouGo").is_some_and(|credits| credits > 0) {
+            return Ok(Vec::new());
+        }
+        let figures = [("free", Span::Day), ("subscription", Span::Month)];
+        let figures = figures.into_iter().filter_map(|(kind, span)| {
+            Some(Figure {
+                span,
+                counted: Counted::Emails,
+                used: None,
+                left: Some(left(kind)?),
+            })
+        });
+        let figures: Vec<_> = figures.collect();
+        if figures.is_empty() {
+            return Err(Unread::Unreadable);
+        }
+        Ok(figures)
+    }
 }
 
 // Webhooks ----------------------------------------------------------------------------------
@@ -371,7 +445,6 @@ fn read(body: &[u8]) -> Option<Vec<WebhookEvent>> {
 mod tests {
     use mailculvert_domain::state::RecipientOutcome as Outcome;
     use mailculvert_smtp::base64;
-    use serde_json::json;
 
     use super::*;
     use crate::{

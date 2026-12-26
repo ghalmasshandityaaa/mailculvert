@@ -49,7 +49,7 @@ fn event(row: &Row) -> Result<OutboxEvent, Fault> {
     })
 }
 
-async fn delete(tx: &mut Tx, ids: impl Iterator<Item = OutboxId>) -> Result<(), Fault> {
+pub(crate) async fn delete(tx: &mut Tx, ids: impl Iterator<Item = OutboxId>) -> Result<(), Fault> {
     let ids: Vec<Arg<'_>> = ids.map(Arg::from).collect();
     for chunk in ids.chunks(500) {
         let sql = format!("DELETE FROM outbox WHERE id IN ({})", marks(chunk.len()));

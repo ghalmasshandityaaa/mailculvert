@@ -17,7 +17,7 @@ use hickory_resolver::{
     config::LookupIpStrategy,
     proto::rr::{RData, RecordType},
 };
-use mailculvert_app::ports::BoxFuture;
+use mailculvert_app::{ports::BoxFuture, settings::LiveSettings};
 use mailculvert_smtp::{BoxStream, client::Connector};
 use tokio::{net::TcpStream, time::timeout};
 use url::Host;
@@ -28,11 +28,8 @@ pub use address::AddressClass;
 use address::classify;
 pub use mailculvert_smtp::client::Destination;
 
-/// Together less than the 25 seconds an account test may take.
+/// With the time for the connection, less than the 25 seconds that an account test may take.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// For one of several addresses, so that a silent one leaves time for the next.
-const ADDRESS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Names the rule, never an address: a tenant may read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -132,6 +129,8 @@ pub struct Egress {
     network: Arc<dyn Network>,
     allowed: Arc<[(Host, u16)]>,
     allows_container_role: bool,
+    /// How long a connection may take.
+    settings: LiveSettings,
 }
 
 /// Where a container on ECS and on EKS gets the credentials of its own role, on port 80. The address with those
@@ -157,7 +156,12 @@ impl Egress {
             network,
             allowed: Arc::new([]),
             allows_container_role: false,
+            settings: LiveSettings::default(),
         }
+    }
+
+    pub fn following(self, settings: LiveSettings) -> Self {
+        Self { settings, ..self }
     }
 
     /// The same policy with one more allowed destination: exactly this host, as written or as an
@@ -170,6 +174,7 @@ impl Egress {
             network: Arc::clone(&self.network),
             allowed: allowed.into(),
             allows_container_role: self.allows_container_role,
+            settings: self.settings.clone(),
         })
     }
 
@@ -251,11 +256,15 @@ impl Egress {
     }
 
     async fn connect(&self, addresses: &[SocketAddr]) -> Result<TcpStream, EgressError> {
+        let limit = self.settings.get().delivery.connect_timeout_seconds;
+        let limit = Duration::from_secs(limit.into());
+        // A silent address leaves time for the next one.
+        let for_each = limit / u32::try_from(addresses.len()).unwrap_or(3).clamp(1, 3);
         let mut last = io::ErrorKind::TimedOut;
         let attempts = async {
             for address in addresses {
                 let dial = self.network.dial(*address);
-                last = match timeout(ADDRESS_TIMEOUT, dial).await {
+                last = match timeout(for_each, dial).await {
                     Ok(Ok(stream)) => return Some(stream),
                     Ok(Err(error)) => error.kind(),
                     Err(_) => io::ErrorKind::TimedOut,
@@ -263,7 +272,7 @@ impl Egress {
             }
             None
         };
-        let stream = timeout(CONNECT_TIMEOUT, attempts).await.ok().flatten();
+        let stream = timeout(limit, attempts).await.ok().flatten();
         let stream = stream.ok_or(EgressError::Unreachable(last))?;
         // Only costs latency when it fails.
         let _ = stream.set_nodelay(true);

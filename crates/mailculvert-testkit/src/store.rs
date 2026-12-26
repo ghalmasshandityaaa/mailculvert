@@ -23,7 +23,7 @@ use mailculvert_domain::{
         QuotaGroupId, RecipientId, SubmissionId,
     },
     permission::{Resource, Scope},
-    quota::{Limit, LimitOwner, Refused, Settlement, Usage},
+    quota::{Figure, Limit, LimitOwner, Refused, Settlement, Usage},
     replay::{self, ReplayRefusal, ReplayTerms},
     routing::{Cursors, Decision, LimitUsage, Policy},
     state::{
@@ -151,6 +151,8 @@ pub struct JobView {
     /// The message that this one replays.
     pub parent: Option<MessageId>,
     pub addresses: Vec<EmailAddress>,
+    pub class: MessageClass,
+    pub expires_at: Timestamp,
     pub state: JobState,
     pub reason: Option<&'static str>,
     pub run_at: Timestamp,
@@ -290,6 +292,7 @@ impl MemoryStore {
         buckets.fold(Usage::default(), |sum, (_, usage)| Usage {
             consumed: sum.consumed + usage.consumed,
             reserved: sum.reserved + usage.reserved,
+            elsewhere: sum.elsewhere + usage.elsewhere,
         })
     }
 
@@ -357,6 +360,8 @@ fn view(id: JobId, job: &Job) -> JobView {
         message: job.message,
         parent: job.parent,
         addresses: job.recipients.iter().map(|r| r.address.clone()).collect(),
+        class: job.submission.parts().class,
+        expires_at: job.submission.expires_at(),
         state: job.life.state(),
         reason: job.reason,
         run_at: job.run_at,
@@ -622,6 +627,7 @@ impl State {
             if *id == limit.id() && window.buckets().contains(bucket) {
                 usage.consumed += used.consumed;
                 usage.reserved += used.reserved;
+                usage.elsewhere += used.elsewhere;
             }
         }
         Ok((window.bucket(), usage))
@@ -800,6 +806,7 @@ impl State {
     fn prepare(&mut self, request: &PrepareAttempt<'_>) -> Result<Prepared, LeaseError> {
         let job = self.leased(request.lease)?;
         let tenant = job.submission.parts().tenant;
+        let class = job.submission.parts().class;
         let replay = job.states().any(|state| state == RecipientState::Unknown);
         if replay
             && !job.attempts.last().is_some_and(|last| {
@@ -821,7 +828,10 @@ impl State {
             }
             let amount = limit.demand(request.load, request.charging);
             let (bucket, usage) = self.usage(limit, request.now)?;
-            if !limit.fits(amount, usage) {
+            if amount == 0 {
+                continue;
+            }
+            if limit.stops(class) && !limit.fits(amount, usage) {
                 return Ok(Prepared::QuotaExhausted(Box::new(limit.clone())));
             }
             reserved.push((limit.clone(), bucket, amount));
@@ -1099,6 +1109,37 @@ impl DispatchStore for MemoryStore {
         let apply = |state: &mut State| state.release(&request);
         self.call(Operation::Release, Some(request.lease.job), apply)
             .await
+    }
+
+    async fn note_usage(
+        &self,
+        account: AccountId,
+        figures: &[Figure],
+        read_at: Timestamp,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        let apply = |state: &mut State| {
+            let own = |limit: &&Limit| *limit.owner() == LimitOwner::Account(account);
+            for limit in state
+                .limits
+                .values()
+                .filter(own)
+                .cloned()
+                .collect::<Vec<_>>()
+            {
+                let (bucket, usage) = state.usage(&limit, now)?;
+                let reported = figures.iter().filter_map(|figure| {
+                    let reported = limit.reported(figure, read_at);
+                    reported.ok().flatten()
+                });
+                let counted = usage.consumed + usage.reserved + usage.elsewhere;
+                let missing = reported.max().unwrap_or(0).saturating_sub(counted);
+                let place = state.buckets.entry((limit.id(), bucket)).or_default();
+                place.elsewhere += missing;
+            }
+            Ok(())
+        };
+        self.call(Operation::Operate, None, apply).await
     }
 
     async fn recover_expired(&self, now: Timestamp, limit: u32) -> Result<u32, StoreError> {

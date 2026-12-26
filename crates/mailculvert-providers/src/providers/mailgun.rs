@@ -32,7 +32,9 @@ use mailculvert_app::{
     ports::{OutboundMessage, TransportKind},
     runtime::Manifest,
 };
-use mailculvert_domain::{routing::Feature, submission::EmailAddress, time::Timestamp};
+use mailculvert_domain::{
+    quota::Figure, routing::Feature, submission::EmailAddress, time::Timestamp,
+};
 use mailculvert_smtp::client::Security;
 use serde_json::Value;
 use url::Url;
@@ -41,7 +43,7 @@ use super::{
     Connected, Context, Fields, Kind,
     api::{
         Answer, Api, Class, Draft, DraftBody, Encoding, HttpTransport, Refusal, SignIn, Stored,
-        Unsuitable, Verdict,
+        Unsuitable, Verdict, epoch,
     },
     cautious, invalid,
     vendor::{self, Vendor, VendorLogin},
@@ -237,6 +239,13 @@ impl Api for Mailgun {
                     .map_or_else(|| String::from_utf8_lossy(&answer.body), Into::into)
             )),
         }
+    }
+
+    /// The reset is in milliseconds: docs/research/providers-a.md, section 4.
+    fn figures(&self, answer: &Answer, _: Timestamp) -> Vec<Figure> {
+        let until = epoch(answer.number("x-ratelimit-reset"), Duration::from_millis(1));
+        let left = answer.calls_left("x-ratelimit-remaining", until);
+        left.into_iter().collect()
     }
 }
 

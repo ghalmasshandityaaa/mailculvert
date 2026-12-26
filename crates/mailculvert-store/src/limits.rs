@@ -5,12 +5,14 @@ use std::time::Duration;
 use mailculvert_app::{
     admin::{Changing, Reading},
     identity::AuditEntry,
-    operate::{Adjustment, LimitChange, LimitRecord, LimitStore, LimitUse, NewAdjustment},
+    operate::{
+        Adjustment, LimitChange, LimitRecord, LimitStore, LimitUse, NewAdjustment, NewStatement,
+    },
 };
 use mailculvert_domain::{
     id::{LimitId, ReservationId, WorkspaceId},
     permission::{Scope, ScopeColumns},
-    quota::{Limit, LimitOwner, RecentUse, Usage},
+    quota::{Limit, LimitOwner, Provider, RecentUse, Usage},
     time::Timestamp,
 };
 
@@ -26,9 +28,10 @@ use crate::{
     routing::serves,
     scope::Place,
     signed,
+    usage::{ask_soon, reading},
 };
 
-const LIMIT: Place = Place {
+pub(crate) const LIMIT: Place = Place {
     workspace: "l.workspace_id",
     project: "l.project_id",
     environment: "l.environment",
@@ -61,7 +64,7 @@ fn applying(scopes: &[Scope], arguments: &mut Vec<Arg<'_>>) -> String {
     format!("({})", any.join(" OR "))
 }
 
-fn record(row: &Row) -> Result<LimitRecord, Fault> {
+pub(crate) fn record(row: &Row) -> Result<LimitRecord, Fault> {
     let place = ScopeColumns {
         workspace: row.opt_parse("workspace_id")?,
         project: row.opt_parse("project_id")?,
@@ -72,6 +75,7 @@ fn record(row: &Row) -> Result<LimitRecord, Fault> {
     Ok(LimitRecord {
         limit,
         purpose,
+        follows_provider: row.flag("follows_provider")?,
         scope: place
             .try_into()
             .map_err(|_| Fault::corrupt("limit scope"))?,
@@ -118,11 +122,47 @@ async fn select(
         found.push(LimitUse {
             next_reset_at: record.limit.period().window(now)?.next_reset(),
             forecast: record.limit.forecast(now, usage, recent)?,
+            reading: match record.follows_provider {
+                true => Some(reading(tx, record.limit.owner()).await?),
+                false => None,
+            },
             record,
             usage,
         });
     }
     Ok(found)
+}
+
+/// Also for an import, which does more in the same transaction.
+pub(crate) async fn insert(tx: &mut Tx, new: &LimitRecord) -> Result<(), Fault> {
+    let place = ScopeColumns::from(new.scope);
+    let (limit, period) = (&new.limit, json(new.limit.period())?);
+    let cap = signed(limit.cap())?;
+    tx.execute(
+        "INSERT INTO quota_limits (id, owner_kind, owner_id, workspace_id, project_id, environment,
+                       purpose, unit, cap, period, kept_free, follows_provider, lock_seq, version)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+        &args![
+            limit.id(),
+            limit.owner().kind(),
+            limit.owner().id(),
+            place.workspace,
+            place.project,
+            place.environment.map(|environment| environment.as_str()),
+            new.purpose.as_str(),
+            limit.unit().as_str(),
+            cap,
+            &period,
+            signed(limit.kept_free())?,
+            new.follows_provider,
+            new.version
+        ],
+    )
+    .await?;
+    if new.follows_provider {
+        ask_soon(tx, limit.owner()).await?;
+    }
+    Ok(())
 }
 
 /// Locks a limit of this scope like a reservation does.
@@ -144,12 +184,14 @@ pub(crate) async fn lock(tx: &mut Tx, scope: Scope, id: LimitId) -> Result<Limit
 async fn is_own(tx: &mut Tx, scopes: &[Scope], id: LimitId) -> Result<bool, Fault> {
     let mut arguments = args![id].to_vec();
     let within = LIMIT.within(scopes, &mut arguments);
-    let sql = format!("SELECT l.id FROM quota_limits l WHERE l.id = ? AND {within}");
+    let sql = format!(
+        "SELECT l.id FROM quota_limits l WHERE l.purpose <> 'budget' AND l.id = ? AND {within}"
+    );
     Ok(tx.row(sql, &arguments).await?.is_some())
 }
 
 impl Store {
-    async fn change(&self, tx: &mut Tx, change: &LimitChange) -> Result<(), Fault> {
+    pub(crate) async fn change(&self, tx: &mut Tx, change: &LimitChange) -> Result<(), Fault> {
         let old = lock(tx, change.scope, change.id).await?;
         if old.version != change.version {
             return Err(Fault::Stale);
@@ -171,10 +213,20 @@ impl Store {
             }
         }
         tx.execute(
-            "UPDATE quota_limits SET cap = ?, period = ?, version = version + 1 WHERE id = ?",
-            &args![signed(change.cap)?, json(&change.period)?, change.id],
+            "UPDATE quota_limits SET cap = ?, period = ?, kept_free = ?, follows_provider = ?, version = version + 1
+             WHERE id = ?",
+            &args![
+                signed(change.cap)?,
+                json(&change.period)?,
+                signed(change.kept_free)?,
+                change.follows_provider,
+                change.id
+            ],
         )
         .await?;
+        if change.follows_provider {
+            ask_soon(tx, old.limit.owner()).await?;
+        }
         Ok(())
     }
 
@@ -183,7 +235,7 @@ impl Store {
         let window = limit.period().window(new.now)?;
         let buckets = window.buckets();
         if new.delta > 0 {
-            add_use(tx, new.id, window.bucket(), (new.delta, 0)).await?;
+            add_use(tx, new.id, window.bucket(), (new.delta, 0, 0)).await?;
         } else {
             // A settlement does not lock the limit, so the buckets are locked before they are read.
             let range = args![new.id, buckets.start, buckets.end];
@@ -214,21 +266,9 @@ impl Store {
                 return Err(Fault::BelowZero);
             }
         }
-        tx.execute(
-            "INSERT INTO quota_adjustments (id, limit_id, bucket_at, delta, source, reason, actor, at)
-             VALUES (?, ?, ?, ?, 'operator', ?, ?, ?)",
-            &args![
-                self.ids(new.now).event(),
-                new.id,
-                window.bucket(),
-                new.delta,
-                new.reason.as_str(),
-                &new.actor,
-                new.now
-            ],
-        )
-        .await?;
-        Ok(())
+        let why = ("operator", new.reason.as_str(), new.actor.as_str());
+        self.note_adjustment(tx, new.id, (window.bucket(), new.delta), why, new.now)
+            .await
     }
 
     async fn scope_of(&self, owner: &LimitOwner) -> Result<Option<Scope>, Fault> {
@@ -267,24 +307,24 @@ impl Store {
     }
 }
 
-/// Adds to what is consumed and reserved. The caller has locked the limit.
+/// Adds to what is consumed, reserved and used elsewhere. The caller has locked the limit.
 pub(crate) async fn add_use(
     tx: &mut Tx,
     limit: LimitId,
     bucket: Timestamp,
-    (consumed, reserved): (i64, i64),
+    (consumed, reserved, elsewhere): (i64, i64, i64),
 ) -> Result<(), Fault> {
     let updated = tx
         .execute(
-            "UPDATE quota_buckets SET consumed = consumed + ?, reserved = reserved + ?
+            "UPDATE quota_buckets SET consumed = consumed + ?, reserved = reserved + ?, elsewhere = elsewhere + ?
              WHERE limit_id = ? AND bucket_at = ?",
-            &args![consumed, reserved, limit, bucket],
+            &args![consumed, reserved, elsewhere, limit, bucket],
         )
         .await?;
     if updated == 0 {
         tx.execute(
-            "INSERT INTO quota_buckets (limit_id, bucket_at, consumed, reserved) VALUES (?, ?, ?, ?)",
-            &args![limit, bucket, consumed, reserved],
+            "INSERT INTO quota_buckets (limit_id, bucket_at, consumed, reserved, elsewhere) VALUES (?, ?, ?, ?, ?)",
+            &args![limit, bucket, consumed, reserved, elsewhere],
         )
         .await?;
     }
@@ -306,10 +346,14 @@ async fn move_bucket(
     let place = args![limit, from];
     let lock = "UPDATE quota_buckets SET consumed = consumed WHERE limit_id = ? AND bucket_at = ?";
     tx.execute(lock, &place).await?;
-    let read = "SELECT consumed, reserved FROM quota_buckets WHERE limit_id = ? AND bucket_at = ?";
+    let read = "SELECT consumed, reserved, elsewhere FROM quota_buckets WHERE limit_id = ? AND bucket_at = ?";
     let row = tx.row(read, &place).await?;
     let row = row.ok_or(Fault::corrupt("quota bucket"))?;
-    let amounts = (row.int("consumed")?, row.int("reserved")?);
+    let amounts = (
+        row.int("consumed")?,
+        row.int("reserved")?,
+        row.int("elsewhere")?,
+    );
     let delete = "DELETE FROM quota_buckets WHERE limit_id = ? AND bucket_at = ?";
     tx.execute(delete, &place).await?;
     add_use(tx, limit, to, amounts).await
@@ -332,7 +376,8 @@ impl LimitStore for Store {
             let mut arguments = args![after.map(|id| id.to_string()).unwrap_or_default()].to_vec();
             let applying = applying(scopes, &mut arguments);
             arguments.push(i64::from(limit).into());
-            let condition = format!("l.id > ? AND {applying} ORDER BY l.id LIMIT ?");
+            let condition =
+                format!("l.purpose <> 'budget' AND l.id > ? AND {applying} ORDER BY l.id LIMIT ?");
             Ok(select(&mut tx, condition, &arguments, now).await?)
         })
     }
@@ -347,37 +392,15 @@ impl LimitStore for Store {
             let mut tx = self.db.read().await?;
             let mut arguments = args![id].to_vec();
             let applying = applying(scopes, &mut arguments);
-            let condition = format!("l.id = ? AND {applying}");
+            let condition = format!("l.purpose <> 'budget' AND l.id = ? AND {applying}");
             Ok(select(&mut tx, condition, &arguments, now).await?.pop())
         })
     }
 
     fn create_limit(&self, new: LimitRecord, audit: AuditEntry) -> Changing<'_, ()> {
         Box::pin(async move {
-            let place = ScopeColumns::from(new.scope);
-            let (limit, period) = (&new.limit, json(new.limit.period())?);
-            let cap = signed(limit.cap())?;
             let created = audited!(self, std::slice::from_ref(&audit), |tx| {
-                tx.execute(
-                    "INSERT INTO quota_limits (id, owner_kind, owner_id, workspace_id, project_id, environment,
-                       purpose, unit, cap, period, lock_seq, version)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
-                    &args![
-                        limit.id(),
-                        limit.owner().kind(),
-                        limit.owner().id(),
-                        place.workspace,
-                        place.project,
-                        place.environment.map(|environment| environment.as_str()),
-                        new.purpose.as_str(),
-                        limit.unit().as_str(),
-                        cap,
-                        &period,
-                        new.version
-                    ],
-                )
-                .await?;
-                End::Commit(())
+                End::Commit(insert(tx, &new).await?)
             });
             Ok(created?)
         })
@@ -420,6 +443,23 @@ impl LimitStore for Store {
             });
             Ok(adjusted?)
         })
+    }
+
+    fn state_usage(&self, new: NewStatement, audit: AuditEntry) -> Changing<'_, ()> {
+        Box::pin(async move {
+            let stated = audited!(self, std::slice::from_ref(&audit), |tx| {
+                End::Commit(self.state(tx, &new).await?)
+            });
+            Ok(stated?)
+        })
+    }
+
+    fn asked_provider<'a>(&'a self, owner: &'a LimitOwner) -> Reading<'a, Option<Provider>> {
+        Box::pin(async move { Ok(self.load_asked(owner).await?) })
+    }
+
+    fn hasten(&self, scope: Scope, now: Timestamp) -> Reading<'_, u64> {
+        Box::pin(async move { Ok(self.hasten_jobs(scope, now).await?) })
     }
 
     fn adjustments<'a>(
@@ -472,7 +512,7 @@ impl LimitStore for Store {
             let before = before.map_or(i64::MAX, Timestamp::as_micros);
             let rows = tx
                 .rows(
-                    "SELECT bucket_at, consumed, reserved FROM quota_buckets
+                    "SELECT bucket_at, consumed, reserved, elsewhere FROM quota_buckets
                      WHERE limit_id = ? AND bucket_at < ? ORDER BY bucket_at DESC LIMIT ?",
                     &args![id, before, i64::from(limit)],
                 )
@@ -481,6 +521,7 @@ impl LimitStore for Store {
                 let usage = Usage {
                     consumed: row.number("consumed")?,
                     reserved: row.number("reserved")?,
+                    elsewhere: row.number("elsewhere")?,
                 };
                 Ok((row.time("bucket_at")?, usage))
             });

@@ -16,8 +16,8 @@ use mailculvert_domain::{
     retry::{Breaker, BreakerPermit, BreakerPolicy, BreakerSignal},
     routing::{
         AccountKind, AccountSnapshot, Cursors, Decision, Exclusion, ExclusionReason,
-        FallbackRefusal, Feature, LimitUsage, Metrics, Policy, Request, Snapshot, evaluate,
-        evaluate_fallback,
+        FallbackRefusal, Feature, FileRules, HiddenRecipients, LimitUsage, Metrics, Policy,
+        Request, Snapshot, evaluate, evaluate_fallback,
     },
     state::{AccountHealth, BreakerState},
     submission::MessageClass,
@@ -32,6 +32,8 @@ const BREAKER_WINDOW: Duration = Duration::from_secs(60);
 const BREAKER_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// The newest results kept per account; more would not change a median noticeably.
+/// Between two corrections of what counts as used by an account.
+const NOTE_PAUSE: Duration = Duration::from_secs(1);
 const SAMPLES: usize = 256;
 const HOUR_MICROS: i64 = 3_600_000_000;
 const HOURS_PER_DAY: i64 = 24;
@@ -58,6 +60,9 @@ pub struct Manifest {
     pub max_size: Option<u64>,
     /// Per attempt.
     pub max_recipients: Option<NonZeroU32>,
+    pub hidden: HiddenRecipients,
+    /// For messages in parts, whose files are known.
+    pub files: FileRules,
     pub charging: ChargingRule,
     /// How long the provider documents that it recognizes a repeated idempotency key.
     pub idempotency: Option<Duration>,
@@ -158,6 +163,8 @@ struct Account {
     /// When the next refused message should come back, and the next refused urgent one.
     next_opening: Timestamp,
     next_urgent: Timestamp,
+    /// When an answer of the provider last corrected what counts as used.
+    noted_at: Timestamp,
 }
 
 impl Account {
@@ -176,6 +183,7 @@ impl Account {
             bulk_refused_at: None,
             next_opening: START,
             next_urgent: START,
+            noted_at: START,
         }
     }
 
@@ -554,6 +562,8 @@ impl<A: Providers> Runtime<A> {
                 features: manifest.features.clone(),
                 max_size: manifest.max_size,
                 max_recipients: manifest.max_recipients,
+                hidden: manifest.hidden,
+                files: manifest.files,
                 charging: manifest.charging,
                 limits: limits(record, overrides),
                 free_permits: account.free_permits(
@@ -636,6 +646,18 @@ impl<A: Providers> Runtime<A> {
             .cloned()
     }
 
+    /// Whether the store may be bothered now with what an answer says about usage. Attempts that run at the
+    /// same time all hear nearly the same.
+    pub fn may_note(&self, account: AccountId, now: Timestamp) -> bool {
+        let mut live = lock(&self.live);
+        let account = live.accounts.entry(account).or_insert_with(Account::new);
+        let may = now.since(account.noted_at) >= NOTE_PAUSE;
+        if may {
+            account.noted_at = now;
+        }
+        may
+    }
+
     /// Accounts whose breaker is not closed. One that waits for its probe is still among them: only an
     /// attempt that succeeds ends the trouble.
     pub fn troubled(&self) -> Vec<(AccountId, BreakerState)> {
@@ -665,7 +687,7 @@ fn limits(record: &AccountRecord, overrides: &Overrides) -> Vec<LimitUsage> {
     for (account, full) in &overrides.full {
         let usage = Usage {
             consumed: full.cap(),
-            reserved: 0,
+            ..Usage::default()
         };
         if let Some(known) = limits.iter_mut().find(|l| l.limit.id() == full.id()) {
             known.usage = usage;

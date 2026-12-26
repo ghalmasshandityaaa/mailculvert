@@ -5,8 +5,8 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use mailculvert_app::{
-    identity::{Reach, right},
-    operate::{LimitDraft, LimitUse, Reason},
+    identity::{Caller, Reach, right},
+    operate::{LimitDraft, LimitEdit, LimitUse, Reason, Statement},
 };
 use mailculvert_domain::{
     id::LimitId,
@@ -37,9 +37,25 @@ pub struct LimitQuery {
     #[param(value_type = Option<code::Environment>)]
     environment: Option<Environment>,
     #[serde(skip_serializing)]
-    limit: Option<u32>,
+    pub limit: Option<u32>,
     #[serde(skip_serializing)]
     cursor: Option<String>,
+}
+
+impl LimitQuery {
+    /// What the caller may see of what is asked for, and where the page begins.
+    pub async fn reach<'a>(
+        &self,
+        app: &App,
+        caller: &'a Caller,
+        paging: &Paging,
+    ) -> Result<(Reach<'a, right::QuotaRead>, Option<LimitId>), Failure> {
+        let (workspace, project) = (self.workspace_id.as_deref(), self.project_id.as_deref());
+        let within = app.within(caller, workspace, project, self.environment);
+        let reach = caller.reach(right::QuotaRead, within.await?)?;
+        let after = paging.position(self.cursor.as_deref(), |id| id.parse::<LimitId>().ok())?;
+        Ok((reach, after))
+    }
 }
 
 #[derive(Deserialize, Serialize, IntoParams)]
@@ -66,10 +82,7 @@ pub async fn list(
     Query(query): Query<LimitQuery>,
 ) -> Result<axum::Json<Page<views::QuotaLimit>>, Failure> {
     let paging = Paging::new(&("limits", &query), query.limit)?;
-    let (workspace, project) = (query.workspace_id.as_deref(), query.project_id.as_deref());
-    let within = app.within(&session.caller, workspace, project, query.environment);
-    let reach = session.caller.reach(right::QuotaRead, within.await?)?;
-    let after = paging.position(query.cursor.as_deref(), |id| id.parse::<LimitId>().ok())?;
+    let (reach, after) = query.reach(&app, &session.caller, &paging).await?;
     let limits = app.operations.limits(&reach, after, paging.fetch()).await?;
     let id = |limit: &LimitUse| limit.record.limit.id().to_string();
     let page = paging.page(limits, id, |limit| view(&reach, limit));
@@ -80,13 +93,19 @@ pub async fn list(
 #[serde(deny_unknown_fields)]
 pub struct CreateLimit {
     owner: views::LimitOwnerRef,
-    #[schema(value_type = code::LimitPurpose)]
+    #[schema(value_type = views::LimitPurpose)]
     purpose: Purpose,
-    #[schema(value_type = code::LimitUnit)]
+    #[schema(value_type = views::LimitUnit)]
     unit: Unit,
     cap: u64,
     #[schema(value_type = document::Period)]
     period: Period,
+    /// A part of the cap that others need who send through the same provider account.
+    #[serde(default)]
+    kept_free: u64,
+    /// Asks the provider regularly how much it counts. Left out, that happens when the credentials that send are
+    /// enough for it.
+    follows_provider: Option<bool>,
 }
 
 /// Starts to count now: what was sent before does not count.
@@ -109,6 +128,8 @@ pub async fn create(
         unit: body.unit,
         cap: body.cap,
         period: body.period,
+        kept_free: body.kept_free,
+        follows_provider: body.follows_provider,
     };
     let limit = app.operations.create_limit(proof, owner, draft).await?;
     let view = views::QuotaLimit::new(limit, false);
@@ -133,6 +154,9 @@ pub struct ChangeLimit {
     cap: u64,
     #[schema(value_type = document::Period)]
     period: Period,
+    /// Stays when it is left out, like the next one.
+    kept_free: Option<u64>,
+    follows_provider: Option<bool>,
 }
 
 /// A cap below the current use stops further sending. With another period, everything that counted until
@@ -151,9 +175,13 @@ pub async fn change(
     let scope = app.operations.locate_limit(&session.caller, id).await?;
     let proof = session.caller.authorize(right::QuotaManage, scope)?;
     let version = required_if_match(&headers)?;
-    let limit = app
-        .operations
-        .change_limit(proof, id, version, body.cap, body.period);
+    let edit = LimitEdit {
+        cap: body.cap,
+        period: body.period,
+        kept_free: body.kept_free,
+        follows_provider: body.follows_provider,
+    };
+    let limit = app.operations.change_limit(proof, id, version, edit);
     Ok(axum::Json(views::QuotaLimit::new(limit.await?, false)))
 }
 
@@ -202,6 +230,52 @@ pub async fn adjust(
     Ok(axum::Json(views::QuotaLimit::new(limit, false)))
 }
 
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StateUsage {
+    /// What the provider shows as used in the current period, or `remaining`. Exactly one of them.
+    used: Option<u64>,
+    remaining: Option<u64>,
+    /// When it showed that, at most a day ago. Now, if it is left out.
+    #[schema(value_type = Option<String>)]
+    read_at: Option<jiff::Timestamp>,
+    reason: String,
+}
+
+/// Corrects the count by what the provider shows, for an account through which others send too. Afterwards no more
+/// is free than either side says. It replaces the reading before it, so it can also give back what that one took,
+/// but never what the gateway itself counted. `elsewhere` of the answer is the difference.
+#[utoipa::path(post, path = "/api/v1/limits/{id}/readings", tag = "quotas", request_body = StateUsage,
+    params(("id" = String, Path)),
+    responses((status = 200, body = views::QuotaLimit), (status = 403, body = Problem), (status = 404, body = Problem),
+        (status = 422, body = Problem)))]
+pub async fn state_usage(
+    State(app): State<App>,
+    SignedIn(session): SignedIn,
+    Id(id): Id<LimitId>,
+    Json(body): Json<StateUsage>,
+) -> Result<axum::Json<views::QuotaLimit>, Failure> {
+    let scope = app.operations.locate_limit(&session.caller, id).await?;
+    let proof = session.caller.authorize(right::QuotaManage, scope)?;
+    let statement = match (body.used, body.remaining) {
+        (Some(used), None) => Statement::Used(used),
+        (None, Some(left)) => Statement::Left(left),
+        _ => {
+            let message = "Give what is used, or what remains, and not both.";
+            return Err(Failure::field("used", "invalid", message));
+        }
+    };
+    let reason = Reason::parse(&body.reason)?;
+    let read_at = body
+        .read_at
+        .map(|at| Timestamp::from_micros(at.as_microsecond()));
+    let limit = app
+        .operations
+        .state_usage(proof, id, statement, read_at, reason)
+        .await?;
+    Ok(axum::Json(views::QuotaLimit::new(limit, false)))
+}
+
 /// Newest first. A limit that others use too is `not_found` here.
 #[utoipa::path(get, path = "/api/v1/limits/{id}/adjustments", tag = "quotas", params(("id" = String, Path), HistoryQuery),
     responses((status = 200, body = Page<views::LimitAdjustment>), (status = 403, body = Problem), (status = 404, body = Problem)))]
@@ -246,6 +320,7 @@ pub async fn history(
             at: time(at),
             consumed: usage.consumed,
             reserved: usage.reserved,
+            elsewhere: usage.elsewhere,
         },
     );
     Ok(axum::Json(page))

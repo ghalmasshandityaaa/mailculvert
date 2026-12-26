@@ -475,6 +475,9 @@ CREATE TABLE selection_cursors (
 -- workspace_id, project_id and environment repeat the owner's scope; all NULL for instance-wide owners.
 -- purpose is 'cap', or 'free_allowance' for one that is counted and never enforced. A deleted limit keeps
 -- its row, because reservations and adjustments refer to it.
+-- kept_free is left to others who send through the same provider account. follows_provider makes the gateway ask
+-- the provider regularly. With the purpose 'budget', the unit is 'cost', cap is in millionths of currency, stops is
+-- a JSON list of message classes, and nothing before counted_from counts.
 CREATE TABLE quota_limits (
   id {KEY} NOT NULL PRIMARY KEY,
   owner_kind {KEY} NOT NULL,
@@ -486,17 +489,24 @@ CREATE TABLE quota_limits (
   unit {KEY} NOT NULL,
   cap BIGINT NOT NULL,
   period {TEXT} NOT NULL,
+  kept_free BIGINT DEFAULT 0 NOT NULL,
+  follows_provider BIGINT DEFAULT 0 NOT NULL,
+  currency {KEY},
+  stops {TEXT},
+  counted_from BIGINT,
   lock_seq BIGINT NOT NULL,
   version BIGINT NOT NULL,
   deleted_at BIGINT
 ) {TABLE};
 CREATE INDEX quota_limits_owner ON quota_limits (owner_kind, owner_id);
 
+-- elsewhere is what the provider counted beyond consumed.
 CREATE TABLE quota_buckets (
   limit_id {KEY} NOT NULL,
   bucket_at BIGINT NOT NULL,
   consumed BIGINT NOT NULL CHECK (consumed >= 0),
   reserved BIGINT NOT NULL CHECK (reserved >= 0),
+  elsewhere BIGINT DEFAULT 0 NOT NULL CHECK (elsewhere >= 0),
   PRIMARY KEY (limit_id, bucket_at),
   FOREIGN KEY (limit_id) REFERENCES quota_limits (id)
 ) {TABLE};
@@ -513,6 +523,18 @@ CREATE TABLE quota_adjustments (
   FOREIGN KEY (limit_id) REFERENCES quota_limits (id)
 ) {TABLE};
 CREATE INDEX quota_adjustments_limit ON quota_adjustments (limit_id, id);
+
+-- When to ask the provider of an account for its count, and how the last question went. next_at is also the lease
+-- of whoever asks now. failures counts those in a row.
+CREATE TABLE usage_readings (
+  account_id {KEY} NOT NULL PRIMARY KEY,
+  state {KEY} NOT NULL,
+  detail {TEXT},
+  read_at BIGINT,
+  next_at BIGINT NOT NULL,
+  failures BIGINT NOT NULL,
+  FOREIGN KEY (account_id) REFERENCES accounts (id)
+) {TABLE};
 
 -- Submissions, messages and queue ---------------------------------------------
 
@@ -570,6 +592,7 @@ CREATE TABLE idempotency_records (
   FOREIGN KEY (submission_id) REFERENCES submissions (id)
 ) {TABLE};
 CREATE INDEX idempotency_expiry ON idempotency_records (expires_at);
+CREATE INDEX idempotency_submission ON idempotency_records (submission_id);
 
 -- Through what mail can come in, for the whole installation. version rises with every change of the set.
 CREATE TABLE input_set (
@@ -627,11 +650,13 @@ CREATE TABLE source_quarantine (
 CREATE INDEX source_quarantine_age ON source_quarantine (at);
 
 -- What a reliable input already delivered. position_sha256 hashes the source's own stable identity. The rows
--- stay as long as their source: queues and tables have no limit after which they deliver nothing again.
+-- stay as long as their source: queues and tables have no limit after which they deliver nothing again. So
+-- submission_id and message_id can name something that the history does not hold any more.
 CREATE TABLE source_receipts (
   source_id {KEY} NOT NULL,
   position_sha256 {KEY} NOT NULL,
   submission_id {KEY},
+  message_id {KEY},
   outcome {KEY} NOT NULL,
   received_at BIGINT NOT NULL,
   PRIMARY KEY (source_id, position_sha256)
@@ -670,8 +695,20 @@ CREATE INDEX messages_submission ON messages (submission_id);
 CREATE UNIQUE INDEX messages_parent ON messages (parent_message_id);
 CREATE INDEX messages_payload ON messages (payload_id);
 CREATE INDEX messages_dead ON messages (dead_at, id);
+-- For retention.
+CREATE INDEX messages_finished ON messages (finished_at, id);
 -- For lists by state, and for counting a period without reading the rows.
 CREATE INDEX messages_state ON messages (state, created_at, workspace_id, project_id, environment);
+
+-- Who sent a message: the envelope sender and every author that readers see, as the hash in recipients. The
+-- addresses themselves are in envelope_enc.
+CREATE TABLE message_authors (
+  message_id {KEY} NOT NULL,
+  address_mac {KEY} NOT NULL,
+  PRIMARY KEY (message_id, address_mac),
+  FOREIGN KEY (message_id) REFERENCES messages (id)
+) {TABLE};
+CREATE INDEX message_authors_address ON message_authors (address_mac, message_id);
 
 -- address_enc holds the address. address_mac is a keyed hash in hex, for exact search and suppression.
 -- position is the place in the envelope, counted from 0.
@@ -839,7 +876,8 @@ CREATE INDEX recipient_events_recipient ON recipient_events (recipient_id, occur
 CREATE INDEX recipient_events_upstream ON recipient_events (account_id, upstream_id);
 CREATE INDEX recipient_events_waiting ON recipient_events (waiting_until);
 
--- project_key is the project ID, or empty for the whole workspace.
+-- project_key is the project ID, or empty for the whole workspace. After an erasure address_enc holds a
+-- placeholder, and address_mac still keeps mail from the person.
 CREATE TABLE suppressions (
   id {KEY} NOT NULL PRIMARY KEY,
   workspace_id {KEY} NOT NULL,
@@ -856,9 +894,11 @@ CREATE INDEX suppressions_workspace ON suppressions (workspace_id, created_at);
 
 -- Settings, audit and event forwarding ----------------------------------------
 
+-- Settings that change while the gateways run. Without a row, the defaults of the program count.
 CREATE TABLE setting_versions (
   version BIGINT NOT NULL PRIMARY KEY,
   document {TEXT} NOT NULL,
+  reason {KEY} NOT NULL,
   created_by {KEY} NOT NULL,
   created_at BIGINT NOT NULL
 ) {TABLE};
@@ -873,6 +913,19 @@ CREATE TABLE audit_head (
   seal {BLOB}
 ) {TABLE};
 INSERT INTO audit_head (id, seq) VALUES (1, 0);
+
+-- Where the chain begins, once retention has removed entries. seq and mac are those of the last one that was
+-- removed, and the first one left was made with that mac. removed_until is the time of that entry. seal covers
+-- all three, so that nobody can remove more without the key. All but seq are NULL before the first removal.
+CREATE TABLE audit_start (
+  id BIGINT NOT NULL PRIMARY KEY CHECK (id = 1),
+  seq BIGINT NOT NULL,
+  mac {BLOB},
+  removed_until BIGINT,
+  key_version BIGINT,
+  seal {BLOB}
+) {TABLE};
+INSERT INTO audit_start (id, seq) VALUES (1, 0);
 
 -- seq starts at 1 and has no gaps. mac covers every other column and the previous entry's mac.
 CREATE TABLE audit_entries (
@@ -925,9 +978,44 @@ CREATE TABLE domain_reports (
   PRIMARY KEY (workspace_key, domain)
 ) {TABLE};
 
--- Events for the metrics store, in the transaction of what they describe. The topic is 'metrics', or
--- 'metrics.gap' for the one row that stands for events that were dropped. A row leaves when the consumer
--- has confirmed it. There is no reading position, because IDs do not follow the order of the commits.
+-- Where an application hears what became of its mail. kind is 'webhook' or 'mail', and destination_enc is JSON:
+-- the URL with its secret, or the two addresses. What waits is in the outbox, under the ID of the target. For
+-- mail, code_enc proves that somebody reads it. A complete address is shown only while the principal in
+-- set_up_by_id may read it.
+CREATE TABLE outcome_targets (
+  id {KEY} NOT NULL PRIMARY KEY,
+  workspace_id {KEY} NOT NULL,
+  project_id {KEY} NOT NULL,
+  environment {KEY} NOT NULL,
+  kind {KEY} NOT NULL,
+  destination_enc {BLOB} NOT NULL,
+  events {TEXT} NOT NULL,
+  enabled BIGINT NOT NULL,
+  shows_addresses BIGINT NOT NULL,
+  set_up_by_kind {KEY} NOT NULL,
+  set_up_by_id {KEY} NOT NULL,
+  verified_at BIGINT,
+  code_enc {BLOB},
+  code_sent_at BIGINT,
+  code_expires_at BIGINT,
+  code_tries BIGINT DEFAULT 0 NOT NULL,
+  version BIGINT NOT NULL,
+  created_at BIGINT NOT NULL,
+  next_at BIGINT DEFAULT 0 NOT NULL,
+  leased_until BIGINT DEFAULT 0 NOT NULL,
+  failures BIGINT DEFAULT 0 NOT NULL,
+  problem {KEY},
+  last_sent_at BIGINT,
+  lost BIGINT DEFAULT 0 NOT NULL,
+  UNIQUE (project_id, environment, kind),
+  FOREIGN KEY (workspace_id) REFERENCES workspaces (id),
+  FOREIGN KEY (project_id) REFERENCES projects (id)
+) {TABLE};
+
+-- Events in the transaction of what they describe. For the metrics store, the topic is 'metrics', or
+-- 'metrics.gap' for the one row that stands for events that were dropped. For an application, it is the ID of
+-- its outcome target. A row leaves when the consumer has confirmed it. There is no reading position, because IDs
+-- do not follow the order of the commits.
 CREATE TABLE outbox (
   id {KEY} NOT NULL PRIMARY KEY,
   topic {KEY} NOT NULL,
@@ -935,6 +1023,38 @@ CREATE TABLE outbox (
   created_at BIGINT NOT NULL
 ) {TABLE};
 CREATE INDEX outbox_topic ON outbox (topic, id);
+
+-- The certificate that an authority issues over ACME, for all gateways. One row, with an empty plan until a
+-- gateway asks for one. plan is JSON: the names, and the directory of the authority. account_enc is the account
+-- there, order_enc an order under way with its private key, and certificate_enc the certificate in use with its
+-- own. version counts certificates. The next attempt is at attempt_at, and never before blocked_until, which the
+-- authority has set. info_at is when to ask it again for the time of the renewal. The instance in runner orders.
+CREATE TABLE managed_certificate (
+  id {KEY} NOT NULL PRIMARY KEY,
+  plan {TEXT},
+  account_enc {BLOB},
+  order_enc {BLOB},
+  certificate_enc {BLOB},
+  version BIGINT NOT NULL,
+  issued_at BIGINT,
+  expires_at BIGINT,
+  attempt_at BIGINT NOT NULL,
+  info_at BIGINT NOT NULL,
+  blocked_until BIGINT NOT NULL,
+  failures BIGINT NOT NULL,
+  failed_at BIGINT,
+  problem {TEXT},
+  runner {KEY}
+) {TABLE};
+INSERT INTO managed_certificate (id, version, attempt_at, info_at, blocked_until, failures)
+  VALUES ('acme', 0, 0, 0, 0, 0);
+
+-- What the authority finds at /.well-known/acme-challenge/<id>, on any gateway.
+CREATE TABLE acme_challenges (
+  id {KEY} NOT NULL PRIMARY KEY,
+  answer_enc {BLOB} NOT NULL,
+  expires_at BIGINT NOT NULL
+) {TABLE};
 
 -- Alerts. document_enc holds rules, channels and maintenance windows as JSON, encrypted because contacts are
 -- addresses; it is empty before the first change. version counts its changes. revision names one state of the

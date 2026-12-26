@@ -42,7 +42,7 @@ export const conditions: Record<Kind, Meaning> = {
   credential_trouble: { label: 'A credential ends soon or was refused', fields: [amount('days', 'Days before it ends', 14, 0, 65_535)] },
   audit_chain_broken: { label: 'The audit trail does not verify', fields: [] },
   metrics_gap: { label: 'Metrics are missing', fields: [amount('minutes', 'For longer than, in minutes', 15)] },
-  budget_reached: { label: 'A budget is reached', note: 'There are no budgets yet, so this rule stays quiet.', fields: [amount('percent', 'Percent that is spent', 100, 1, 65_535)] },
+  budget_reached: { label: 'A budget is reached', fields: [amount('percent', 'Percent that is spent', 100, 1, 65_535)] },
   backup_trouble: { label: 'The latest backup failed or is overdue', fields: [] },
 }
 

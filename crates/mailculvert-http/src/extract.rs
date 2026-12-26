@@ -11,8 +11,8 @@ use axum::{
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use mailculvert_app::identity::FieldError;
-use mailculvert_domain::{error::ErrorCode, time::Timestamp};
-use serde::de::DeserializeOwned;
+use mailculvert_domain::{error::ErrorCode, permission::Principal, time::Timestamp};
+use serde::{Deserialize, de::DeserializeOwned};
 use tokio::time::Instant;
 
 use crate::{App, edge::overloaded, places::Place, problem::Failure};
@@ -97,6 +97,17 @@ pub async fn read_json<T: DeserializeOwned>(
     limit: usize,
     idle: Duration,
 ) -> Result<T, Failure> {
+    parse(&read_text(headers, body, limit, idle, None).await?)
+}
+
+/// The text of a JSON body, which [`parse`] can borrow from. With a place, its memory is counted there.
+pub async fn read_text(
+    headers: &HeaderMap,
+    body: Body,
+    limit: usize,
+    idle: Duration,
+    place: Option<&Place<Principal>>,
+) -> Result<BytesMut, Failure> {
     if !has_type(headers, "application/json") {
         return Err(Failure::with_detail(
             ErrorCode::ValidationFailed,
@@ -113,9 +124,20 @@ pub async fn read_json<T: DeserializeOwned>(
         if bytes.len() + chunk.len() > limit {
             return Err(too_large());
         }
+        if let Some(place) = place {
+            let charged = place.charge(chunk.len() as u64);
+            let charged = tokio::time::timeout(idle, charged).await;
+            if !charged.unwrap_or(false) {
+                return Err(overloaded());
+            }
+        }
         bytes.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&bytes).map_err(|error| malformed(&error))
+    Ok(bytes)
+}
+
+pub fn parse<'a, T: Deserialize<'a>>(text: &'a [u8]) -> Result<T, Failure> {
+    serde_json::from_slice(text).map_err(|error| malformed(&error))
 }
 
 pub fn has_type(headers: &HeaderMap, expected: &str) -> bool {

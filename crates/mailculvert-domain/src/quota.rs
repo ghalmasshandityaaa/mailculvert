@@ -4,7 +4,6 @@
 use std::{num::NonZeroU16, ops::Range, str::FromStr};
 
 use jiff::{
-    Span,
     civil::{Date, Time, date},
     tz::{TimeZone, TimeZoneDatabase},
 };
@@ -13,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::codes,
     id::{AccountId, CredentialId, LimitId, ProjectId, QuotaGroupId, WorkspaceId},
+    routing::{Cost, Currency},
     state::AttemptOutcome,
+    submission::MessageClass,
     time::Timestamp,
 };
 
@@ -22,6 +23,10 @@ const SECONDS_PER_DAY: i64 = 86_400;
 const SLIDING_BUCKETS: i64 = 60;
 const FORECAST_MIN_ATTEMPTS: u32 = 20;
 const FORECAST_MIN_SECONDS: u64 = 300;
+/// Less of a month says too little about the rest of it.
+const PROJECTION_MIN_SECONDS: u64 = 86_400;
+/// No vendor reports more, and sums of it stay far below what a database holds.
+const MOST_REPORTED: u64 = 1 << 53;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum QuotaError {
@@ -39,6 +44,10 @@ pub enum QuotaError {
     InvalidMonthDay,
     #[error("a sliding window must be between 1 second and 366 days")]
     InvalidSlidingLength,
+    #[error("what is kept free must be less than the cap, and only a vendor's limit can keep it")]
+    InvalidShare,
+    #[error("only a budget counts money, and it belongs to an account, a project or a workspace")]
+    InvalidBudget,
     #[error("the time is outside the range calendars support")]
     TimeOutOfRange,
 }
@@ -190,6 +199,8 @@ codes! {
         Messages = "messages",
         Recipients = "recipients",
         Bytes = "bytes",
+        /// Millionths of a currency, by the prices of the accounts. Only for budgets.
+        Cost = "cost",
     }
 
     #[derive(PartialOrd, Ord)]
@@ -209,6 +220,8 @@ codes! {
         Cap = "cap",
         /// What the vendor does not charge for. Counted, never enforced; `free_tier_first` reads it.
         FreeAllowance = "free_allowance",
+        /// Money for a month. Counted for every message, enforced only for the classes it names.
+        Budget = "budget",
     }
 
     /// What the vendor counts as one message.
@@ -220,6 +233,20 @@ codes! {
     Charge {
         Charged = "charged",
         Free = "free",
+    }
+
+    /// How the last question to a vendor about its count went.
+    ReadingState {
+        /// Not asked yet.
+        Waiting = "waiting",
+        Read = "read",
+        /// The vendor answered, and counts for another time than any limit of the account.
+        NoMatch = "no_match",
+        /// The credentials may not ask.
+        Forbidden = "forbidden",
+        Unreachable = "unreachable",
+        /// The answer is not what the vendor documents.
+        Unreadable = "unreadable",
     }
 }
 
@@ -416,6 +443,10 @@ impl Period {
         }
     }
 
+    pub const fn is_sliding(&self) -> bool {
+        matches!(self, Self::Sliding { .. } | Self::Rolling24Hours)
+    }
+
     fn sliding_seconds(&self) -> Option<i64> {
         match self {
             Self::Sliding { length } => Some(i64::from(length.0)),
@@ -489,7 +520,7 @@ fn month_number(day: Date) -> i64 {
 fn nth_reset_day(first: Date, every: Every, index: i64) -> Option<Date> {
     match every {
         Every::Days(n) => {
-            let days = Span::new()
+            let days = jiff::Span::new()
                 .try_days(index.checked_mul(i64::from(n.get()))?)
                 .ok()?;
             first.checked_add(days).ok()
@@ -520,6 +551,8 @@ pub struct ChargingRule {
 pub struct Load {
     pub recipients: u32,
     pub bytes: u64,
+    /// Of the account, for each message or recipient, whichever its vendor charges for.
+    pub price: Option<Cost>,
 }
 
 /// Recipients that a partly accepted attempt did not deliver.
@@ -527,6 +560,8 @@ pub struct Load {
 pub struct Refused {
     pub rejected: u32,
     pub failed: u32,
+    /// All recipients of the attempt.
+    pub of: u32,
 }
 
 /// Sums over [`Window::buckets`].
@@ -534,6 +569,9 @@ pub struct Refused {
 pub struct Usage {
     pub consumed: u64,
     pub reserved: u64,
+    /// What the vendor counted beyond that, because others send through the same account.
+    #[serde(default)]
+    pub elsewhere: u64,
 }
 
 /// What happens to a reservation. The parts always add up to the reserved amount.
@@ -552,11 +590,53 @@ pub enum Settlement {
     },
 }
 
-/// A figure reported by the vendor for the window that contained the reading.
+/// For which time a vendor counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VendorReading {
-    Remaining(u64),
-    Used(u64),
+pub enum Span {
+    /// Until the moment of the reading.
+    Rolling24Hours,
+    /// A day or a month whose bounds the vendor does not tell.
+    Day,
+    Month,
+    /// `None` for a bound that is not known.
+    Between {
+        since: Option<Timestamp>,
+        until: Option<Timestamp>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Counted {
+    /// Each recipient, or each message.
+    Emails,
+    /// Calls of the API. One sends one message.
+    Requests,
+}
+
+/// What a vendor says about its own count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Figure {
+    pub span: Span,
+    pub counted: Counted,
+    pub used: Option<u64>,
+    pub left: Option<u64>,
+}
+
+/// What makes a limit a budget.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Budget {
+    pub currency: Currency,
+    /// Mail of these classes waits once the money is spent. All other mail goes on.
+    pub stops: Vec<MessageClass>,
+}
+
+/// How a month ends if money is spent like so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Projection {
+    pub spent: u64,
+    /// `None` when the budget lasts.
+    pub reached_at: Option<Timestamp>,
 }
 
 /// Consumption observed from `since` until now.
@@ -583,6 +663,8 @@ pub struct Limit {
     unit: Unit,
     cap: u64,
     period: Period,
+    kept_free: u64,
+    budget: Option<Budget>,
 }
 
 #[derive(Deserialize)]
@@ -593,13 +675,20 @@ struct LimitFields {
     unit: Unit,
     cap: u64,
     period: Period,
+    #[serde(default)]
+    kept_free: u64,
+    #[serde(default)]
+    budget: Option<Budget>,
 }
 
 impl TryFrom<LimitFields> for Limit {
     type Error = QuotaError;
 
     fn try_from(f: LimitFields) -> Result<Self, QuotaError> {
-        Self::new(f.id, f.owner, f.unit, f.cap, f.period)
+        match f.budget {
+            Some(budget) => Self::budget(f.id, f.owner, f.cap, f.period, budget),
+            None => Self::new(f.id, f.owner, f.unit, f.cap, f.period)?.keeping(f.kept_free),
+        }
     }
 }
 
@@ -615,13 +704,46 @@ impl Limit {
         if cap == 0 || i64::try_from(cap).is_err() {
             return Err(QuotaError::InvalidCap);
         }
+        if unit == Unit::Cost {
+            return Err(QuotaError::InvalidBudget);
+        }
         Ok(Self {
             id,
             owner,
             unit,
             cap,
             period,
+            kept_free: 0,
+            budget: None,
         })
+    }
+
+    /// `cap` is in millionths of the currency.
+    pub fn budget(
+        id: LimitId,
+        owner: LimitOwner,
+        cap: u64,
+        period: Period,
+        budget: Budget,
+    ) -> Result<Self, QuotaError> {
+        use LimitOwner::{Account, Project, Workspace};
+        if !matches!(owner, Account(_) | Project(_) | Workspace(_)) {
+            return Err(QuotaError::InvalidBudget);
+        }
+        Ok(Self {
+            unit: Unit::Cost,
+            budget: Some(budget),
+            ..Self::new(id, owner, Unit::Messages, cap, period)?
+        })
+    }
+
+    /// Leaves a part of the cap to others who send through the same vendor account.
+    pub fn keeping(self, kept_free: u64) -> Result<Self, QuotaError> {
+        let is_possible = kept_free == 0 || (self.follows_vendor() && kept_free < self.cap);
+        if !is_possible {
+            return Err(QuotaError::InvalidShare);
+        }
+        Ok(Self { kept_free, ..self })
     }
 
     pub const fn id(&self) -> LimitId {
@@ -644,14 +766,42 @@ impl Limit {
         &self.period
     }
 
-    /// The amount one attempt reserves; never zero.
+    pub const fn kept_free(&self) -> u64 {
+        self.kept_free
+    }
+
+    pub const fn terms(&self) -> Option<&Budget> {
+        self.budget.as_ref()
+    }
+
+    /// Whether others can use it up without the gateway seeing it.
+    pub const fn follows_vendor(&self) -> bool {
+        self.owner.is_vendor_side() && !matches!(self.unit, Unit::Cost)
+    }
+
+    /// Whether a message of this class waits when nothing is left.
+    pub fn stops(&self, class: MessageClass) -> bool {
+        let budget = self.budget.as_ref();
+        budget.is_none_or(|budget| budget.stops.contains(&class))
+    }
+
+    /// The amount one attempt reserves. Zero only when a budget does not count the account, because it has no
+    /// price or one in another currency.
     pub fn demand(&self, load: Load, charging: ChargingRule) -> u64 {
-        let amount = match self.unit {
-            Unit::Bytes => load.bytes,
-            _ if self.counts_recipients(charging) => u64::from(load.recipients),
-            _ => 1,
+        let count = if self.counts_recipients(charging) {
+            u64::from(load.recipients).max(1)
+        } else {
+            1
         };
-        amount.max(1)
+        match &self.budget {
+            Some(budget) => {
+                let price = load.price.filter(|price| price.currency == budget.currency);
+                let amount = count.saturating_mul(price.map_or(0, |price| price.micros));
+                amount.min(MOST_REPORTED)
+            }
+            None if self.unit == Unit::Bytes => load.bytes.max(1),
+            None => count,
+        }
     }
 
     /// The operator's own message limits count messages, whatever the vendor charges.
@@ -661,16 +811,22 @@ impl Limit {
             Unit::Messages => {
                 self.owner.is_vendor_side() && charging.basis == ChargeBasis::PerRecipient
             }
+            Unit::Cost => charging.basis == ChargeBasis::PerRecipient,
             Unit::Bytes => false,
         }
     }
 
-    pub const fn remaining(&self, usage: Usage) -> u64 {
-        self.cap
-            .saturating_sub(usage.consumed.saturating_add(usage.reserved))
+    pub fn remaining(&self, usage: Usage) -> u64 {
+        let own = usage.consumed.saturating_add(usage.reserved);
+        self.open_to_us(usage).saturating_sub(own)
     }
 
-    pub const fn fits(&self, amount: u64, usage: Usage) -> bool {
+    /// What the others used is taken from the part that is kept for them, and then from ours.
+    fn open_to_us(&self, usage: Usage) -> u64 {
+        self.cap.saturating_sub(usage.elsewhere.max(self.kept_free))
+    }
+
+    pub fn fits(&self, amount: u64, usage: Usage) -> bool {
         amount <= self.remaining(usage)
     }
 
@@ -706,10 +862,12 @@ impl Limit {
                     Charge::Free => u64::from(count),
                     Charge::Charged => 0,
                 };
+                let recipients = u64::from(refused.of).max(1);
                 let released = (free(refused.rejected, charging.rejected)
                     + free(refused.failed, charging.failed))
                 // Partial means at least one recipient was accepted.
-                .min(reserved.saturating_sub(1));
+                .min(recipients - 1)
+                    * (reserved / recipients);
                 Settlement::Commit {
                     consumed: reserved - released,
                     released,
@@ -719,17 +877,76 @@ impl Limit {
         }
     }
 
-    /// The amount to add to `consumed` so that no more is left than the vendor reports; zero when
-    /// the vendor reports more room than we do, because raising takes an audited adjustment.
+    /// How much of the window at `now` is used at least, by the vendor's own count. `None` when the figure
+    /// says nothing about it: it counts something else, or for a time that does not fit.
     ///
-    /// `usage` must be for the window that contained the reading. Reserved amounts are assumed
-    /// missing from the vendor's figure, which errs toward sending less.
-    pub fn reconcile(&self, usage: Usage, reading: VendorReading) -> u64 {
-        let consumed = match reading {
-            VendorReading::Remaining(left) => self.cap.saturating_sub(left),
-            VendorReading::Used(used) => used.min(self.cap),
+    /// What was used since a moment inside the window was used in the window. What is left until its end or
+    /// later is all that is left of the window. Nothing else follows from a figure with bounds.
+    pub fn reported(&self, figure: &Figure, now: Timestamp) -> Result<Option<u64>, QuotaError> {
+        let is_counted = match self.unit {
+            Unit::Messages => true,
+            Unit::Recipients => figure.counted == Counted::Emails,
+            Unit::Bytes | Unit::Cost => false,
         };
-        consumed.saturating_sub(usage.consumed)
+        // Of a provider as a whole, one account says too little.
+        if !is_counted || matches!(self.owner, LimitOwner::Provider(_)) || !self.follows_vendor() {
+            return Ok(None);
+        }
+        let window = self.period.window(now)?;
+        let (used, left) = match (figure.span, &self.period) {
+            (Span::Rolling24Hours, Period::Rolling24Hours)
+            | (Span::Day, Period::Day { .. })
+            | (
+                Span::Month,
+                Period::Month { .. }
+                | Period::Custom {
+                    every: Every::Months(NonZeroU16::MIN),
+                    ..
+                },
+            ) => (true, true),
+            (Span::Between { since, until }, period) => (
+                since.is_some_and(|since| since >= window.start),
+                period.sliding_seconds().is_none()
+                    && until.is_some_and(|until| until >= window.next_reset),
+            ),
+            _ => (false, false),
+        };
+        let used = figure.used.filter(|_| used);
+        let left = figure.left.filter(|_| left);
+        let used = used.max(left.map(|left| self.cap.saturating_sub(left)));
+        Ok(used.map(|used| used.min(MOST_REPORTED.max(self.cap))))
+    }
+
+    /// Spending until the end of the month at the pace since `since`. `None` in its first day.
+    pub fn project(
+        &self,
+        spent: u64,
+        since: Timestamp,
+        now: Timestamp,
+    ) -> Result<Option<Projection>, QuotaError> {
+        let window = self.period.window(now)?;
+        let elapsed = now.since(since.max(window.start));
+        if elapsed.as_secs() < PROJECTION_MIN_SECONDS {
+            return Ok(None);
+        }
+        let elapsed = elapsed.as_micros();
+        let left = window.next_reset.since(now).as_micros();
+        let more = u128::from(spent) * left / elapsed;
+        let total = spent.saturating_add(u64::try_from(more).unwrap_or(u64::MAX));
+        let reached_at = if spent >= self.cap {
+            Some(now)
+        } else if total < self.cap {
+            None
+        } else {
+            let wait = u128::from(self.cap - spent) * elapsed / u128::from(spent.max(1));
+            let wait = i64::try_from(wait).ok();
+            wait.and_then(|wait| now.as_micros().checked_add(wait))
+                .map(Timestamp::from_micros)
+        };
+        Ok(Some(Projection {
+            spent: total,
+            reached_at,
+        }))
     }
 
     /// When the limit runs out if use continues at the recent pace. `None` when there are fewer
@@ -765,7 +982,7 @@ impl Limit {
             Some(seconds) => {
                 let length = u128::from(seconds.unsigned_abs()) * 1_000_000;
                 amount.saturating_mul(length)
-                    <= u128::from(self.cap).saturating_mul(elapsed.as_micros())
+                    <= u128::from(self.open_to_us(usage)).saturating_mul(elapsed.as_micros())
             }
             None => at.is_some_and(|at| at >= window.next_reset),
         };
@@ -1031,7 +1248,7 @@ mod tests {
                 |(zone, offset, at, n, months)| Period::Custom {
                     zone,
                     first: date(1990, 1, 31)
-                        .checked_add(Span::new().days(offset))
+                        .checked_add(jiff::Span::new().days(offset))
                         .unwrap(),
                     at,
                     every: if months {
@@ -1082,15 +1299,23 @@ mod tests {
         }
 
         #[test]
-        fn a_vendor_reading_never_raises_what_is_left(
-            cap in 1_u64..1000, consumed in 0_u64..1500, reserved in 0_u64..100, figure in 0_u64..2000, used in any::<bool>(),
+        fn no_more_is_free_than_either_side_says(
+            cap in 2_u64..1000, consumed in 0_u64..1500, reserved in 0_u64..100, figure in 0_u64..2000, used in any::<bool>(),
+            kept in 0_u64..1000,
         ) {
-            let limit = limit(Unit::Messages, cap, Period::Hour);
-            let before = Usage { consumed, reserved };
-            let reading = if used { VendorReading::Used(figure) } else { VendorReading::Remaining(figure) };
-            let after = Usage { consumed: consumed + limit.reconcile(before, reading), reserved };
-            prop_assert!(limit.remaining(after) <= limit.remaining(before));
-            let vendor_left = if used { cap.saturating_sub(figure) } else { figure };
+            let limit = limit(Unit::Messages, cap, Period::Hour).keeping(kept % cap).unwrap();
+            let ours = Usage { consumed, reserved, elsewhere: 0 };
+            let window = Period::Hour.window(Timestamp::from_micros(0)).unwrap();
+            let figure = Figure {
+                span: Span::Between { since: Some(window.start()), until: Some(window.next_reset()) },
+                counted: Counted::Emails,
+                used: used.then_some(figure),
+                left: (!used).then_some(figure),
+            };
+            let reported = limit.reported(&figure, Timestamp::from_micros(0)).unwrap().unwrap();
+            let after = Usage { elsewhere: reported.saturating_sub(consumed), ..ours };
+            prop_assert!(limit.remaining(after) <= limit.remaining(ours));
+            let vendor_left = figure.left.unwrap_or(cap.saturating_sub(figure.used.unwrap_or(0)));
             prop_assert!(limit.remaining(after) <= vendor_left);
         }
 
@@ -1101,11 +1326,11 @@ mod tests {
             rejected_charge in prop::sample::select(Charge::ALL),
             failed_charge in prop::sample::select(Charge::ALL),
             basis in prop::sample::select(ChargeBasis::ALL),
-            unit in prop::sample::select(Unit::ALL),
+            unit in prop::sample::select(&Unit::ALL[..3]),
         ) {
             let charging = ChargingRule { basis, rejected: rejected_charge, failed: failed_charge };
             let (consumed, released) = match limit(unit, 1000, Period::Hour)
-                .settle(reserved, outcome, Refused { rejected, failed }, charging)
+                .settle(reserved, outcome, Refused { rejected, failed, of: reserved as u32 }, charging)
             {
                 Settlement::Commit { consumed, released } => (consumed, released),
                 Settlement::Release { released } => (0, released),
@@ -1126,6 +1351,7 @@ mod tests {
         let refused = Refused {
             rejected: 2,
             failed: 3,
+            of: 10,
         };
         let settle = |unit, charging| {
             limit(unit, 100, Period::Hour).settle(10, AttemptOutcome::Partial, refused, charging)
@@ -1187,6 +1413,7 @@ mod tests {
         let load = Load {
             recipients: 7,
             bytes: 2048,
+            price: None,
         };
         let vendor = limit(Unit::Messages, 100, Period::Hour);
         assert_eq!(vendor.demand(load, PER_RECIPIENT), 7);
@@ -1207,6 +1434,105 @@ mod tests {
         assert_eq!(own.demand(load, PER_RECIPIENT), 1);
     }
 
+    fn budget(cap: u64) -> Limit {
+        let id = LimitId::new(Timestamp::from_micros(0), [2; 10]);
+        let owner = LimitOwner::Workspace(WorkspaceId::new(Timestamp::from_micros(0), [1; 10]));
+        let budget = Budget {
+            currency: "USD".parse().unwrap(),
+            stops: vec![MessageClass::Marketing],
+        };
+        Limit::budget(id, owner, cap, monthly("UTC", 1, "00:00"), budget).unwrap()
+    }
+
+    #[test]
+    fn a_budget_counts_the_price_of_what_is_charged() {
+        let budget = budget(1_000_000);
+        let load = |currency: &str| Load {
+            recipients: 10,
+            bytes: 2048,
+            price: Some(Cost {
+                micros: 400,
+                currency: currency.parse().unwrap(),
+            }),
+        };
+        assert_eq!(budget.demand(load("USD"), PER_RECIPIENT), 4000);
+        assert_eq!(budget.demand(load("USD"), PER_MESSAGE), 400);
+        assert_eq!(budget.demand(load("EUR"), PER_RECIPIENT), 0);
+        let refused = Refused {
+            rejected: 1,
+            failed: 2,
+            of: 10,
+        };
+        assert_eq!(
+            budget.settle(4000, AttemptOutcome::Partial, refused, PER_RECIPIENT),
+            Settlement::Commit {
+                consumed: 2800,
+                released: 1200
+            }
+        );
+        assert!(budget.stops(MessageClass::Marketing) && !budget.stops(MessageClass::Otp));
+    }
+
+    #[test]
+    fn a_month_is_projected_from_what_was_spent_in_it() {
+        let budget = budget(3000);
+        let project = |spent, since: &str, now: &str| {
+            let projection = budget.project(spent, at(since), at(now)).unwrap();
+            projection.map(|p| (p.spent, p.reached_at))
+        };
+        let june = "2026-06-01T00:00:00Z";
+        assert_eq!(project(100, june, "2026-06-01T23:59:59Z"), None);
+        assert_eq!(
+            project(500, june, "2026-06-11T00:00:00Z"),
+            Some((1500, None))
+        );
+        let reached = Some(at("2026-06-16T00:00:00Z"));
+        assert_eq!(
+            project(2000, june, "2026-06-11T00:00:00Z"),
+            Some((6000, reached))
+        );
+        // It was made on the sixth. The days before say nothing.
+        let late = project(500, "2026-06-06T00:00:00Z", "2026-06-11T00:00:00Z");
+        assert_eq!(late, Some((2500, None)));
+        let now = at("2026-06-11T00:00:00Z");
+        assert_eq!(
+            project(3000, june, "2026-06-11T00:00:00Z").unwrap().1,
+            Some(now)
+        );
+    }
+
+    #[test]
+    fn a_figure_counts_only_for_a_window_that_it_covers() {
+        let day = limit(Unit::Messages, 100, daily("Europe/Berlin", "00:00"));
+        let rolling = limit(Unit::Messages, 100, Period::Rolling24Hours);
+        let now = at("2026-06-01T12:00:00Z");
+        let figure = |span| Figure {
+            span,
+            counted: Counted::Requests,
+            used: Some(70),
+            left: Some(10),
+        };
+        let reported = |limit: &Limit, span| limit.reported(&figure(span), now).unwrap();
+        let utc_day = Span::Between {
+            since: Some(at("2026-06-01T00:00:00Z")),
+            until: Some(at("2026-06-02T00:00:00Z")),
+        };
+        // The day of Berlin began two hours earlier, and ends earlier.
+        assert_eq!(reported(&day, utc_day), Some(90));
+        assert_eq!(reported(&rolling, utc_day), Some(70));
+        assert_eq!(reported(&rolling, Span::Rolling24Hours), Some(90));
+        assert_eq!(reported(&day, Span::Rolling24Hours), None);
+        // Yesterday's count, and a minute that is over long before the day.
+        let old = Span::Between {
+            since: Some(at("2026-05-31T00:00:00Z")),
+            until: Some(at("2026-06-01T12:01:00Z")),
+        };
+        assert_eq!(reported(&day, old), None);
+        // Requests are not recipients.
+        let recipients = limit(Unit::Recipients, 100, Period::Rolling24Hours);
+        assert_eq!(reported(&recipients, Span::Rolling24Hours), None);
+    }
+
     #[test]
     fn a_forecast_needs_data_and_respects_the_reset() {
         let limit = limit(Unit::Messages, 1000, daily("UTC", "00:00"));
@@ -1219,6 +1545,7 @@ mod tests {
         let usage = Usage {
             consumed: 600,
             reserved: 100,
+            elsewhere: 0,
         };
         let forecast = |usage, recent| limit.forecast(now, usage, recent).unwrap();
         assert_eq!(forecast(usage, recent(19, 100)), None);
@@ -1239,7 +1566,7 @@ mod tests {
         assert_eq!(forecast(usage, recent(20, 20)), Some(Forecast::WithinCap));
         let full = Usage {
             consumed: 1000,
-            reserved: 0,
+            ..Usage::default()
         };
         assert_eq!(
             forecast(full, recent(0, 0)),
@@ -1258,7 +1585,7 @@ mod tests {
         };
         let usage = Usage {
             consumed: 2200,
-            reserved: 0,
+            ..Usage::default()
         };
         assert_eq!(
             limit.forecast(now, usage, recent(100)).unwrap(),

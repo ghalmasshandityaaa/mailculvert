@@ -363,7 +363,7 @@ fn sign(key: &hmac::Key, seconds: &str, body: &[u8]) -> String {
     text
 }
 
-fn unreachable(error: &HttpError) -> Trouble {
+pub(super) fn unreachable(error: &HttpError) -> Trouble {
     use mailculvert_providers::egress::EgressError as E;
     // These texts name a rule or a kind of failure, never the URL.
     match error {

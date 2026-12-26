@@ -5,6 +5,8 @@
 mod access;
 mod accounts;
 mod alerts;
+mod budgets;
+mod certificate;
 mod credentials;
 mod custody;
 mod dashboard;
@@ -20,8 +22,10 @@ mod members;
 mod messages;
 mod metrics;
 mod mime;
+mod outcomes;
 mod own;
 mod page;
+mod personal_data;
 mod places;
 mod policies;
 mod problem;
@@ -30,6 +34,7 @@ mod routes;
 mod server;
 mod service_accounts;
 mod sessions;
+mod settings;
 mod sources;
 mod submission;
 mod suppressions;
@@ -53,11 +58,16 @@ use mailculvert_alerts::Alerts;
 use mailculvert_app::{
     admin::{Administration, CredentialAccess},
     backup::Backups,
+    certificate::Certificates,
+    configuration::ConfigurationControl,
     identity::{Caller, Directory, Identity},
     insight::Insights,
     keys::Keys,
     operate::Operations,
+    outcomes::Outcomes,
+    personal_data::PersonalData,
     ports::{Clock, Entropy},
+    settings::{LiveSettings, SettingsControl},
     sources::{Sources, Webhooks},
     storage::StorageControl,
     tenancy::Tenancy,
@@ -92,7 +102,10 @@ pub struct Config {
     pub smtp_endpoint: SmtpEndpoint,
     /// Proxies whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed.
     pub trusted_proxies: Vec<IpNet>,
-    pub max_message_size: u64,
+    /// Whoever comes without HTTPS is sent to `public_url`.
+    pub redirect_to_https: bool,
+    /// Followed while it runs: the largest message.
+    pub settings: LiveSettings,
     pub max_recipients: u32,
     /// Requests that one API key, user or service account can have at the same time while there is room.
     pub max_requests: usize,
@@ -138,7 +151,8 @@ impl Config {
             public_url: "http://localhost:8080".to_owned(),
             hostname,
             trusted_proxies: Vec::new(),
-            max_message_size: 32 * 1024 * 1024,
+            redirect_to_https: false,
+            settings: LiveSettings::default(),
             max_recipients: 1000,
             max_requests: 256,
             spare_requests: 32,
@@ -161,6 +175,10 @@ impl Config {
         }
     }
 
+    fn max_message_size(&self) -> u64 {
+        self.settings.get().delivery.max_message_bytes
+    }
+
     /// Whether this is one of the configured proxies.
     fn trusts(&self, address: IpAddr) -> bool {
         let address = address.to_canonical();
@@ -178,13 +196,18 @@ pub struct Services {
     pub credentials: CredentialAccess,
     pub storage: StorageControl,
     pub backups: Backups,
+    pub certificates: Certificates,
     pub keys: Keys,
+    pub settings: SettingsControl,
+    pub configuration: ConfigurationControl,
+    pub personal_data: PersonalData,
     pub insights: Insights,
     pub metrics: MetricsAccess,
     pub receiver: Arc<dyn EventReceiver>,
     pub sources: Sources,
     pub webhooks: Arc<dyn Webhooks>,
     pub alerts: Arc<Alerts>,
+    pub outcomes: Arc<Outcomes>,
     /// Whether `/v1/messages` accepts mail now. Everything else goes on without it.
     pub rest: Arc<AtomicBool>,
     pub intake: Arc<dyn Intake>,
@@ -206,6 +229,10 @@ pub(crate) enum Called {
 /// does makes a lookup take longer.
 const MAX_CHECKS: usize = 64;
 
+/// JSON submissions of the largest size that one key can have at the same time. All keys together have twice
+/// that.
+const LARGE_MESSAGES: u64 = 4;
+
 pub(crate) struct Shared {
     config: Config,
     identity: Arc<Identity>,
@@ -216,13 +243,18 @@ pub(crate) struct Shared {
     credentials: CredentialAccess,
     storage: StorageControl,
     backups: Backups,
+    certificates: Certificates,
     keys: Keys,
+    settings: SettingsControl,
+    configuration: ConfigurationControl,
+    personal_data: PersonalData,
     insights: Insights,
     metrics: MetricsAccess,
     receiver: Arc<dyn EventReceiver>,
     sources: Sources,
     webhooks: Arc<dyn Webhooks>,
     alerts: Arc<Alerts>,
+    outcomes: Arc<Outcomes>,
     rest: Arc<AtomicBool>,
     intake: Arc<dyn Intake>,
     clock: Arc<dyn Clock>,
@@ -257,18 +289,26 @@ impl App {
     fn new(config: Config, services: Services, stopping: CancellationToken) -> Self {
         let strictest = || HeaderValue::from_static("default-src 'none'");
         Self(Arc::new(Shared {
-            verified: Arc::new(Places::new(
-                config.max_requests + config.spare_requests,
-                config.max_requests,
-            )),
+            verified: Arc::new(
+                Places::new(
+                    config.max_requests + config.spare_requests,
+                    config.max_requests,
+                )
+                .with_memory({
+                    let config = config.clone();
+                    move || LARGE_MESSAGES * submission::max_json(&config) as u64
+                }),
+            ),
             checks: Semaphore::new(MAX_CHECKS),
             strangers: Arc::new(Places::new(
                 config.max_public_requests,
                 config.max_public_requests_per_network,
             )),
             callers: Arc::new(
-                Places::new(config.max_calls, config.max_calls_per_target)
-                    .with_memory(services.webhooks.max_body().max(webhooks::MAX_BODY)),
+                Places::new(config.max_calls, config.max_calls_per_target).with_memory({
+                    let webhooks = Arc::clone(&services.webhooks);
+                    move || webhooks.max_body().max(webhooks::MAX_BODY)
+                }),
             ),
             config,
             identity: services.identity,
@@ -279,13 +319,18 @@ impl App {
             credentials: services.credentials,
             storage: services.storage,
             backups: services.backups,
+            certificates: services.certificates,
             keys: services.keys,
+            settings: services.settings,
+            configuration: services.configuration,
+            personal_data: services.personal_data,
             insights: services.insights,
             metrics: services.metrics,
             receiver: services.receiver,
             sources: services.sources,
             webhooks: services.webhooks,
             alerts: services.alerts,
+            outcomes: services.outcomes,
             rest: services.rest,
             intake: services.intake,
             clock: services.clock,
@@ -322,6 +367,16 @@ impl App {
         } else {
             Err(Failure::input_disabled())
         }
+    }
+
+    fn time_zone(&self) -> String {
+        self.config
+            .settings
+            .get()
+            .dashboard
+            .time_zone
+            .as_str()
+            .to_owned()
     }
 
     fn random<const N: usize>(&self) -> [u8; N] {

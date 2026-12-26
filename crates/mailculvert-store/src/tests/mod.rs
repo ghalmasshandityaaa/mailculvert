@@ -6,6 +6,7 @@ mod alerts;
 mod audit;
 mod backup;
 mod canary;
+mod certificates;
 pub(crate) mod crash;
 mod custody;
 mod directory;
@@ -17,10 +18,13 @@ mod keys;
 mod measure;
 mod metrics;
 mod operations;
+use operations::usage;
 mod outbox;
+mod outcomes;
 mod port;
 mod port_admin;
 mod port_identity;
+mod privacy;
 mod quota;
 mod rotation;
 mod sources;
@@ -41,12 +45,20 @@ macro_rules! cases {
 
         #[cfg(feature = "containers")]
         mod containers {
+            use futures_util::{StreamExt as _, future::LocalBoxFuture, stream};
+
             use crate::tests::support::Backend;
 
             async fn run_all(backend: Backend) {
-                $(eprintln!("case {}", stringify!($name));
+                let backend = &backend;
                 // On the heap: all cases in one future are more than a stack holds.
-                Box::pin(super::$module::$name(&backend)).await;)+
+                let cases: Vec<LocalBoxFuture<'_, ()>> = vec![$(Box::pin(async move {
+                    let started = std::time::Instant::now();
+                    super::$module::$name(backend).await;
+                    eprintln!("passed {} in {:.1?}", stringify!($name), started.elapsed());
+                })),+];
+                // Each has a database of its own, and mostly waits for the server to create it.
+                stream::iter(cases).buffer_unordered(6).collect::<()>().await;
             }
 
             #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -82,6 +94,8 @@ cases! {
     audit::concurrent_writers_extend_one_chain,
     audit::only_committed_changes_are_audited,
     audit::long_chains_are_read_in_parts,
+    certificates::one_gateway_orders_and_all_get_the_result,
+    certificates::a_failure_keeps_the_certificate_and_waits,
     insight::the_overview_counts_only_the_own_messages,
     insight::searches_find_domains_sessions_and_hidden_addresses,
     insight::the_trail_shows_what_lies_in_scope,
@@ -160,8 +174,16 @@ cases! {
     dispatch::replay_keeps_recipients_unknown_until_accepted,
     dispatch::recheck_sees_revocation_suppression_and_orders,
     dispatch::recheck_and_replay_look_at_the_visible_author,
+    dispatch::recheck_looks_at_the_addresses_in_a_display_name,
     dispatch::test_message_needs_an_active_user,
     dispatch::changed_account_and_foreign_account_are_refused,
+    usage::a_stated_count_corrects_both_ways_beside_reservations,
+    usage::what_the_gateway_sent_is_not_counted_twice,
+    usage::a_reading_corrects_both_ways_and_a_failed_one_nothing,
+    usage::what_comes_with_an_answer_only_takes_room_away,
+    usage::a_group_is_asked_through_one_account,
+    usage::a_budget_stops_marketing_and_lets_a_code_through,
+    usage::the_price_of_a_shared_account_stays_hidden,
     quota::last_unit_goes_to_one_of_a_thousand,
     quota::exhausted_limit_reserves_nothing_anywhere,
     quota::sliding_window_counts_every_bucket_inside_it,
@@ -192,6 +214,14 @@ cases! {
     outbox::only_the_active_database_confirms,
     outbox::a_full_outbox_drops_the_oldest_and_counts_them,
     outbox::dispatch_goes_on_while_nobody_reads,
+    outcomes::each_target_hears_what_it_asked_for,
+    outcomes::nobody_hears_about_mail_of_the_gateway_itself,
+    outcomes::a_target_is_served_by_one_gateway_until_it_is_done,
+    outcomes::a_target_that_fails_waits_and_drops_what_is_too_old,
+    outcomes::an_address_is_shown_while_whoever_asked_may_read_it,
+    outcomes::a_changed_or_removed_target_forgets_what_it_must,
+    outcomes::events_that_nobody_fetches_are_removed,
+    outcomes::an_address_is_confirmed_with_its_code,
     events::events_raise_a_recipient_and_never_lower_it,
     events::a_repeated_call_changes_nothing,
     events::an_event_before_its_result_is_applied_with_it,
@@ -210,6 +240,15 @@ cases! {
     sources::receipts_live_as_long_as_their_source,
     sources::mail_of_a_source_needs_its_present_senders,
     sources::the_timeline_names_the_source,
+    privacy::old_messages_go_unless_something_needs_them,
+    privacy::two_gateways_remove_the_same_history,
+    privacy::a_shorter_retention_deletes_what_its_preview_counted,
+    privacy::one_of_two_changes_of_the_settings_wins,
+    privacy::going_back_is_a_new_version,
+    privacy::the_audit_trail_holds_after_its_beginning_went,
+    privacy::a_walk_during_the_removal_is_no_false_alarm,
+    privacy::an_erased_person_is_nowhere,
+    privacy::a_configuration_moves_as_a_whole_or_not_at_all,
     tenancy::an_archived_project_takes_nothing_and_comes_back,
     tenancy::nothing_slips_into_a_project_while_it_is_archived,
     tenancy::an_archived_workspace_closes_its_projects,

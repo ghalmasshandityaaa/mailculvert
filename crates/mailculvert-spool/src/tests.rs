@@ -15,6 +15,7 @@ use mailculvert_app::ports::{
 use mailculvert_crypto::{KeyUnused, Keyring, ciphertext_len};
 use mailculvert_domain::{
     id::{PayloadId, ProjectId, WorkspaceId},
+    settings::Settings,
     submission::{Environment, TenantScope},
     time::Timestamp,
 };
@@ -23,7 +24,7 @@ use crate::{
     BodyTooLarge, Placement, Spool, SpoolConfig,
     testing::{
         Referenced, TestDir, child_directory, config, files, finder, keyring, kill_at, open,
-        run_in_namespace, spool,
+        reserve, run_in_namespace, spool,
     },
 };
 
@@ -383,9 +384,9 @@ fn a_full_disk_is_reported_as_full_and_leaves_nothing() {
     assert!(mounted.unwrap().success());
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
-        let with_reserve = |reserve_bytes| {
+        let with_reserve = |reserve_mb| {
             let config = SpoolConfig {
-                reserve_bytes,
+                settings: reserve(reserve_mb),
                 ..config(&base, Placement::default())
             };
             Spool::open(config, keyring(&base), finder(&Referenced::default())).unwrap()
@@ -401,7 +402,7 @@ fn a_full_disk_is_reported_as_full_and_leaves_nothing() {
             store(&spool, id(2), &body(1 << 20)).await.unwrap();
             spool.delete(id(2)).await.unwrap();
         }
-        let spool = with_reserve(2 << 20);
+        let spool = with_reserve(2);
         assert!(matches!(
             store(&spool, id(3), &body(3 << 20)).await,
             Err(StoreError::Full)
@@ -423,8 +424,9 @@ fn a_full_disk_is_reported_as_full_and_leaves_nothing() {
 #[tokio::test]
 async fn refuses_at_the_start_below_the_reserve() {
     let dir = TestDir::new("reserve");
+    let settings = reserve(u32::MAX);
     let config = SpoolConfig {
-        reserve_bytes: u64::MAX,
+        settings: settings.clone(),
         ..config(dir.path(), Placement::default())
     };
     let spool = Spool::open(config, keyring(dir.path()), finder(&Referenced::default())).unwrap();
@@ -432,6 +434,9 @@ async fn refuses_at_the_start_below_the_reserve() {
         spool.begin(id(1), tenant(1, 1)).await.err(),
         Some(StoreError::Full)
     ));
+    // A lower one counts at once.
+    settings.set(Settings::clone(&reserve(0).get()));
+    assert!(spool.begin(id(1), tenant(1, 1)).await.is_ok());
 }
 
 #[test]

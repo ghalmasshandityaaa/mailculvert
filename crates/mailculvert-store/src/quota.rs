@@ -2,7 +2,8 @@
 
 use mailculvert_domain::{
     id::{AttemptId, LimitId},
-    quota::{ChargingRule, Limit, LimitOwner, Load, Purpose, Settlement, Usage},
+    quota::{Budget, ChargingRule, Limit, LimitOwner, Load, Purpose, Settlement, Usage},
+    submission::MessageClass,
     time::Timestamp,
 };
 
@@ -14,17 +15,24 @@ use crate::{
 };
 
 pub(crate) const LIMIT_COLUMNS: &str =
-    "l.id, l.owner_kind, l.owner_id, l.purpose, l.unit, l.cap, l.period";
+    "l.id, l.owner_kind, l.owner_id, l.purpose, l.unit, l.cap, l.period, l.kept_free, l.follows_provider,
+     l.currency, l.stops";
 
 pub(crate) fn limit(row: &Row) -> Result<(Limit, Purpose), Fault> {
-    let limit = Limit::new(
-        row.parse("id")?,
-        LimitOwner::from_parts(row.text("owner_kind")?, row.text("owner_id")?)?,
-        row.parse("unit")?,
-        row.number("cap")?,
-        row.json("period")?,
-    )?;
-    Ok((limit, row.parse("purpose")?))
+    let owner = LimitOwner::from_parts(row.text("owner_kind")?, row.text("owner_id")?)?;
+    let (id, cap, period) = (row.parse("id")?, row.number("cap")?, row.json("period")?);
+    let purpose = row.parse("purpose")?;
+    let limit = if purpose == Purpose::Budget {
+        let budget = Budget {
+            currency: row.parse("currency")?,
+            stops: row.json("stops")?,
+        };
+        Limit::budget(id, owner, cap, period, budget)?
+    } else {
+        let limit = Limit::new(id, owner, row.parse("unit")?, cap, period)?;
+        limit.keeping(row.number("kept_free")?)?
+    };
+    Ok((limit, purpose))
 }
 
 /// Every limit of these owners, in ascending ID order.
@@ -66,7 +74,8 @@ pub(crate) async fn usage(
         let any =
             vec!["(limit_id = ? AND bucket_at >= ? AND bucket_at < ?)"; chunk.len()].join(" OR ");
         let sql = format!(
-            "SELECT limit_id, CAST(SUM(consumed) AS {{INT}}) AS consumed, CAST(SUM(reserved) AS {{INT}}) AS reserved
+            "SELECT limit_id, CAST(SUM(consumed) AS {{INT}}) AS consumed, CAST(SUM(reserved) AS {{INT}}) AS reserved,
+               CAST(SUM(elsewhere) AS {{INT}}) AS elsewhere
              FROM quota_buckets WHERE {any} GROUP BY limit_id"
         );
         for row in tx.rows(sql, &args).await? {
@@ -74,6 +83,7 @@ pub(crate) async fn usage(
             let used = Usage {
                 consumed: row.number("consumed")?,
                 reserved: row.number("reserved")?,
+                elsewhere: row.number("elsewhere")?,
             };
             for (slot, _) in usage.iter_mut().zip(chunk).filter(|(_, l)| l.id() == id) {
                 *slot = used;
@@ -90,7 +100,7 @@ pub(crate) async fn reserve(
     ids: &mut Ids<'_>,
     attempt: AttemptId,
     owners: &[LimitOwner],
-    (load, charging): (Load, ChargingRule),
+    (load, charging, class): (Load, ChargingRule, MessageClass),
     now: Timestamp,
 ) -> Result<Result<Vec<(Limit, u64)>, Limit>, Fault> {
     let known = limits_of(tx, owners).await?;
@@ -118,7 +128,12 @@ pub(crate) async fn reserve(
     let mut reserved = Vec::with_capacity(limits.len());
     for ((limit, purpose), usage) in limits.into_iter().zip(usage) {
         let amount = limit.demand(load, charging);
-        if purpose == Purpose::Cap && !limit.fits(amount, usage) {
+        // An account without a price.
+        if amount == 0 {
+            continue;
+        }
+        let is_enforced = purpose != Purpose::FreeAllowance && limit.stops(class);
+        if is_enforced && !limit.fits(amount, usage) {
             return Ok(Err(limit));
         }
         reserved.push((limit, amount));

@@ -13,10 +13,11 @@ use std::{num::NonZeroU32, sync::Arc};
 
 use hyper::header::{CONTENT_TYPE, HeaderValue};
 use mailculvert_app::{
-    ports::{OutboundMessage, Reply, TransportKind},
+    ports::{OutboundMessage, Reply, TransportKind, Unread},
     runtime::Manifest,
 };
 use mailculvert_domain::{
+    quota::{Counted, Figure, Span},
     routing::Feature,
     submission::{EmailAddress, EnvelopeSender},
 };
@@ -28,7 +29,7 @@ use super::{
     Connected, Context, Fields, Kind,
     api::{
         Answer, Api, Class, Draft, DraftBody, Encoding, HttpTransport, Refusal, SignIn, Stored,
-        Unsuitable, Verdict,
+        Unsuitable, Verdict, whole,
     },
     aws::Credentials,
     cautious, invalid, sns,
@@ -263,6 +264,29 @@ impl Api for Ses {
             detail.push_str(" The account is in the sandbox: it reaches verified recipients only.");
         }
         Ok(detail)
+    }
+
+    fn ask_usage(&self) -> Option<Result<HttpRequest, Unsuitable>> {
+        Some(self.probe())
+    }
+
+    /// <https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_SendQuota.html>
+    fn usage(&self, answer: &Answer) -> Result<Vec<Figure>, Unread> {
+        let body = answer.json();
+        if answer.status != 200 {
+            let message = body["message"].as_str().or(body["Message"].as_str());
+            return Err(answer.unread(message.unwrap_or_default()));
+        }
+        let number = |name: &str| body["SendQuota"][name].as_f64();
+        let used = whole(number("SentLast24Hours")).ok_or(Unread::Unreadable)?;
+        // -1 is no limit.
+        let left = whole(number("Max24HourSend")).map(|most| most.saturating_sub(used));
+        Ok(vec![Figure {
+            span: Span::Rolling24Hours,
+            counted: Counted::Emails,
+            used: Some(used),
+            left,
+        }])
     }
 }
 

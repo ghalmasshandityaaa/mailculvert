@@ -433,7 +433,7 @@ async fn lookups_and_connections_end_in_time() {
     let started = Instant::now();
     let silent = egress.open(to("silent.example", 25)).await.err();
     assert_eq!(silent, Some(EgressError::Unreachable(ErrorKind::TimedOut)));
-    assert_eq!(started.elapsed(), CONNECT_TIMEOUT);
+    assert_eq!(started.elapsed(), Duration::from_secs(15));
     script.name("empty.example", &[&[]]);
     for name in ["empty.example", "missing.example"] {
         let result = egress.open(to(name, 25)).await.err();

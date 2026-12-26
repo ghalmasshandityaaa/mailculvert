@@ -25,7 +25,7 @@ use crate::{
     },
     state::{AccountHealth, AccountState, AttemptOutcome, BreakerState},
     submission::{
-        EmailAddress, EnvelopeSender, Environment, MessageClass, Recipients, TenantScope,
+        EmailAddress, EnvelopeSender, Environment, FileName, MessageClass, Recipients, TenantScope,
     },
     time::Timestamp,
 };
@@ -185,11 +185,17 @@ codes! {
         SenderNotVerified = "sender_not_verified",
         NeedsRawMime = "needs_raw_mime",
         NeedsEightBitMime = "needs_eight_bit_mime",
+        /// The account sends only to those whom the header names.
+        NeedsHiddenRecipients = "needs_hidden_recipients",
+        /// The account does not take every attached file, or cannot show one in the HTML.
+        NeedsAttachments = "needs_attachments",
         MessageTooLarge = "message_too_large",
         ClassNotAllowed = "class_not_allowed",
         BreakerOpen = "breaker_open",
         NoWorkerPermit = "no_worker_permit",
         QuotaExhausted = "quota_exhausted",
+        /// A budget is spent that stops mail of this class.
+        BudgetReached = "budget_reached",
         AlreadyTried = "already_tried",
         CaptureOnly = "capture_only",
         /// The account is usable, but only through a fallback whose conditions are not met.
@@ -271,9 +277,12 @@ pub struct Pool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttemptLimits {
-    pub max_attempts: NonZeroU32,
+    /// Empty for the default of the installation, like the next one.
+    #[serde(default)]
+    pub max_attempts: Option<NonZeroU32>,
     /// Counted from the start of the first attempt.
-    pub max_elapsed_seconds: NonZeroU32,
+    #[serde(default)]
+    pub max_elapsed_seconds: Option<NonZeroU32>,
     /// How long an account that failed in a job is left out of that job.
     pub cooldown_seconds: u32,
 }
@@ -437,6 +446,15 @@ impl Policy {
 
     pub const fn limits(&self) -> AttemptLimits {
         self.limits
+    }
+
+    /// Puts the defaults of the installation where the policy names no limit.
+    pub fn fill_limits(&mut self, max_attempts: NonZeroU32, max_elapsed_seconds: NonZeroU32) {
+        let limits = &mut self.limits;
+        limits.max_attempts.get_or_insert(max_attempts);
+        limits
+            .max_elapsed_seconds
+            .get_or_insert(max_elapsed_seconds);
     }
 
     pub const fn sampling(&self) -> Sampling {
@@ -713,6 +731,69 @@ pub struct PastAttempt {
     pub finished_at: Timestamp,
 }
 
+/// A file of the message, as far as it decides who can send it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachedFile {
+    pub name: FileName,
+    /// The HTML shows it by its content ID.
+    pub is_shown: bool,
+    pub is_empty: bool,
+}
+
+/// Extensions are in lower case, without the dot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Extensions {
+    Any,
+    Only(&'static [&'static str]),
+    Except(&'static [&'static str]),
+}
+
+/// Which files a provider takes, beside its limit on the whole message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileRules {
+    pub extensions: Extensions,
+    /// Characters that no name may have.
+    pub not_in_names: &'static str,
+    /// Whether the HTML can show a file by its content ID.
+    pub shown: bool,
+    pub empty: bool,
+}
+
+impl FileRules {
+    pub const ANY: Self = Self {
+        extensions: Extensions::Any,
+        not_in_names: "",
+        shown: true,
+        empty: true,
+    };
+
+    fn take(&self, file: &AttachedFile) -> bool {
+        let name = file.name.as_str();
+        let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
+        let is_listed = |list: &[&str]| list.iter().any(|e| e.eq_ignore_ascii_case(extension));
+        let is_known = match self.extensions {
+            Extensions::Any => true,
+            Extensions::Only(list) => is_listed(list),
+            Extensions::Except(list) => !is_listed(list),
+        };
+        is_known
+            && !name.contains(|c| self.not_in_names.contains(c))
+            && (self.shown || !file.is_shown)
+            && (self.empty || !file.is_empty)
+    }
+}
+
+/// What an account does with recipients whom neither `To` nor `Cc` names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HiddenRecipients {
+    /// Each gets the message, and nobody learns of them.
+    Taken,
+    /// Only next to somebody who is named. Without anybody, each gets a message of their own.
+    NotAlone,
+    /// The header alone says who gets the message.
+    Refused,
+}
+
 /// The message to route.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
@@ -732,6 +813,9 @@ pub struct Request {
     pub size: u64,
     /// What the content needs from the transport.
     pub needs: BTreeSet<Feature>,
+    /// Whom `To` and `Cc` name. Not known, and empty, only when no account asks.
+    pub named: Vec<EmailAddress>,
+    pub files: Vec<AttachedFile>,
     /// Oldest first.
     pub attempts: Vec<PastAttempt>,
 }
@@ -827,6 +911,8 @@ pub struct AccountSnapshot {
     pub max_size: Option<u64>,
     /// Per attempt. A larger group is sent in batches.
     pub max_recipients: Option<NonZeroU32>,
+    pub hidden: HiddenRecipients,
+    pub files: FileRules,
     pub charging: ChargingRule,
     /// Every limit a reservation on this account would touch, the tenant's own included.
     pub limits: Vec<LimitUsage>,
@@ -993,10 +1079,15 @@ pub fn evaluate_fallback(
         .attempts
         .iter()
         .filter(|a| a.outcome != AttemptOutcome::Accepted);
-    if failures.count() >= limits.max_attempts.get() as usize {
+    let most = limits.max_attempts.map_or(u32::MAX, NonZeroU32::get);
+    if failures.count() >= most as usize {
         return Err(FallbackRefusal::MaxAttempts);
     }
-    if snapshot.now.since(first.started_at) >= seconds(limits.max_elapsed_seconds.get()) {
+    let elapsed = snapshot.now.since(first.started_at);
+    if limits
+        .max_elapsed_seconds
+        .is_some_and(|most| elapsed >= seconds(most.get()))
+    {
         return Err(FallbackRefusal::MaxElapsed);
     }
     let previous = Some(previous.account);
@@ -1022,8 +1113,7 @@ fn decide(
         snapshot,
         cursors,
         previous,
-        // Rules ask about the whole message, so that they answer the same for every batch.
-        recipients: request.message_recipients,
+        group: Vec::new(),
         excluded: BTreeMap::new(),
         summaries: vec![Summary::default(); policy.pools.len()],
     };
@@ -1065,7 +1155,7 @@ fn decide(
         Action::Deny => {}
         Action::Capture => decision.route = Route::Capture,
         Action::UsePool(pool) => {
-            evaluator.recipients = u32::try_from(decision.recipients.len()).unwrap_or(u32::MAX);
+            evaluator.group.clone_from(&decision.recipients);
             evaluator.route(pool, seed, &mut decision);
         }
     }
@@ -1172,8 +1262,8 @@ struct Evaluator<'a> {
     snapshot: &'a Snapshot,
     cursors: &'a Cursors,
     previous: Option<AccountId>,
-    /// To deliver, over as many batches as an account needs.
-    recipients: u32,
+    /// Positions of the recipients to deliver to, over as many batches as an account needs.
+    group: Vec<usize>,
     excluded: BTreeMap<AccountId, Vec<ExclusionReason>>,
     summaries: Vec<Summary>,
 }
@@ -1276,6 +1366,14 @@ impl<'a> Evaluator<'a> {
             (lacks(Feature::RawMime), Reason::NeedsRawMime),
             (lacks(Feature::EightBitMime), Reason::NeedsEightBitMime),
             (
+                account.hidden == HiddenRecipients::Refused && !self.header_names_batch(account),
+                Reason::NeedsHiddenRecipients,
+            ),
+            (
+                !request.files.iter().all(|file| account.files.take(file)),
+                Reason::NeedsAttachments,
+            ),
+            (
                 account.max_size.is_some_and(|max| request.size > max),
                 Reason::MessageTooLarge,
             ),
@@ -1286,8 +1384,12 @@ impl<'a> Evaluator<'a> {
             (account.breaker == BreakerState::Open, Reason::BreakerOpen),
             (account.free_permits == 0, Reason::NoWorkerPermit),
             (
-                self.full_limits(account).next().is_some(),
+                self.full_limits(account).any(|l| l.terms().is_none()),
                 Reason::QuotaExhausted,
+            ),
+            (
+                self.full_limits(account).any(|l| l.terms().is_some()),
+                Reason::BudgetReached,
             ),
             (self.failure(id).is_some(), Reason::AlreadyTried),
             (
@@ -1304,11 +1406,32 @@ impl<'a> Evaluator<'a> {
 
     /// What the account would carry in the next attempt.
     fn batch(&self, account: &AccountSnapshot) -> Load {
-        let max = account.max_recipients.map_or(u32::MAX, NonZeroU32::get);
+        let count = self.first_batch(account).len();
         Load {
-            recipients: self.recipients.min(max),
+            recipients: u32::try_from(count).unwrap_or(u32::MAX),
             bytes: self.request.size,
+            price: account.cost,
         }
+    }
+
+    fn first_batch(&self, account: &AccountSnapshot) -> &[usize] {
+        let max = account.max_recipients.map_or(u32::MAX, NonZeroU32::get);
+        let batch = &self.group[..self.group.len().min(max as usize)];
+        let is_named = |position: &usize| self.request.named.contains(self.recipient(*position));
+        // Together, each of them would learn of the others.
+        let is_alone = account.hidden == HiddenRecipients::NotAlone && !batch.iter().any(is_named);
+        &batch[..batch.len().min(if is_alone { 1 } else { usize::MAX })]
+    }
+
+    fn recipient(&self, position: usize) -> &EmailAddress {
+        &self.request.recipients.as_slice()[position]
+    }
+
+    /// Whether the header names exactly those to whom the account would send now.
+    fn header_names_batch(&self, account: &AccountSnapshot) -> bool {
+        let batch = self.first_batch(account).iter();
+        let batch: BTreeSet<_> = batch.map(|position| self.recipient(*position)).collect();
+        batch == self.request.named.iter().collect()
     }
 
     fn full_limits(&self, account: &'a AccountSnapshot) -> impl Iterator<Item = &'a Limit> {
@@ -1317,8 +1440,8 @@ impl<'a> Evaluator<'a> {
             .limits
             .iter()
             .filter(move |l| {
-                !l.limit
-                    .fits(l.limit.demand(load, account.charging), l.usage)
+                let amount = l.limit.demand(load, account.charging);
+                l.limit.stops(self.request.class) && !l.limit.fits(amount, l.usage)
             })
             .map(|l| &l.limit)
     }
@@ -1346,7 +1469,7 @@ impl<'a> Evaluator<'a> {
         for reason in reasons {
             let at = match reason {
                 ExclusionReason::AlreadyTried => self.cooled_at(self.failure(id)?).max(now),
-                ExclusionReason::QuotaExhausted => {
+                ExclusionReason::QuotaExhausted | ExclusionReason::BudgetReached => {
                     let mut latest = now;
                     for limit in self.full_limits(account) {
                         if limit.demand(self.batch(account), account.charging) > limit.cap() {
@@ -1374,7 +1497,7 @@ impl<'a> Evaluator<'a> {
                 | Reason::SenderNotVerified
                 | Reason::ClassNotAllowed
                 | Reason::CaptureOnly => return BTreeSet::new(),
-                Reason::QuotaExhausted => AttemptOutcome::QuotaExhausted,
+                Reason::QuotaExhausted | Reason::BudgetReached => AttemptOutcome::QuotaExhausted,
                 Reason::AlreadyTried => self
                     .failure(id)
                     .map_or(AttemptOutcome::PreSubmissionFailure, |attempt| {
@@ -1383,6 +1506,8 @@ impl<'a> Evaluator<'a> {
                 Reason::AccountNotEnabled
                 | Reason::NeedsRawMime
                 | Reason::NeedsEightBitMime
+                | Reason::NeedsHiddenRecipients
+                | Reason::NeedsAttachments
                 | Reason::MessageTooLarge
                 | Reason::BreakerOpen
                 | Reason::NoWorkerPermit
@@ -1683,7 +1808,7 @@ impl<'a> Evaluator<'a> {
 
     /// Units the vendor charges for all recipients, one message per batch.
     fn charged_units(&self, account: &AccountSnapshot) -> u64 {
-        let recipients = self.recipients.max(1);
+        let recipients = u32::try_from(self.group.len()).unwrap_or(u32::MAX).max(1);
         u64::from(match account.charging.basis {
             ChargeBasis::PerMessage => recipients.div_ceil(self.batch(account).recipients.max(1)),
             ChargeBasis::PerRecipient => recipients,
@@ -1843,7 +1968,7 @@ fn free_quota_ppm(account: &AccountSnapshot) -> i64 {
     account
         .limits
         .iter()
-        .filter(|l| l.limit.owner().is_vendor_side())
+        .filter(|l| l.limit.follows_vendor())
         .map(|l| {
             let left = u128::from(l.limit.remaining(l.usage));
             (left * PPM as u128 / u128::from(l.limit.cap())) as i64
@@ -2024,8 +2149,8 @@ mod tests {
             default: Action::UsePool(pools[0].id),
             pools,
             limits: AttemptLimits {
-                max_attempts: NonZeroU32::new(5).unwrap(),
-                max_elapsed_seconds: NonZeroU32::new(3600).unwrap(),
+                max_attempts: NonZeroU32::new(5),
+                max_elapsed_seconds: NonZeroU32::new(3600),
                 cooldown_seconds: 60,
             },
             sampling: Sampling::default(),
@@ -2055,6 +2180,8 @@ mod tests {
             message_recipients: 1,
             size: 1000,
             needs: BTreeSet::new(),
+            named: vec!["one@mail.example".parse().unwrap()],
+            files: Vec::new(),
             attempts: Vec::new(),
         }
     }
@@ -2104,6 +2231,8 @@ mod tests {
             features: BTreeSet::new(),
             max_size: None,
             max_recipients: None,
+            hidden: HiddenRecipients::Taken,
+            files: FileRules::ANY,
             charging: ChargingRule {
                 basis: ChargeBasis::PerRecipient,
                 rejected: Charge::Free,
@@ -2140,7 +2269,7 @@ mod tests {
             limit: Limit::new(id, owner, Unit::Messages, cap, Period::Hour).unwrap(),
             usage: Usage {
                 consumed,
-                reserved: 0,
+                ..Usage::default()
             },
         }
     }
@@ -2494,6 +2623,32 @@ mod tests {
         assert_eq!(pick(&policy, &without_first), Some(acc(2)));
     }
 
+    /// Nobody may learn of a hidden recipient from another one.
+    #[test]
+    fn hidden_recipients_without_a_named_one_go_out_one_by_one() {
+        let policy = policy(vec![pool(1, Strategy::Priority, vec![a(1)])]);
+        let batch = |hidden, named: &str, recipients: &[&str]| {
+            let request = Request {
+                recipients: to(recipients),
+                named: vec![named.parse().unwrap()],
+                ..request()
+            };
+            let snapshot = snapshot([1]).with(1, |a| {
+                a.hidden = hidden;
+                a.max_recipients = NonZeroU32::new(2);
+            });
+            evaluate(&policy, &request, &snapshot, &Cursors::new(), 0).recipients
+        };
+        use HiddenRecipients::{NotAlone, Refused, Taken};
+        let hidden = ["b@x.example", "c@x.example", "d@x.example"];
+        assert_eq!(batch(NotAlone, "a@x.example", &hidden), [0]);
+        assert_eq!(batch(Taken, "a@x.example", &hidden), [0, 1]);
+        assert_eq!(batch(NotAlone, "b@x.example", &hidden), [0, 1]);
+        // The named one is in a later batch, so it does not help the first.
+        assert_eq!(batch(NotAlone, "d@x.example", &hidden), [0]);
+        assert_eq!(batch(Refused, "a@x.example", &["a@x.example"]), [0]);
+    }
+
     #[test]
     fn every_filter_has_its_own_reason() {
         let policy = policy(vec![pool(1, Strategy::Priority, vec![a(1)])]);
@@ -2569,6 +2724,69 @@ mod tests {
             );
         }
         check(needing(Feature::RawMime), |_| {}, Reason::NeedsRawMime);
+        for hidden in [
+            &["one@mail.example", "two@mail.example"][..],
+            &["two@mail.example"],
+        ] {
+            check(
+                Request {
+                    recipients: to(hidden),
+                    ..request()
+                },
+                |a| a.hidden = HiddenRecipients::Refused,
+                Reason::NeedsHiddenRecipients,
+            );
+        }
+        // Split over two attempts, the header would name somebody who is not in the first.
+        check(
+            Request {
+                recipients: to(&["one@mail.example", "two@mail.example"]),
+                named: to(&["one@mail.example", "two@mail.example"])
+                    .as_slice()
+                    .to_vec(),
+                ..request()
+            },
+            |a| {
+                a.hidden = HiddenRecipients::Refused;
+                a.max_recipients = NonZeroU32::new(1);
+            },
+            Reason::NeedsHiddenRecipients,
+        );
+        let with = |name: &str, is_shown, is_empty| Request {
+            files: vec![
+                AttachedFile {
+                    name: "fine.pdf".parse().unwrap(),
+                    is_shown: false,
+                    is_empty: false,
+                },
+                AttachedFile {
+                    name: name.parse().unwrap(),
+                    is_shown,
+                    is_empty,
+                },
+            ],
+            ..request()
+        };
+        type Change = fn(&mut AccountSnapshot);
+        let cases: [(Request, Change); 6] = [
+            (with("run.pdf.EXE", false, false), |a| {
+                a.files.extensions = Extensions::Except(&["exe"]);
+            }),
+            (with("no-extension", false, false), |a| {
+                a.files.extensions = Extensions::Only(&["pdf"]);
+            }),
+            (with("a.exe", false, false), |a| {
+                a.files.extensions = Extensions::Only(&["pdf"])
+            }),
+            (with("a,b.pdf", false, false), |a| {
+                a.files.not_in_names = ";,"
+            }),
+            (with("a.pdf", true, false), |a| a.files.shown = false),
+            (with("a.pdf", false, true), |a| a.files.empty = false),
+        ];
+        for (request, change) in cases {
+            check(request, change, Reason::NeedsAttachments);
+        }
         check(
             needing(Feature::EightBitMime),
             |_| {},
@@ -3429,7 +3647,7 @@ mod tests {
             let mut outcomes = outcomes.into_iter();
             while let Some(selected) = decision.as_ref().ok().and_then(Decision::selected) {
                 let n = request.attempts.len();
-                prop_assert!(n < policy.limits().max_attempts.get() as usize);
+                prop_assert!(n < policy.limits().max_attempts.unwrap().get() as usize);
                 prop_assert!(request.attempts.iter().all(|a| a.account != selected));
                 cursors.extend(decision.unwrap().cursors);
                 let attempt = PastAttempt { account: selected, ..failed(0, outcomes.next().unwrap(), 0) };

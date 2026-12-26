@@ -11,11 +11,11 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use common::{LEASE, World};
 use mail_parser::MessageParser;
-use mailculvert_app::{ports::Clock, render::message_id};
+use mailculvert_app::{ports::Clock, render::message_id, submit::Submitted};
 use mailculvert_domain::{
     id::{MessageId, UserId},
     quota::{LimitOwner, Unit, Usage},
-    routing::{Feature, Strategy},
+    routing::{Feature, HiddenRecipients, Strategy},
     state::{
         AttemptOutcome, AttemptPhase, JobState, OperatorOrder, RecipientOutcome as O,
         RecipientState as R,
@@ -148,7 +148,7 @@ async fn each_outcome_leads_to_the_state_and_quota_it_requires() {
         let consumed = u64::from(matches!(outcome, A::Accepted | A::Unknown));
         let usage = Usage {
             consumed,
-            reserved: 0,
+            ..Usage::default()
         };
         assert_eq!(world.store.usage(limit.id()), usage, "{turn:?}");
         let left_work = !matches!(state, JobState::Done);
@@ -262,6 +262,39 @@ async fn a_long_recipient_list_is_split_under_one_lease() {
     assert_eq!(job.failed_attempts, 0);
     assert_eq!(world.store.claims().len(), 1);
     assert!(addresses.iter().all(|a| world.deliveries(a) == 1));
+}
+
+/// A provider that needs a visible recipient would show the hidden ones to each other.
+#[tokio::test(start_paused = true)]
+async fn hidden_recipients_get_a_message_each_where_they_cannot_hide() {
+    let hidden = [ANN, "bob@example.net", "eve@example.net"];
+    let only_hidden = async |world: &World| {
+        let envelope = fixture::envelope(TRANSACTIONAL, &hidden).unwrap();
+        let sent = world
+            .submit_structured(envelope, common::structured(&[]))
+            .await;
+        let Ok(Submitted::Created { message, .. }) = sent else {
+            panic!("not accepted");
+        };
+        message
+    };
+    let world = World::with(&[1], |m| m.hidden = HiddenRecipients::NotAlone);
+    world.start();
+    let message = only_hidden(&world).await;
+    assert_eq!(world.settled(message).await.state, JobState::Done);
+    let delivered = world.providers.delivered();
+    let each: Vec<_> = delivered.iter().map(|d| d.recipients.len()).collect();
+    assert_eq!(each, [1, 1, 1]);
+    assert!(hidden.iter().all(|a| world.deliveries(a) == 1));
+
+    // An account that cannot send to them is passed over, and tried for everybody else.
+    let world = World::with(&[1], |m| m.hidden = HiddenRecipients::Refused);
+    let waiting = only_hidden(&world).await;
+    let shown = world.send_structured(&[ANN]).await;
+    world.start();
+    world.settled(shown).await;
+    assert_eq!(world.providers.delivered().len(), 1);
+    assert!(world.job(waiting).attempts.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -723,7 +756,7 @@ async fn an_aborted_attempt_is_recovered_from_its_phase() {
         assert!(world.deliveries(ANN) <= 1, "{point:?}");
         let usage = Usage {
             consumed: 1,
-            reserved: 0,
+            ..Usage::default()
         };
         assert_eq!(world.store.usage(limit.id()), usage, "{point:?}");
     }

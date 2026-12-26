@@ -7,6 +7,7 @@ pub(super) const FORM: ProviderManifest = ProviderManifest {
     fields: &[HOST, PORT, TLS, USERNAME, PASSWORD],
     capture_only: false,
     verification: "Works with any provider that offers SMTP.",
+    usage: None,
     fixed: &[],
 };
 

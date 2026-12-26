@@ -367,6 +367,7 @@ impl Attempt<'_> {
             upstream_id: None,
             reply: rest.reply,
             retry_after: None,
+            figures: Vec::new(),
         }
     }
 }

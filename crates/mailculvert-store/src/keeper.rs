@@ -473,15 +473,13 @@ impl Inner {
                 let id: LimitId = row.parse("id")?;
                 let limit = limits::lock(tx, Scope::Instance, id).await?.limit;
                 let usage = quota::usage(tx, &[&limit], now).await?;
-                let used = usage
-                    .first()
-                    .map_or(0, |usage| usage.consumed + usage.reserved);
-                let left = signed(limit.cap().saturating_sub(used))?;
+                let usage = usage.first().copied().unwrap_or_default();
+                let left = signed(limit.remaining(usage))?;
                 if left == 0 {
                     continue;
                 }
                 let bucket = limit.period().window(now)?.bucket();
-                limits::add_use(tx, id, bucket, (left, 0)).await?;
+                limits::add_use(tx, id, bucket, (left, 0, 0)).await?;
                 let sql = "INSERT INTO quota_adjustments (id, limit_id, bucket_at, delta, source, reason, actor, at)
                            VALUES (?, ?, ?, ?, 'restore', 'use since the backup is not known', ?, ?)";
                 let actor = crate::audit::actor_parts(audit.actor).1;

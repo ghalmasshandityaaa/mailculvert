@@ -8,15 +8,17 @@ use std::{
 };
 
 use mailculvert_alerts::{
-    About, Alerts, BackupFact, ConnectorFact, DiskFact, FailureFact, GatewayMail, GatewayMessage,
-    RouteFact, Snapshot, Subject as AlertSubject,
+    About, Alerts, BackupFact, ConnectorFact, CredentialFact, DiskFact, FailureFact, GatewayMail,
+    GatewayMessage, RouteFact, Snapshot, Subject as AlertSubject,
 };
 use mailculvert_app::{
     admin::{Changes, Subject},
     backup::BackupStore as _,
+    certificate::{CertificateSource, Certified as _},
     header::HeaderScanner,
     insight::InsightStore as _,
     ports::{BoxFuture, Clock, DispatchStore as _, Entropy, StoreError},
+    settings::LiveSettings,
     sources::{SourceState, SourceStore as _},
     submit::{Envelope, SubmitError, Submitted, Submitter},
 };
@@ -35,7 +37,7 @@ use mailculvert_spool::FreeSpace;
 use mailculvert_store::{Keeper, Store};
 use serde::{Deserialize, Serialize};
 
-use crate::{Fatal, insight, smtp::Dispatch};
+use crate::{Fatal, insight, smtp::Dispatch, tls::Certificate};
 
 const EVALUATE: Duration = Duration::from_secs(5);
 /// On a large installation the facts take longer to collect; then they are collected less often.
@@ -48,6 +50,9 @@ const SLOW: Duration = Duration::from_secs(60);
 const FAILURE_WINDOW: Duration = Duration::from_secs(86_400);
 /// What another instance saw counts for so long.
 const SHARED: Duration = Duration::from_secs(60);
+
+/// Renewed at two thirds of this, a certificate still has the 14 days of the default alert rule.
+const SHORT_LIFETIME: Duration = Duration::from_secs(42 * 86_400);
 
 const FEED: Duration = Duration::from_secs(1);
 const FEED_PAGE: u32 = 500;
@@ -74,6 +79,9 @@ struct Observation {
     /// Bytes that are free, and the reserve.
     disk: Option<(u64, u64)>,
     metrics_until: Option<Timestamp>,
+    /// When the certificate ends that this instance shows to clients. An older version does not say.
+    #[serde(default)]
+    certificate_until: Option<Timestamp>,
 }
 
 impl Observation {
@@ -84,6 +92,8 @@ impl Observation {
         let margin = |disk: &(u64, u64)| disk.0.saturating_sub(disk.1);
         self.disk = self.disk.into_iter().chain(other.disk).min_by_key(margin);
         self.metrics_until = self.metrics_until.max(other.metrics_until);
+        let ends = self.certificate_until.into_iter();
+        self.certificate_until = ends.chain(other.certificate_until).min();
     }
 }
 
@@ -104,6 +114,7 @@ pub struct Watcher {
     pub keeper: Keeper,
     pub metrics: Arc<Metrics>,
     pub space: Arc<FreeSpace>,
+    pub certificate: Arc<Certificate>,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -142,6 +153,7 @@ impl Watcher {
                 .await
                 .unwrap_or_default(),
             metrics_until: slow.metrics_until,
+            certificate_until: self.certificate.served().expires_at,
         };
         let shared = self
             .store
@@ -194,6 +206,24 @@ impl Watcher {
         }
         snapshot.routes = Some(routes);
         snapshot.connectors = Some(self.sources(seen).await?);
+        if let Some(expires_at) = seen.certificate_until
+            && !self.is_short_lived_and_renewed().await?
+        {
+            let certificate = CredentialFact {
+                about: About {
+                    subject: AlertSubject::Certificate,
+                    scope: Scope::Instance,
+                    shared_with: Vec::new(),
+                    name: "TLS certificate".to_owned(),
+                },
+                expires_at: Some(expires_at),
+                refused: false,
+            };
+            snapshot
+                .credentials
+                .get_or_insert_default()
+                .push(certificate);
+        }
         if slow.read_at.is_none_or(|at| at.elapsed() >= SLOW) {
             let accounts = snapshot.accounts.iter().flatten().map(|a| &a.about);
             let environments = facts.sending.iter().map(|(_, about)| about);
@@ -204,6 +234,19 @@ impl Watcher {
         snapshot.audit_chain_intact = slow.audit_chain_intact;
         snapshot.backup = slow.backup;
         Ok(snapshot)
+    }
+
+    /// Some authorities issue for days only. Such a certificate always ends soon, and that is trouble only
+    /// when its renewal fails.
+    async fn is_short_lived_and_renewed(&self) -> Result<bool, StoreError> {
+        let served = self.certificate.served();
+        let lifetime = served.expires_at.zip(served.issued_at);
+        let is_short = lifetime.is_some_and(|(end, start)| end.since(start) < SHORT_LIFETIME);
+        if served.source != CertificateSource::Managed || !is_short {
+            return Ok(false);
+        }
+        let managed = self.store.managed_certificate().await?;
+        Ok(managed.is_some_and(|managed| managed.failures == 0))
     }
 
     /// Accounts that the policy names and that could take mail now. `None` when no pool is meant to: such a
@@ -417,7 +460,7 @@ pub struct AlertMail {
     pub store: Store,
     pub clock: Arc<dyn Clock>,
     pub entropy: Arc<dyn Entropy>,
-    pub max_size: u64,
+    pub settings: LiveSettings,
 }
 
 impl GatewayMail for AlertMail {
@@ -440,7 +483,7 @@ impl GatewayMail for AlertMail {
                 senders: senders.collect(),
                 null_sender: false,
                 classes: [MessageClass::Notification].into(),
-                max_size: self.max_size,
+                max_size: self.settings.get().delivery.max_message_bytes,
                 max_recipients: 1,
             };
             let mut random = [0; 10];
@@ -453,7 +496,8 @@ impl GatewayMail for AlertMail {
                 client: None,
                 sender: EnvelopeSender::Mailbox(message.from.clone()),
                 recipients: vec![message.to.clone()],
-                class: MessageClass::Notification,
+                class: Some(MessageClass::Notification),
+                usual_class: MessageClass::Notification,
                 send_at: None,
                 expires_at: None,
                 idempotency_key: Some(key.parse().map_err(|_| ErrorCode::Internal)?),

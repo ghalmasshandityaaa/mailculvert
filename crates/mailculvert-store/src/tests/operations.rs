@@ -1,15 +1,17 @@
 //! The use cases of operators, with the real store and a real dispatcher over scripted providers.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+pub mod usage;
+
+use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc, time::Duration};
 
 use mailculvert_app::{
     admin::{Administration, Changes},
     dispatch::{Config, Dispatcher},
     identity::{Refusal, Session, Visit, right},
     operate::{
-        DeadLetterFilter, Hypothetical, JobFilter, LimitDraft, LimitUse, MAX_REPLAYS, Operations,
-        OperationsStore, OrderOutcome, PAYLOAD_RETENTION, PolicyRecord, QueuePart, Reason,
-        ReplayOptions, ReplayOutcome, RouteChoice, Selection, SimulationMessage, SuppressionDraft,
+        DeadLetterFilter, Hypothetical, JobFilter, LimitDraft, LimitEdit, LimitUse, MAX_REPLAYS,
+        Operations, OperationsStore, OrderOutcome, PolicyRecord, QueuePart, Reason, ReplayOptions,
+        ReplayOutcome, RouteChoice, Selection, SimulationMessage, SuppressionDraft,
         SuppressionFilter,
     },
     ports::Clock as _,
@@ -74,6 +76,15 @@ fn workspace(n: u8) -> Scope {
     }
 }
 
+fn edit(cap: u64, period: Period) -> LimitEdit {
+    LimitEdit {
+        cap,
+        period,
+        kept_free: None,
+        follows_provider: None,
+    }
+}
+
 fn reason() -> Reason {
     Reason::parse("test").unwrap()
 }
@@ -101,7 +112,7 @@ fn document(pool: PoolId, accounts: &[AccountId]) -> PolicyDocument {
     }
 }
 
-async fn session(base: &Base, n: u8, role: BuiltinRole, scope: Scope) -> Session {
+pub async fn session(base: &Base, n: u8, role: BuiltinRole, scope: Scope) -> Session {
     let email = format!("user{n}@example.com");
     let id = UserId::new(fixture::START, [n; 10]);
     base.add_user(id, &email, "pw", role, scope).await;
@@ -121,7 +132,8 @@ async fn desk(backend: &Backend) -> Desk {
     base.add_project(fixture::tenant(2), "Two").await;
     let store = Arc::new(base.store.clone());
     let providers =
-        ScriptedProviders::new([("smtp".parse().unwrap(), ScriptedProviders::manifest())]);
+        ["smtp", "brevo"].map(|name| (name.parse().unwrap(), ScriptedProviders::manifest()));
+    let providers = ScriptedProviders::new(providers);
     let worker = Dispatcher::new(
         store.clone(),
         MemoryPayloads::new(base.clock.clone()),
@@ -131,7 +143,7 @@ async fn desk(backend: &Backend) -> Desk {
         Config {
             instance: new_id!(InstanceId),
             lease: Duration::from_secs(60),
-            workers: 8,
+            settings: fixture::settings(8),
             poll: Duration::from_millis(20),
             hostname: "mx.example.com".parse().unwrap(),
         },
@@ -360,13 +372,16 @@ impl Desk {
             unit: Unit::Messages,
             cap,
             period,
+            kept_free: 0,
+            follows_provider: None,
         };
         let created = self.operations.create_limit(proof, owner, draft).await;
         created.unwrap().record.limit.id()
     }
 
     async fn limit(&self, by: &Session, id: LimitId) -> Result<(LimitUse, bool), Refusal> {
-        let reach = by.caller.reach(right::QuotaRead, Scope::Instance).unwrap();
+        let caller = by.caller.at(self.clock.now());
+        let reach = caller.reach(right::QuotaRead, Scope::Instance).unwrap();
         let limit = self.operations.limit(&reach, id).await?;
         let shared = limit.is_shared(&reach);
         Ok((limit, shared))
@@ -452,6 +467,9 @@ fn lost() -> Turn {
 }
 
 // Queue -----------------------------------------------------------------------------------
+
+/// The default of the settings.
+const BODIES_KEPT: Duration = Duration::from_secs(30 * 24 * 3600);
 
 pub async fn an_order_changes_a_waiting_job_and_waits_for_a_busy_one(backend: &Backend) {
     let desk = desk(backend).await;
@@ -855,7 +873,7 @@ pub async fn a_replay_is_refused_with_its_reason(backend: &Backend) {
     let revived = desk.replay_as(&desk.owner, otp, revive).await;
     assert_eq!(revived.refusal, Some(ReplayRefusal::ExpiredForGood));
 
-    desk.clock.advance(PAYLOAD_RETENTION);
+    desk.clock.advance(BODIES_KEPT);
     let revive = ReplayOptions {
         send_at: None,
         expires_at: Some(desk.clock.now().plus(Duration::from_secs(3600))),
@@ -892,7 +910,7 @@ pub async fn retention_keeps_a_body_that_a_replay_needs(backend: &Backend) {
             .await
             .unwrap()
     };
-    let deadline = desk.clock.now().plus(PAYLOAD_RETENTION);
+    let deadline = desk.clock.now().plus(BODIES_KEPT);
     assert_eq!(list().await[0].payload_kept_until, Some(deadline));
     let purge = async || {
         while desk
@@ -905,8 +923,7 @@ pub async fn retention_keeps_a_body_that_a_replay_needs(backend: &Backend) {
         let kept = desk.texts("SELECT id AS value FROM payloads WHERE body_enc IS NOT NULL");
         kept.await.len()
     };
-    desk.clock
-        .advance(PAYLOAD_RETENTION - Duration::from_secs(1));
+    desk.clock.advance(BODIES_KEPT - Duration::from_secs(1));
     let end = desk.clock.now().plus(Duration::from_secs(90 * 24 * 3600));
     let options = ReplayOptions {
         send_at: Some(desk.clock.now().plus(Duration::from_secs(40 * 24 * 3600))),
@@ -924,7 +941,7 @@ pub async fn retention_keeps_a_body_that_a_replay_needs(backend: &Backend) {
     desk.worker.wake();
     desk.until(replay, |state| state == JobState::Done).await;
     assert_eq!(purge().await, 1);
-    desk.clock.advance(PAYLOAD_RETENTION);
+    desk.clock.advance(BODIES_KEPT);
     assert_eq!(purge().await, 0);
     let keys = desk.store.db.key_usage().await.unwrap();
     assert_eq!(desk.count("payloads").await, 1, "the row stays");
@@ -1068,7 +1085,7 @@ pub async fn one_of_two_operators_saves_a_policy(backend: &Backend) {
         let desk = desk.clone();
         saves.spawn(async move {
             let mut document = document(desk.pool, &[desk.account]);
-            document.limits.max_attempts = attempts.try_into().unwrap();
+            document.limits.max_attempts = NonZeroU32::new(attempts);
             desk.save(desk.policy, 2, document).await
         });
     }
@@ -1261,6 +1278,8 @@ pub async fn a_simulation_changes_no_byte_of_the_database(backend: &Backend) {
             sender: "app@sender.example".to_owned(),
             from: None,
             recipients: vec!["ann@example.net".to_owned()],
+            hidden: vec![],
+            attachments: vec![],
             class: MessageClass::Transactional,
             size: 1000,
             credential: None,
@@ -1324,7 +1343,7 @@ pub async fn a_lower_cap_blocks_and_never_goes_negative(backend: &Backend) {
     let change = async |version, cap, period| {
         let proof = caller.authorize(right::QuotaManage, workspace(1)).unwrap();
         desk.operations
-            .change_limit(proof, id, version, cap, period)
+            .change_limit(proof, id, version, edit(cap, period))
             .await
     };
     let lowered = change(1, 2, Period::Hour).await.unwrap();
@@ -1419,7 +1438,7 @@ pub async fn another_period_keeps_what_was_used(backend: &Backend) {
         let proof = caller.authorize(right::QuotaManage, workspace(1)).unwrap();
         let changed = desk
             .operations
-            .change_limit(proof, id, version, 10, period.clone());
+            .change_limit(proof, id, version, edit(10, period.clone()));
         let usage = changed.await.unwrap().usage;
         assert_eq!((usage.consumed, usage.reserved), (1, 1), "{period:?}");
     }

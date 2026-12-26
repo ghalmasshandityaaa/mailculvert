@@ -43,7 +43,7 @@ use crate::{
 };
 
 pub use accounts::{ALLOW_INTERNAL, AccountDraft, TestReport};
-pub(crate) use accounts::{default_policy, parse_name, try_account};
+pub(crate) use accounts::{default_policy, parse_name, parse_senders, try_account};
 pub use changes::{Change, Changes, Signal, Subject, Subscription};
 pub(crate) use credentials::parse_networks;
 pub use credentials::{CredentialAccess, CredentialDraft, Issued};

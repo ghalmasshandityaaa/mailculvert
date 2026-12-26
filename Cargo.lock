@@ -2403,6 +2403,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "rustls-native-certs",
+ "rustls-platform-verifier",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -2636,6 +2638,31 @@ checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
  "block-padding 0.4.2",
  "hybrid-array",
+]
+
+[[package]]
+name = "instant-acme"
+version = "0.8.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6960de33c1f8e1e4915a6fdf070c5c31d3befda6524a8f518b6e9a478e2f76e"
+dependencies = [
+ "async-trait",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "httpdate",
+ "hyper-rustls",
+ "rcgen",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "time",
+ "tokio",
+ "x509-parser",
 ]
 
 [[package]]
@@ -3067,6 +3094,7 @@ dependencies = [
  "axum",
  "clap",
  "config",
+ "instant-acme",
  "ipnet",
  "mailculvert-alerts",
  "mailculvert-app",
@@ -3094,6 +3122,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "url",
+ "x509-parser",
  "zeroize",
 ]
 
@@ -3135,6 +3164,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "ipnet",
+ "jiff 1.1.1",
  "jsonwebtoken",
  "mail-builder",
  "mail-parser",
@@ -3242,11 +3272,14 @@ dependencies = [
  "mailculvert-store",
  "mailculvert-testkit",
  "memory-serve",
+ "rcgen",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "stats_alloc",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tower",
  "tower-http 0.7.1",

@@ -6,6 +6,7 @@ use mailculvert_app::{
     admin::{Changes, Credential, CredentialAccess, CredentialKind, Subject},
     dispatch::Dispatcher,
     ports::{Clock, Entropy},
+    settings::LiveSettings,
     submit::{Draft, Envelope, SubmitError, Submitted, Submitter},
 };
 use mailculvert_domain::{
@@ -51,7 +52,7 @@ fn identity(credential: Credential) -> Identity {
     }
 }
 
-/// SMTP has no way to name a class. Mail of a credential that may not send `transactional` goes out
+/// For a message that does not name its class. Mail of a credential that may not send `transactional` goes out
 /// under the most urgent class that it may use.
 fn class_of(allowed: &[MessageClass]) -> Option<MessageClass> {
     let usual = MessageClass::Transactional;
@@ -67,7 +68,7 @@ pub struct Sink {
     pub changes: Changes,
     pub clock: Arc<dyn Clock>,
     pub entropy: Arc<dyn Entropy>,
-    pub max_size: u64,
+    pub settings: LiveSettings,
     pub max_recipients: u32,
     pub synchronous_timeout: Duration,
 }
@@ -90,7 +91,7 @@ impl SubmissionSink for Sink {
             senders: identity.senders.clone(),
             null_sender: identity.allows_null_sender,
             classes: identity.classes.iter().copied().collect(),
-            max_size: self.max_size,
+            max_size: self.settings.get().delivery.max_message_bytes,
             max_recipients: self.max_recipients,
         };
         let mut random = [0; 10];
@@ -103,7 +104,9 @@ impl SubmissionSink for Sink {
             client: Some(session.client),
             sender,
             recipients: Vec::new(),
-            class: class_of(&identity.classes).ok_or(ErrorCode::PermissionDenied)?,
+            // The header of the message can name one.
+            class: None,
+            usual_class: class_of(&identity.classes).ok_or(ErrorCode::PermissionDenied)?,
             send_at: None,
             expires_at: None,
             idempotency_key: None,

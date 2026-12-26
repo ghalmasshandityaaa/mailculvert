@@ -6,7 +6,7 @@ use mailculvert_domain::state::RecipientOutcome;
 use serde_json::json;
 
 use super::{
-    conformance::{account_id, registry, stored},
+    conformance::{account_id, registry, stored, stored as stored_account},
     *,
 };
 use crate::testing::{Script, Stored, addresses};
@@ -24,6 +24,122 @@ fn problem(account: StoredAccount) -> Option<InvalidSettings> {
     let registry = registry(account.clone(), Script::new().egress(), &[]);
     let context = registry.context((account_id(), 1), account.max_connections);
     super::connect(kind, account, &context).err()
+}
+
+/// Every vendor that takes fields instead of MIME gets every file whole, under the name and with the
+/// content ID that the HTML uses.
+#[tokio::test]
+async fn files_reach_a_provider_that_takes_json() {
+    let shown: Vec<u8> = (0..=255).collect();
+    let other = b"%PDF-1".as_slice();
+    let empty = b"".as_slice();
+    let both = Stored::with_files(&[
+        ("logo.png", "image/png", Some("logo@x"), &shown),
+        ("Rechnung März.pdf", "application/pdf", None, other),
+        ("empty.txt", "text/plain", None, empty),
+    ]);
+    let alone = Stored::with_files(&[("Rechnung März.pdf", "application/pdf", None, other)]);
+    let encode = mailculvert_smtp::base64::encode;
+    let (shown, name) = (encode(&shown), "Rechnung März.pdf");
+    let other = encode(other);
+    for (kind, secrets, host, answer, stored, expected) in [
+        (
+            "resend",
+            &[("api_key", "k")][..],
+            "api.resend.com",
+            r#"{"id":"1"}"#,
+            &both,
+            json!({ "attachments": [
+                { "filename": "logo.png", "content_type": "image/png", "content_id": "logo@x", "content": shown },
+                { "filename": name, "content_type": "application/pdf", "content": other },
+                { "filename": "empty.txt", "content_type": "text/plain", "content": "" },
+            ] }),
+        ),
+        (
+            "brevo",
+            &[("api_key", "k")],
+            "api.brevo.com",
+            r#"{"messageId":"<1>"}"#,
+            &alone,
+            json!({ "attachment": [{ "name": name, "content": other }] }),
+        ),
+        (
+            "postmark",
+            &[("server_token", "k")],
+            "api.postmarkapp.com",
+            r#"{"ErrorCode":0,"MessageID":"1","Message":"OK"}"#,
+            &both,
+            json!({ "Attachments": [
+                { "Name": "logo.png", "ContentType": "image/png", "ContentID": "cid:logo@x", "Content": shown },
+                { "Name": name, "ContentType": "application/pdf", "Content": other },
+                { "Name": "empty.txt", "ContentType": "text/plain", "Content": "" },
+            ] }),
+        ),
+        (
+            "mailjet",
+            &[("api_key", "k"), ("secret_key", "s")],
+            "api.mailjet.com",
+            r#"{"Messages":[{"Status":"success","To":[{"Email":"a@x.test","MessageID":1}]}]}"#,
+            &both,
+            json!({
+                "InlinedAttachments": [{ "Filename": "logo.png", "ContentType": "image/png",
+                    "ContentID": "logo@x", "Base64Content": shown }],
+                "Attachments": [
+                    { "Filename": name, "ContentType": "application/pdf", "Base64Content": other },
+                    { "Filename": "empty.txt", "ContentType": "text/plain", "Base64Content": "" },
+                ],
+            }),
+        ),
+        (
+            "mailersend",
+            &[("api_token", "k")],
+            "api.mailersend.com",
+            "",
+            &both,
+            json!({ "attachments": [
+                { "filename": "logo.png", "disposition": "inline", "id": "logo@x", "content": shown },
+                { "filename": name, "disposition": "attachment", "content": other },
+                { "filename": "empty.txt", "disposition": "attachment", "content": "" },
+            ] }),
+        ),
+        (
+            "sendgrid",
+            &[("api_key", "k")],
+            "api.sendgrid.com",
+            "",
+            &alone,
+            json!({ "attachments": [{ "filename": name, "type": "application/pdf", "disposition": "attachment",
+                "content": other }] }),
+        ),
+    ] {
+        let world = crate::testing::World::new(&[(host, "8.8.8.8")]);
+        let server = world
+            .serve("8.8.8.8", move |_| crate::testing::ok(answer))
+            .await;
+        let mut settings = json!({ "transport": "http" });
+        if kind == "sendgrid" {
+            settings["region"] = "global".into();
+        }
+        let account = stored_account(kind, settings, secrets);
+        let registry = registry(
+            account,
+            world.script.egress(),
+            std::slice::from_ref(&world.authority),
+        );
+        let transport = registry.connect(account_id(), 1).await.unwrap();
+        let recipients = addresses(&["a@x.test"]);
+        let mut commit = crate::testing::Commit::new();
+        transport
+            .send(stored.message(&recipients), &mut commit)
+            .await;
+        let request = server.requests().remove(0);
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        let body: Value = serde_json::from_str(body).unwrap();
+        let mail = body["Messages"].get(0).unwrap_or(&body);
+        for (field, files) in expected.as_object().unwrap() {
+            assert_eq!(&mail[field], files, "{kind} {field}");
+        }
+    }
 }
 
 /// The form and the transport are defined in two crates and must stay together.
@@ -261,4 +377,241 @@ async fn an_allowance_belongs_to_one_account() {
     let detail = refusal(&*other.unwrap()).await;
     assert!(detail.contains("a private address"), "{detail}");
     assert_eq!(script.dialed().len(), 2);
+}
+
+// Usage ---------------------------------------------------------------------------------------
+
+struct Counting {
+    kind: &'static str,
+    host: &'static str,
+    settings: Value,
+    secrets: &'static [(&'static str, &'static str)],
+    /// The begin of the request.
+    asks: &'static str,
+    /// A documented answer, and what it says.
+    answer: &'static str,
+    used: Option<u64>,
+    left: Option<u64>,
+    /// Refusals for a missing permission.
+    forbidden: (u16, &'static str),
+}
+
+/// The answers are those of the vendors' documentation, see docs/providers.md.
+fn counting() -> [Counting; 5] {
+    [
+        Counting {
+            kind: "ses",
+            host: "email.us-east-1.amazonaws.com",
+            settings: json!({ "transport": "http", "region": "us-east-1", "access_key_id": "AKIDEXAMPLE" }),
+            secrets: &[("secret_access_key", "canary-key")],
+            asks: "GET /v2/email/account ",
+            answer: r#"{"SendQuota":{"Max24HourSend":200.0,"MaxSendRate":1.0,"SentLast24Hours":40.0}}"#,
+            used: Some(40),
+            left: Some(160),
+            forbidden: (
+                403,
+                r#"{"message":"not authorized to perform ses:GetAccount canary-key"}"#,
+            ),
+        },
+        Counting {
+            kind: "brevo",
+            host: "api.brevo.com",
+            settings: json!({ "transport": "http" }),
+            secrets: &[("api_key", "canary-key")],
+            asks: "GET /v3/account ",
+            answer: r#"{"plan":[{"credits":250,"creditsType":"sendLimit","type":"free"}]}"#,
+            used: None,
+            left: Some(250),
+            forbidden: (401, r#"{"code":"unauthorized","message":"canary-key"}"#),
+        },
+        Counting {
+            kind: "smtp2go",
+            host: "api.smtp2go.com",
+            settings: json!({ "transport": "http" }),
+            secrets: &[("api_key", "canary-key")],
+            asks: "POST /v3/stats/email_cycle ",
+            answer: r#"{"data":{"cycle_start":"2026-12-01T00:00:00Z","cycle_end":"2027-01-01T00:00:00Z",
+                "cycle_used":15,"cycle_remaining":985,"cycle_max":1000}}"#,
+            used: Some(15),
+            left: Some(985),
+            forbidden: (
+                400,
+                r#"{"data":{"error":"canary-key","error_code":"E_ApiResponseCodes.ENDPOINT_PERMISSION_DENIED"}}"#,
+            ),
+        },
+        Counting {
+            kind: "sendgrid",
+            host: "api.sendgrid.com",
+            settings: json!({ "transport": "http", "region": "global" }),
+            secrets: &[("api_key", "canary-key")],
+            asks: "GET /v3/user/credits ",
+            answer: r#"{"remain":200,"total":300,"overage":0,"used":100,"last_reset":"2026-12-01",
+                "next_reset":"2027-01-01","reset_frequency":"monthly"}"#,
+            used: Some(100),
+            left: Some(200),
+            forbidden: (
+                403,
+                r#"{"errors":[{"message":"access forbidden canary-key"}]}"#,
+            ),
+        },
+        Counting {
+            kind: "mailersend",
+            host: "api.mailersend.com",
+            settings: json!({ "transport": "http" }),
+            secrets: &[("api_token", "canary-key")],
+            asks: "GET /v1/api-quota ",
+            answer: r#"{"quota":1000,"remaining":999,"reset":"2026-12-27T00:00:00Z"}"#,
+            used: None,
+            left: Some(999),
+            forbidden: (
+                403,
+                r#"{"message":"This action is unauthorized. canary-key"}"#,
+            ),
+        },
+    ]
+}
+
+#[tokio::test]
+async fn a_provider_tells_its_count_or_why_not() {
+    use mailculvert_app::ports::Unread;
+
+    use crate::testing::{Do, World, ok};
+
+    let slow: u16 = 0;
+    for case in counting() {
+        let (denied, text) = case.forbidden;
+        let answers = [
+            (200, case.answer),
+            (denied, text),
+            (429, "{}"),
+            (503, "<html>"),
+            (200, "<html>"),
+            (200, "[]"),
+            (200, "{}"),
+            (404, "{}"),
+            (slow, ""),
+        ];
+        for (status, body) in answers {
+            let world = World::new(&[(case.host, "8.8.8.8")]);
+            let server = world
+                .serve("8.8.8.8", move |_| match status {
+                    0 => Do::Hang,
+                    200 => ok(body),
+                    status => super::conformance::answer(status, "", body),
+                })
+                .await;
+            let account = stored(case.kind, case.settings.clone(), case.secrets);
+            let registry = registry(account, world.script.egress(), &[world.authority.clone()]);
+            let transport = registry.connect(account_id(), 1).await.unwrap();
+            let asking = tokio::spawn(async move { transport.usage().await });
+            if status == slow {
+                while server.requests().is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                tokio::time::pause();
+            }
+            let told = asking.await.unwrap();
+            let name = format!("{} {status} {body}: {told:?}", case.kind);
+            assert!(server.requests()[0].starts_with(case.asks), "{name}");
+            assert!(!name.contains("Forbidden(") || !format!("{told:?}").contains("canary-key"));
+            if body == case.answer {
+                let figures = told.unwrap();
+                let told: Vec<_> = figures.iter().map(|f| (f.used, f.left)).collect();
+                assert_eq!(told, [(case.used, case.left)], "{name}");
+            } else if body == text {
+                assert!(matches!(told, Err(Unread::Forbidden(_))), "{name}");
+            } else if matches!(status, 0 | 429 | 503) {
+                assert!(matches!(told, Err(Unread::Unreachable(_))), "{name}");
+            } else {
+                assert!(matches!(told, Err(Unread::Unreadable)), "{name}");
+            }
+            if status == slow {
+                tokio::time::resume();
+            }
+        }
+    }
+}
+
+/// Also with a refusal, which is when it matters most.
+#[tokio::test]
+async fn the_headers_of_an_answer_tell_what_is_left() {
+    use mailculvert_domain::{
+        quota::{Counted, Span},
+        time::Timestamp,
+    };
+
+    use crate::testing::World;
+
+    const RESET: i64 = 4_102_444_800; // 2100-01-01
+    let at = Some(Timestamp::from_micros(RESET * 1_000_000));
+    // `None` where the header says how long it takes from now on.
+    for (kind, secret, host, headers, until) in [
+        (
+            "brevo",
+            "api_key",
+            "api.brevo.com",
+            "x-sib-ratelimit-remaining: 7\r\nx-sib-ratelimit-reset: 30\r\n",
+            None,
+        ),
+        (
+            "resend",
+            "api_key",
+            "api.resend.com",
+            "ratelimit-remaining: 7\r\nratelimit-reset: 30\r\n",
+            None,
+        ),
+        (
+            "sendgrid",
+            "api_key",
+            "api.sendgrid.com",
+            "x-ratelimit-remaining: 7\r\nx-ratelimit-reset: 4102444800\r\n",
+            at,
+        ),
+        (
+            "mailersend",
+            "api_token",
+            "api.mailersend.com",
+            "x-ratelimit-remaining: 7\r\nx-ratelimit-reset: 4102444800\r\n",
+            at,
+        ),
+    ] {
+        for headers in [
+            headers,
+            "x-ratelimit-remaining: soon\r\nratelimit-remaining: -1\r\n",
+        ] {
+            let world = World::new(&[(host, "8.8.8.8")]);
+            let server = world.serve("8.8.8.8", move |_| {
+                super::conformance::answer(429, headers, "{}")
+            });
+            server.await;
+            let mut settings = json!({ "transport": "http" });
+            if kind == "sendgrid" {
+                settings["region"] = "global".into();
+            }
+            let account = stored(kind, settings, &[(secret, "k")]);
+            let registry = registry(account, world.script.egress(), &[world.authority.clone()]);
+            let transport = registry.connect(account_id(), 1).await.unwrap();
+            let recipients = addresses(&["a@x.test"]);
+            let message = Stored::with_files(&[]);
+            let mut commit = crate::testing::Commit::new();
+            let report = transport
+                .send(message.message(&recipients), &mut commit)
+                .await;
+            if !headers.contains(": 7") {
+                assert_eq!(report.figures, [], "{kind}");
+                continue;
+            }
+            let [figure] = report.figures.as_slice() else {
+                panic!("{kind}: {:?}", report.figures);
+            };
+            assert_eq!((figure.counted, figure.left), (Counted::Requests, Some(7)));
+            let Span::Between { until: told, .. } = figure.span else {
+                panic!("{kind}: {figure:?}");
+            };
+            assert!(
+                told.is_some() && (until.is_none() || told == until),
+                "{kind}"
+            );
+        }
+    }
 }

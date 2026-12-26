@@ -10,7 +10,13 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use mailculvert_app::identity::network;
-use tokio::{net::TcpListener, time::Instant};
+use rustls::ServerConfig;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpListener,
+    time::Instant,
+};
+use tokio_rustls::TlsAcceptor;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::Service;
 
@@ -62,9 +68,12 @@ where
 /// over.
 ///
 /// When a client network has all its connections, or there is none left at all, a new one ends the one that
-/// was idle longest. Those that work for somebody signed in are kept.
+/// was idle longest. Those that work for somebody signed in are kept. Each listener counts for itself.
+///
+/// With `tls` it speaks HTTPS only.
 pub async fn serve(
     listener: TcpListener,
+    tls: Option<Arc<ServerConfig>>,
     router: Router,
     config: Config,
     stopping: CancellationToken,
@@ -83,6 +92,8 @@ pub async fn serve(
         .max_header_list_size(MAX_HEADER_BYTES)
         .max_concurrent_streams(MAX_HTTP2_STREAMS)
         .keep_alive_interval(config.connection_idle_timeout / 3);
+    let builder = Arc::new(builder);
+    let tls = tls.map(TlsAcceptor::from);
     let share = config.max_connections_per_network;
     let connections = Arc::new(Places::new(config.max_connections, share));
     let reserve = Arc::new(Places::new(RESERVE, RESERVE));
@@ -121,7 +132,11 @@ pub async fn serve(
             }
         };
         let kept = is_proxy.then(|| place.hold());
-        let link = Link { place, health_only };
+        let link = Link {
+            place,
+            health_only,
+            encrypted: tls.is_some(),
+        };
         // Answers are written whole; waiting to fill a packet only adds delay.
         let _ = stream.set_nodelay(true);
         let service = Connection {
@@ -129,12 +144,24 @@ pub async fn serve(
             peer: Peer(peer),
             link: link.clone(),
         };
-        let service = TowerToHyperService::new(service);
-        let connection = builder.serve_connection(TokioIo::new(stream), service);
-        let connection = connection.into_owned();
         let (idle, stopping) = (config.connection_idle_timeout, stopping.clone());
+        let (builder, tls) = (Arc::clone(&builder), tls.clone());
         tasks.spawn(async move {
-            run(connection, &link, idle, &stopping).await;
+            match tls {
+                None => attend(&builder, stream, service, &link, idle, &stopping).await,
+                Some(tls) => {
+                    let handshake = tokio::time::timeout(HEADER_TIMEOUT, tls.accept(stream));
+                    // A failure here is a client that does not trust the certificate or speaks no TLS.
+                    let stream = tokio::select! {
+                        stream = handshake => stream,
+                        () = link.place.pushed_out() => return,
+                        () = stopping.cancelled() => return,
+                    };
+                    if let Ok(Ok(stream)) = stream {
+                        attend(&builder, stream, service, &link, idle, &stopping).await;
+                    }
+                }
+            }
             drop(kept);
         });
     }
@@ -143,6 +170,19 @@ pub async fn serve(
     if tokio::time::timeout(grace, tasks.wait()).await.is_err() {
         tracing::warn!(event = "http.connections_aborted");
     }
+}
+
+async fn attend(
+    builder: &Builder<TokioExecutor>,
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    service: Connection,
+    link: &Link,
+    idle: Duration,
+    stopping: &CancellationToken,
+) {
+    let service = TowerToHyperService::new(service);
+    let connection = builder.serve_connection(TokioIo::new(stream), service);
+    run(connection, link, idle, stopping).await;
 }
 
 /// Ends when the connection does, or when it has to. Dropping the connection closes it.

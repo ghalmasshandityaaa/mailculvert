@@ -26,7 +26,7 @@ The dashboard lives in `web/` and is embedded at build time.
 
 ## 2. Conventions
 
-- IDs: a typed newtype per entity, `<prefix>_<26-character Crockford base32 of a UUIDv7>`, stored as text with the prefix. Prefixes: `wsp` workspace, `prj` project, `usr` user, `sva` service account, `key` API or SMTP credential, `src` ingress connector, `sub` submission, `msg` message, `rcp` recipient, `job` delivery job, `att` attempt, `acc` provider account, `qgr` quota group, `lim` quota limit, `rsv` reservation, `pol` pool, `rte` routing policy, `sup` suppression, `inc` incident, `alr` alert rule, `alc` alert channel, `mnt` maintenance window, `ntc` alert notice, `aud` audit entry, `flt` kept search, `req` request, `pay` payload, `rol` custom role, `grn` role grant, `inv` invitation, `pky` passkey, `idp` identity provider, `idn` link to an identity, `svt` service account token, `ses` session, `evt` timeline or provider event, `obx` outbox entry, `inl` installation, `mov` storage move, `bak` backup.
+- IDs: a typed newtype per entity, `<prefix>_<26-character Crockford base32 of a UUIDv7>`, stored as text with the prefix. Prefixes: `wsp` workspace, `prj` project, `usr` user, `sva` service account, `key` API or SMTP credential, `src` ingress connector, `sub` submission, `msg` message, `rcp` recipient, `job` delivery job, `att` attempt, `acc` provider account, `qgr` quota group, `lim` quota limit, `rsv` reservation, `pol` pool, `rte` routing policy, `sup` suppression, `inc` incident, `alr` alert rule, `alc` alert channel, `mnt` maintenance window, `ntc` alert notice, `aud` audit entry, `flt` kept search, `req` request, `pay` payload, `rol` custom role, `grn` role grant, `inv` invitation, `pky` passkey, `idp` identity provider, `idn` link to an identity, `svt` service account token, `ses` session, `evt` timeline or provider event, `obx` outbox entry, `otg` outcome target, `inl` installation, `mov` storage move, `bak` backup.
 - Time: `i64` microseconds since the Unix epoch, UTC, in columns ending `_at`. Time zones appear only in quota, schedule and display code. The clock is a port.
 - SQL: portable text with `?` placeholders. Column types are limited to BIGINT, VARCHAR/TEXT and BLOB. Dialect differences live in one module.
 - External identifiers (client `Message-ID`, `X-Request-Id`, broker keys) are validated, length-limited, stored as `external_*`, and never used as primary keys.
@@ -79,7 +79,7 @@ Recovery:
 
 - A spool file with no payload row and older than one hour is an orphan and is deleted.
 - A payload row whose file is missing or fails authentication moves its job to `dead` with reason `payload_integrity` and raises an incident. It is never skipped silently.
-- Retention never deletes a payload whose job is not terminal. It deletes a body 30 days after the last message that uses it has ended, and a replay uses the body of its original. The message and its history stay.
+- Retention never deletes a payload whose job is not terminal. It deletes a body `body_days` after the last message that uses it has ended, and a replay uses the body of its original. The message with its recipients, attempts and events goes after `history_days` (section 14).
 
 Idempotency scope is (project, credential kind, key). The fingerprint is SHA-256 over canonical envelope, options and body. Same key and fingerprint returns the original result. Same key and a different fingerprint returns `idempotency_conflict`. Default window: 24 hours.
 
@@ -129,7 +129,7 @@ Evaluation is one pure function used by dispatch and by the simulator:
 
 `evaluate(policy, request, snapshot, cursors, seed) -> Decision`
 
-- It filters first: account state, tenant access, sender identity (the envelope sender and every author), transport capability (raw MIME, size, recipients), policy, breaker, permits, quota. Each exclusion carries a stable reason code.
+- It filters first: account state, tenant access, sender identity (the envelope sender and every author), transport capability (raw MIME, size, recipients, hidden recipients, attachments), policy, breaker, permits, quota. Each exclusion carries a stable reason code.
 - It then scores the remaining accounts by strategy. Ties break by priority, then lowest recent use, then ID.
 - An account of a workspace serves that workspace. One of the instance serves everybody or the workspaces in `account_access`, and each of its senders only the workspaces it names. `may_send_as` in the domain crate alone decides about senders. The reason for another workspace's sender is that of a sender that does not exist.
 - The transaction that begins an attempt compares the version of the account. Every change of access, senders or settings raises it, so a decision from before the change is not used.
@@ -158,7 +158,10 @@ Fallback applies only to `pre_submission_failure`, `transient_rejection`, `throt
 - A new limit starts to count when it is created. A lower cap takes effect at once and leaves nothing when more is used. With another period, use that the new window would not cover moves into its current bucket, so a change never gives capacity back. A deleted limit stops counting and stays in the database for its history.
 - An adjustment adds to or takes from what is used, with a reason, and never takes more than was used.
 - Whoever sees a limit only because it also counts their mail, such as that of a workspace for a member of one project, sees the cap, what is left and the next reset. Who used it, its history and its adjustments stay hidden.
-- Readings from the vendor may lower the remaining quota immediately. Raising it takes an audited adjustment.
+- What others use at the vendor is counted apart from our own use, as `elsewhere` of a bucket. What is left is the cap minus our use, our reservations, and the larger of `elsewhere` and the part of the cap that is kept free for others. So a correction never touches our count or a reservation, and never more is free than either side says.
+- A person who states the vendor's count, and an answer to a question the gateway asks, replace `elsewhere`, up or down. A person's statement is audited, and both are in the adjustments of the limit. What comes in the headers of an answer to a message only adds to it, because such answers overtake each other. A figure counts only for a limit whose period fits it.
+- One gateway asks for one account about every 15 minutes, less often after failures, and once a day after a refusal; an edit of the account or the limit asks at once. A failed question changes no count. Where asking needs more permission than sending, somebody has to turn it on.
+- A budget is a limit that counts money: the price of the account for each recipient or message, whichever the provider charges, in a calendar month. Every attempt reserves it like any quota, so it is exact without the metrics database. It stops only the message classes that are named in it, none by default, with the reason `budget_reached`. All other mail goes on and is counted. Stopped mail waits until there is money or it expires. Accounts without a price in its currency count nothing and are listed. After a restore, a budget does not know what was spent since the backup.
 
 ## 9. Identity and permissions
 
@@ -178,6 +181,7 @@ Scopes nest: instance > workspace > project > environment > resource. A grant is
 | `member.manage`, `role.manage` | yes | yes, not above own role | no | no | no |
 | `alert.manage`, `incident.acknowledge` | yes | yes | acknowledge | no | no |
 | `audit.read`, `export.create` | yes | yes | no | no | no |
+| `personal_data.manage` (find, export and erase what is stored about one person) | yes | yes | no | no | no |
 | `settings.manage`, `storage.manage`, `backup.manage`, `key.manage` | yes | no | no | no | no |
 
 `grant` means the role does not include it, but someone who holds it can add it: nobody can assign a permission they lack. Custom roles are sets of these permissions. Suppressions have no permission of their own: `message.read` lists them, with masked addresses, and `queue.control` changes them. A pause of a class in every project needs `queue.control` on the instance. `class.high_priority` covers the classes `otp`, `authentication` and `reset`; a credential's allowed classes are checked against its creator's permission.
@@ -194,9 +198,9 @@ First run: `mailculvert setup-code`, run inside the container, creates a single-
 
 **Challenges** (passkey, sign-in at a provider, TOTP on trial) are sealed with a derived key and carried by the client. Using one writes its ID into `used_challenges`, so it works once on every instance.
 
-**Identity providers.** OpenID Connect with authorization code, PKCE, state and nonce, and only asymmetric signatures. Each provider has its own return address, and `iss` (RFC 9207) is compared when it is sent or announced, so an answer of one provider never reaches another. A link consists of issuer and subject; an address never links. Grants from group rules hold until the session ends, at most 12 hours, are replaced with every sign-in there, and can hold only what the administrator who saved the rules may give.
+**Identity providers.** OpenID Connect with authorization code, PKCE, state and nonce, and only asymmetric signatures. Each provider has its own return address, and `iss` (RFC 9207) is compared when it is sent or announced, so an answer of one provider never reaches another. A link consists of issuer and subject; an address never links. Grants from group rules hold until the session ends, 12 hours by default and never more than 24, are replaced with every sign-in there, and can hold only what the administrator who saved the rules may give.
 
-**Service accounts** sign in to the management API with a token that expires. With a builtin role they hold everything of that role except `member.manage`, `role.manage` and `settings.manage`; only a custom role that names them gives those. Nothing asks a service account for a verification, because it has nothing else to show.
+**Service accounts** sign in to the management API with a token that expires. With a builtin role they hold everything of that role except `member.manage`, `role.manage`, `settings.manage` and `personal_data.manage`; only a custom role that names them gives those. Nothing asks a service account for a verification, because it has nothing else to show.
 
 **Recovery.** `mailculvert recover-admin <email>`, run on the host, prints a single-use code for 15 minutes to that terminal only. It names an existing super administrator, or creates one when none is left. It ends that user's sessions at once. Using it sets a new password, removes second factors and links, and turns password sign-in on. There is no request that creates such a code. Both steps are in the audit trail.
 
@@ -209,16 +213,16 @@ One domain enum carries: stable code, retryable flag, safe message, HTTP status,
 | Store | Default | Contents | Consistency |
 |---|---|---|---|
 | critical | `/data/mailculvert.db` | configuration, identity, quota, queue, messages, audit, outbox | one transaction boundary |
-| metrics | `/data/metrics.db` | time buckets, quantile sketches | fed from the outbox, replaceable without touching critical |
-| logs | rotated JSON files in `/data/logs` | operational logs: a new file after 10 MiB or a day, ten older ones, 14 days at most. The latest 5000 events are also in memory for the dashboard | best effort, drops are counted |
+| metrics | `/data/metrics.db` | time buckets, quantile sketches | fed from the outbox (topic `metrics`), replaceable without touching critical |
+| logs | rotated JSON files in `/data/logs` | operational logs: a new file after 10 MiB or a day, kept for `log_days`, 375 files at most. The latest 5000 events are also in memory for the dashboard | best effort, drops are counted |
 | payloads | `/data/spool` or the critical store | encrypted bodies | section 4 |
 | keys | `/keys` (separate volume) | master key versions | created only when the critical store holds no encrypted data |
 
-Recipients, envelope senders, subjects, bodies and secrets are encrypted in the critical store. Three columns hold operator configuration and stay readable: `users.email`, `account_senders.pattern` and `credentials.allowed_senders`. Recipient and sender domains are also readable, because routing and reports group by them. Protect the data volume and its backups accordingly.
+Recipients, envelope senders, subjects, bodies and secrets are encrypted in the critical store. Columns with the configuration of operators stay readable: `users.email`, `invitations.email`, `account_senders.pattern`, `credentials.allowed_senders` and `sources.senders`. Recipient and sender domains are also readable, because routing and reports group by them. Protect the data volume and its backups accordingly.
 
 Retiring a key version keeps only its audit subkey (ADR 0008).
 
-If encrypted data exists and its key is missing, the process refuses to start and names the missing key version. Audit entries form a hash chain with a keyed MAC per entry, written in the same transaction as the change they describe.
+If encrypted data exists and its key is missing, the process refuses to start and names the missing key version. Audit entries form a hash chain with a keyed MAC per entry, written in the same transaction as the change they describe. Retention removes entries only from the beginning of the chain. `audit_start` names the last one that is gone, with its MAC, under a seal of its own, so the check goes on from there and says up to when entries were removed. Whoever removes entries by hand cannot make that seal.
 
 More than one instance requires PostgreSQL or MySQL and `payload_backend = database`. An instance that finds another live instance on SQLite refuses to start.
 
@@ -226,11 +230,20 @@ The active database is recorded in the databases themselves (`docs/storage.md`).
 
 Tables to copy and to back up come from the migrations, not from a list. A backup is one encrypted, authenticated file without the master keys (`docs/backup.md`). Everything that was not finished is paused after a restore.
 
+**Outcomes.** An application can be told what became of its mail (`docs/api-contract.md`, section Outcomes). The event is a row in the outbox, written in the transaction that changes the recipient, under the ID of the target as its topic. So none is lost and none is about a change that did not happen. Without a target nothing is written.
+
+- There is no second queue. The outbox keeps the events, the target keeps the lease and the time of the next call, and mail goes through the queue like any message.
+- One gateway serves a target at a time, with a lease of 60 seconds that every write repeats. A gateway that dies after a call and before the confirmation causes the same call again, with the same ID.
+- No backscatter: the destination is only ever what a member of the project set up, and an address must be confirmed. Nothing goes to an envelope sender, and no DSN is made.
+- Mail of the gateway itself (alerts, codes, reports) causes no events, so no report is about a report.
+- The row holds identifiers and codes. The address is read when the event is sent, so an erasure reaches it, and it is shown in full only if whoever set the target up may read it at that moment.
+
 ## 12. Network surface
 
 | Listener | Container port | Compose default |
 |---|---|---|
-| Dashboard, management API (`/api/v1`), REST submission (`/v1`), provider events (`/webhooks`), health | 8080 | `127.0.0.1:8080` |
+| Dashboard, management API (`/api/v1`), REST submission (`/v1`), provider events (`/webhooks`), health, certificate checks | 8080 | `127.0.0.1:8080` |
+| The same over HTTPS, when `https_listen` is set | such as 8443 | off |
 | SMTP submission with STARTTLS | 2525 | `127.0.0.1:2525` |
 | SMTP submission with implicit TLS | 4650 | `127.0.0.1:4650` |
 
@@ -242,13 +255,13 @@ The HTTP listener keeps places apart so that a stranger cannot take those of oth
 | Public requests, such as a sign-in | 128 | 32 for a client network |
 | Calls to webhook sources and of providers | 128 | 32 for a source or provider account |
 | Memory for the bodies of these calls | two of the largest | one of the largest for a source or account |
-| Connections | 1024 | 640 for a client network |
+| Connections of each HTTP listener | 1024 | 640 for a client network |
 
 A request takes one of the 288 only after its credential was checked, and that happens before its body is read. A webhook source and the secret path of a provider are looked up before the body too. A body that has to be read before its sender has proved anything must arrive within 10 seconds, plus one second for each MiB that has arrived.
 
 When a share is full, a newcomer takes the place of the request whose body has been arriving longest, or of the connection that was last used longest ago. When a total is full, whoever has the most loses a place. A request whose body has arrived keeps its place, and so does a connection that works for somebody who has proved who they are. So clients that share one address do not lock each other out, not even when one of them takes every place. Memory is different: a source that has used its own share gets 503 until some is free. When others have used it all, one of them loses a body that is still arriving, so that two sources cannot keep a third out.
 
-Callers with a valid credential are never pushed out by their own requests. One alone can have 256 places. When all are taken, a caller who has fewer than another one gets a place from whoever has the most: at once if a body there is still arriving, or else the next one that is given back. For that it waits up to 5 seconds, and those who have more cannot take the place first. So with two callers, each gets half. A message that is being stored or delivered is never interrupted for this.
+Callers with a valid credential are never pushed out by their own requests. One alone can have 256 places. When all are taken, a caller who has fewer than another one gets a place from whoever has the most: at once if a body there is still arriving, or else the next one that is given back. For that it waits up to 5 seconds, and those who have more cannot take the place first. So with two callers, each gets half. The shares are for one API key, not for a tenant: a tenant with many keys gets many shares. Give keys only to applications that need one, and limit a tenant by its quotas. A message that is being stored or delivered is never interrupted for this.
 
 A connection ends after 60 seconds without a new request, also when it answers HTTP/2 pings, and after 10 seconds when the first request does not come. When no connection is left, 16 more are accepted for up to 5 seconds each. They answer only `/healthz` and `/readyz`.
 
@@ -259,9 +272,25 @@ A reverse proxy in front of the HTTP listener should be set up like this:
 - Let it read the whole request body before it passes the request on, and accept bodies as large as the largest message. Slow clients then hold no place in the gateway.
 - Let it pass `/api/v1/events` on without buffering the response. The stream sends something every 15 seconds, so a read timeout of a minute is enough.
 
-AUTH is offered only inside TLS. A self-signed certificate is generated on first start and can be replaced or managed through ACME.
+AUTH is offered only inside TLS. A self-signed certificate is generated on first start. The operator can replace it with files, or let an authority issue one over ACME (RFC 8555). All TLS listeners use the same certificate, and a new one is used from the next handshake on; sessions keep the one they began with.
+
+**Managed certificates.** The names, the authority and the acceptance of its terms are start-up settings, because the certificate is needed before the listeners open. The authority checks a name with HTTP-01: it asks for `/.well-known/acme-challenge/<token>` on port 80 of the name, which must lead to the HTTP listener. There is no DNS-01, so no wildcard names, and no TLS-ALPN-01. Whoever needs those uses files.
+
+- Everything shared is in the critical database, encrypted: the account at the authority, an order under way with its private key, the answers to its checks, and the certificate with its key. So any gateway can answer the authority, an interrupted order goes on after a restart, and all gateways use a new certificate within seconds.
+- One gateway orders at a time. When it dies, another one continues within about a minute. With different settings, the gateway that started last decides.
+- The renewal is due at two thirds of the lifetime, up to a thirtieth earlier by chance, or in the window that the authority suggests (RFC 9773). The old certificate stays in use until the new one is stored.
+- After a failure the next attempt waits 5 minutes, then twice as long each time, up to 6 hours, and never less than the `Retry-After` of the authority. Changed settings are tried at once.
+- Calls to the authority go through the egress policy. `acme_allow_internal` allows exactly the host and port of the directory.
+
+With `https_redirect`, the plain HTTP listener sends page loads to `public_url` and refuses everything else, because a password or key that arrives there was sent in the clear. Health checks and the checks of the authority still work, and so do requests that a trusted proxy marks as HTTPS.
 
 The SMTP server advertises `SIZE`, `PIPELINING`, `8BITMIME`, `ENHANCEDSTATUSCODES`, `STARTTLS` and `AUTH PLAIN LOGIN`. It does not offer `DSN`, `CHUNKING` or `SMTPUTF8`: DSN requires all of RFC 3461, CHUNKING adds a second body framing to defend, and addresses are ASCII only (internationalized domains must arrive in `xn--` form). Only CRLF ends a line; bare CR or LF is rejected. Bytes buffered before the STARTTLS handshake are discarded. A message with 8-bit content goes only to accounts that support it and is never converted.
+
+**Hidden recipients.** A recipient whom neither `To` nor `Cc` names must stay unknown to all others. An account says in its manifest what it can do: take them as they are, take each one alone, or not at all. For the second kind, an attempt has either only named recipients and at most those hidden ones that go with them, or one hidden recipient alone. An account of the third kind is not eligible, with `needs_hidden_recipients`. The adapter checks it again before it sends.
+
+**Attachments** of structured messages are stored as they came, each encrypted with the body, and become `multipart/mixed` and `multipart/related` only when they are sent. For providers with JSON fields, the files are written into the request as it is built, so one attempt holds them in memory once. What a provider refuses by name, extension or place in the text is in its manifest, so such an account is not eligible, with `needs_attachments`.
+
+**Fields for the gateway.** `X-Mailculvert-Class` and `X-Mailculvert-Expires` are the only ones. `HeaderScanner` reads them, and they are cut out while the body streams into storage. The fingerprint of an idempotency key covers the message as the client sent it.
 
 Header fields that control a provider's behavior (`X-SMTPAPI`, `X-SES-*`, `X-Mailgun-*`, `X-PM-*`, `X-MJ-*` and the like) are refused at submission. On a shared account they would let one tenant change another tenant's sending.
 
@@ -272,6 +301,8 @@ Every accepted message gets one `Received` header (RFC 5321 section 4.4). It lea
 `HeaderScanner` reads these fields once for every input, and its result is the only way to submit raw MIME. The authors are kept in the encrypted envelope, so a replay, the account selection and the recheck before each attempt use the same list.
 
 Mail programs disagree about unusual fields, and an address that only some of them see must not pass. What leaves a doubt is therefore refused with `message_malformed`: a second `From` or `Sender` field, an address without a domain, any group, comments or spaces inside an address, quoted local parts with special characters, encoded words that are nested or in an unknown character set, control characters, and characters that turn the direction of writing.
+
+`Reply-To` and the `Resent-*` fields are not checked. They say where an answer goes or who passed a message on, and applications rightly name addresses there that they cannot send as. Mail programs do not show them as the author.
 
 An SMTP client has 60 seconds from the connection to a successful sign-in, whatever it sends in between.
 
@@ -287,3 +318,18 @@ An outgoing HTTP request is `unknown` after a failure as soon as hyper began to 
 4. Edges: providers, webhooks, connectors, PostgreSQL and MySQL, storage copy, alerts.
 5. Operations: metrics, analytics, audit, identity extensions, backup, full dashboard.
 6. Proof: fault injection, security tests, measurements, release workflow, acceptance evidence.
+
+## 14. Settings, retention and personal data
+
+**Settings.** What changes while the gateway runs is one document in the critical store, with a version for each change. Version 0 stands for the defaults. A change names single values, is checked as a whole together with everything else, and is based on a version. Going back copies an old version into a new one.
+
+- Each gateway asks for the version every two seconds and gives the new values to those who use them. An SMTP session keeps the limits that it began with, and an attempt its timeouts.
+- Whoever deletes by age reads the retention from the database in that moment, not from memory. So a gateway that has not noticed a change yet deletes nothing that is to be kept for longer now.
+- What must be known before the database is open, and what belongs to one machine, stays in the configuration: addresses, ports, directories, database URLs, keys and the log level. The API shows it with its source, and what it takes to change it. It never shows a secret or a database URL.
+- `workers` and `disk_reserve_mb` can be set in both places. The start-up key goes before the stored value for this gateway only, and the API says so. That gets a machine going again on which the stored value does not work.
+
+**Retention.** Old messages go in transactions of at most 50 messages and 500 recipients, because SQLite has one writer and mail must not wait for it. A message is old when it has ended `history_days` ago. One that waits, is held or is paused has not ended. A message stays while an idempotency record names it, since a repeated request gets its answer from there, and its body stays while another message uses it. A removal and a replay lock the same body, so one of them sees what the other did. The preview of a change counts with the conditions that the removal uses.
+
+**Erasure.** `personal_data.rs` in the store replaces the address by a placeholder at `erased.invalid`, encrypted like any other, so that whoever reads the history needs to know nothing about erasures. It works message by message and keeps no order: a stored one would have to name the person. Interrupted, it is asked for again. `message_authors` holds the hashes of sender and authors, because an envelope cannot be searched. SQLite runs with `secure_delete`, and the write-ahead log is emptied afterwards.
+
+**The configuration as a file.** It holds settings, accounts without secrets, routing policies and limits, and a table that says what each identifier in them is called. An import finds workspaces, projects, credentials and accounts by name, and is one transaction. Its preview does the same and rolls back, so it finds what the import would find. An account that exists stays as it is; a new one is a draft until somebody gives it its secrets. Left out: sources, alerts, credentials, members, suppressions, budgets, quota groups, who may use a shared account, and bindings of policies to projects, which decide where mail goes and are made on purpose.

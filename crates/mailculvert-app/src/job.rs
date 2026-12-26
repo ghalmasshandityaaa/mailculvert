@@ -16,13 +16,14 @@ use bytes::Bytes;
 use mailculvert_domain::{
     error::ErrorCode,
     id::{AccountId, AttemptId, PolicyId, PoolId, RecipientId},
-    quota::{Load, Refused},
+    quota::{Figure, Limit, Load, Refused},
     retry::{
         AttemptReport, BreakerSignal, NextStep, RejectionLevel, RetryPolicy, StopReason, next_step,
     },
     routing::{
-        AttemptLimits, Decision, ExclusionReason, Feature, Member, PastAttempt, Policy,
-        PolicyDraft, Pool, Request, Route, Sampling, Strategy, Target,
+        AttachedFile, AttemptLimits, Decision, ExclusionReason, Feature, HiddenRecipients,
+        LimitUsage, Member, PastAttempt, Policy, PolicyDraft, Pool, Request, Route, Sampling,
+        Strategy, Target,
     },
     rules::{Action, Name},
     state::{
@@ -36,6 +37,7 @@ use tokio::{sync::watch, time::Instant};
 
 use crate::{
     dispatch::{Delivery, Dispatcher, RecipientResult, Stop, Verdict},
+    header,
     operate::SimulationError,
     ports::{
         AccountRecord, BoxFuture, ClaimedJob, Clock, CommitPoint, DispatchStore, JobOrder, Lease,
@@ -56,9 +58,6 @@ const WAIT_KNOWN: Duration = Duration::from_secs(1);
 const WAIT_BLIND: Duration = Duration::from_secs(60);
 /// Edits of an account between decision and reservation. More than this in a row is not an edit.
 const MAX_ACCOUNT_CHANGES: u32 = 3;
-/// A transport has its own timeouts, of which the longest is 10 minutes for one reply. This bounds
-/// their sum, because the lease of an attempt that never ends would be renewed for ever.
-const ATTEMPT_LIMIT: Duration = Duration::from_secs(3600);
 /// An attempt that a synchronous deadline cuts off after this long counts as a failure of the account.
 const SLOW_ATTEMPT: Duration = Duration::from_secs(10);
 /// Never due: only an event, a lookup or an operator ends the hold.
@@ -74,6 +73,8 @@ pub(crate) struct Run<'a, S, P, A> {
     overrides: Overrides,
     account_changes: u32,
     eight_bit: Option<bool>,
+    /// Whom the header of a raw message names, once it was needed.
+    named: Option<Vec<EmailAddress>>,
     /// The MIME form of a structured message, once it was needed.
     rendering: Option<Rendering>,
     /// Set in synchronous mode.
@@ -127,6 +128,7 @@ impl<'a, S: DispatchStore, P: PayloadStore, A: Providers> Run<'a, S, P, A> {
             overrides: Overrides::default(),
             account_changes: 0,
             eight_bit: None,
+            named: None,
             rendering: None,
             deadline,
             replies: vec![None; job.recipients.len()],
@@ -301,6 +303,7 @@ impl<'a, S: DispatchStore, P: PayloadStore, A: Providers> Run<'a, S, P, A> {
                 load: Load {
                     recipients: u32::try_from(ids.len()).unwrap_or(u32::MAX),
                     bytes: request.size,
+                    price: account.cost,
                 },
                 charging: manifest.charging,
                 reports_delivery: manifest.reports_delivery && account.takes_events,
@@ -330,12 +333,13 @@ impl<'a, S: DispatchStore, P: PayloadStore, A: Providers> Run<'a, S, P, A> {
         let key = manifest
             .idempotency
             .map(|_| idempotency_key(&self.job, &ids));
-        let (report, mut phase) = self
+        let (mut report, mut phase) = self
             .send(&*transport, manifest, attempt, &batch, key.as_deref())
             .await?;
         let cut_short = report.is_none();
         let level = report.as_ref().map_or(RejectionLevel::Account, |r| r.level);
         let retry_after = report.as_ref().and_then(|r| r.retry_after);
+        let figures = report.as_mut().map(|r| std::mem::take(&mut r.figures));
         let (upstream_id, reply, results) = match report {
             Some(report) => (report.upstream_id, report.reply, report.recipients),
             None => (None, None, Vec::new()),
@@ -386,6 +390,7 @@ impl<'a, S: DispatchStore, P: PayloadStore, A: Providers> Run<'a, S, P, A> {
         let refused = Refused {
             rejected: count(is_final_refusal),
             failed: count(RecipientOutcome::is_retryable),
+            of: u32::try_from(outcomes.len()).unwrap_or(u32::MAX),
         };
         let quota = reserved.iter().map(|(limit, amount)| {
             let settlement = limit.settle(*amount, outcome, refused, manifest.charging);
@@ -422,6 +427,8 @@ impl<'a, S: DispatchStore, P: PayloadStore, A: Providers> Run<'a, S, P, A> {
             %outcome,
             recipients = batch.len(),
         );
+        self.note(account, &figures.unwrap_or_default(), &reserved, started_at)
+            .await;
         for ((i, state), (outcome, reply)) in batch.iter().zip(states).zip(results) {
             self.job.recipients[*i].state = state;
             self.replies[*i] = reply;
@@ -533,7 +540,10 @@ impl<'a, S: DispatchStore, P: PayloadStore, A: Providers> Run<'a, S, P, A> {
         };
         let mut late = seen.clone();
         let out_of_time = async {
-            let limit = Instant::now() + ATTEMPT_LIMIT;
+            // A transport has its own timeouts, of which the longest is 10 minutes for one reply. This bounds
+            // their sum, because the lease of an attempt that never ends would be renewed for ever.
+            let most = self.dispatcher.settings().delivery.attempt_timeout_seconds;
+            let limit = Instant::now() + Duration::from_secs(most.into());
             tokio::time::sleep_until(self.deadline.unwrap_or(limit)).await;
             // While the phase is being written nobody can say what is stored. Wait for it.
             let _ = late.wait_for(|phase| *phase != Phase::Marking).await;
@@ -598,6 +608,13 @@ impl<'a, S: DispatchStore, P: PayloadStore, A: Providers> Run<'a, S, P, A> {
         if let Origin::Test { account, .. } = parts.origin {
             inputs.policy = Some(test_policy(account)?);
             inputs.cursors.clear();
+        }
+        if let Some(policy) = &mut inputs.policy {
+            let defaults = self.dispatcher.settings().delivery;
+            policy.fill_limits(
+                defaults.default_max_attempts,
+                defaults.default_max_elapsed_seconds,
+            );
         }
         Ok(inputs)
     }
@@ -669,6 +686,43 @@ impl<'a, S: DispatchStore, P: PayloadStore, A: Providers> Run<'a, S, P, A> {
                 .any(|i| check.suppressed.contains(&self.job.recipients[*i].id))
     }
 
+    /// The provider said how much it counts. That matters only when it is more than we know of, because others
+    /// send through the same account.
+    async fn note(
+        &self,
+        account: &AccountRecord,
+        figures: &[Figure],
+        reserved: &[(Limit, u64)],
+        read_at: Timestamp,
+    ) {
+        let is_news = |known: &LimitUsage| {
+            let own = reserved.iter().find(|(l, _)| l.id() == known.limit.id());
+            let usage = known.usage;
+            let counted = usage.consumed + usage.reserved + usage.elsewhere;
+            let counted = counted.saturating_add(own.map_or(0, |(_, amount)| *amount));
+            let reported = figures.iter().filter_map(|figure| {
+                let reported = known.limit.reported(figure, read_at);
+                reported.ok().flatten()
+            });
+            reported.max().is_some_and(|reported| reported > counted)
+        };
+        let dispatcher = self.dispatcher;
+        if figures.is_empty()
+            || !account.limits.iter().any(is_news)
+            || !dispatcher.runtime.may_note(account.id, read_at)
+        {
+            return;
+        }
+        let now = dispatcher.clock.now();
+        let noted = dispatcher
+            .store
+            .note_usage(account.id, figures, read_at, now);
+        if let Err(error) = noted.await {
+            // The next answer says it again.
+            tracing::info!(event = "usage.not_noted", account = %account.id, %error);
+        }
+    }
+
     /// Nothing is eligible. Waiting does not count as an attempt.
     async fn wait(
         &mut self,
@@ -678,11 +732,11 @@ impl<'a, S: DispatchStore, P: PayloadStore, A: Providers> Run<'a, S, P, A> {
         now: Timestamp,
     ) -> Result<Next, Stop> {
         let exclusions = decision.map_or(&[][..], |decision| &decision.exclusions);
+        let has = |reason| exclusions.iter().any(|e| e.reasons.contains(&reason));
         if self.deadline.is_some() {
-            let has = |reason| exclusions.iter().any(|e| e.reasons.contains(&reason));
             let code = if has(ExclusionReason::NoWorkerPermit) {
                 ErrorCode::CapacityExhausted
-            } else if has(ExclusionReason::QuotaExhausted) {
+            } else if has(ExclusionReason::QuotaExhausted) || has(ExclusionReason::BudgetReached) {
                 ErrorCode::QuotaExhausted
             } else {
                 ErrorCode::NoEligibleRoute
@@ -702,15 +756,26 @@ impl<'a, S: DispatchStore, P: PayloadStore, A: Providers> Run<'a, S, P, A> {
             WAIT_BLIND
         };
         let states = self.states();
+        let retry = retry_policy(policy, spread, spread)?;
+        let first_attempt_at = self.job.first_attempt_at.unwrap_or(now);
+        let expires_at = self.job.submission.expires_at();
+        let mut retry_after = known.map(|at| at.since(now));
+        if has(ExclusionReason::BudgetReached) {
+            // Somebody may allow more money before the month ends, so the mail lives as long as it can.
+            let left = retry.end(first_attempt_at, expires_at).since(now);
+            let left = left.saturating_sub(2 * WAIT_KNOWN);
+            retry_after =
+                retry_after.map(|wait| if left.is_zero() { wait } else { wait.min(left) });
+        }
         let step = next_step(
-            &retry_policy(policy, spread, spread)?,
+            &retry,
             &AttemptReport {
                 outcomes: &[],
                 recipients: &states,
                 failed_attempts: self.job.failed_attempts,
-                first_attempt_at: self.job.first_attempt_at.unwrap_or(now),
-                expires_at: self.job.submission.expires_at(),
-                retry_after: known.map(|at| at.since(now)),
+                first_attempt_at,
+                expires_at,
+                retry_after,
                 idempotency,
                 now,
                 random: u64::from_ne_bytes(self.dispatcher.random()),
@@ -854,6 +919,14 @@ impl<'a, S: DispatchStore, P: PayloadStore, A: Providers> Run<'a, S, P, A> {
     ) -> Result<Request, StoreError> {
         self.body.fault.store(FAULT_NONE, Ordering::Relaxed);
         let mut needs = BTreeSet::new();
+        let some_account = |is_so: fn(&Manifest) -> bool| {
+            let runtime = &self.dispatcher.runtime;
+            let mut manifests = inputs.accounts.iter().filter_map(|a| runtime.manifest(a));
+            manifests.any(is_so)
+        };
+        // Reading the body costs time, so only ask when the answer can change the route.
+        let asks_eight_bit = some_account(|m| !m.features.contains(&Feature::EightBitMime));
+        let asks_named = some_account(|m| m.hidden != HiddenRecipients::Taken);
         let size = if let Some(size) = self.rendered_size().await? {
             // Every account can take it, and its MIME form has only 7-bit lines. The size is exact
             // for MIME, and more than the same text needs as JSON fields. It does not depend on
@@ -861,13 +934,11 @@ impl<'a, S: DispatchStore, P: PayloadStore, A: Providers> Run<'a, S, P, A> {
             size
         } else {
             needs.insert(Feature::RawMime);
-            // Reading the body costs time, so only ask when the answer can change the route.
-            let matters = inputs.accounts.iter().any(|account| {
-                let manifest = self.dispatcher.runtime.manifest(account);
-                manifest.is_some_and(|m| !m.features.contains(&Feature::EightBitMime))
-            });
-            if matters && self.has_eight_bit().await? {
+            if asks_eight_bit && self.has_eight_bit().await? {
                 needs.insert(Feature::EightBitMime);
+            }
+            if asks_named && self.named.is_none() {
+                self.named = Some(header::named(&self.body).await?);
             }
             self.job.payload.plain_size
         };
@@ -887,6 +958,26 @@ impl<'a, S: DispatchStore, P: PayloadStore, A: Providers> Run<'a, S, P, A> {
             message_recipients: u32::try_from(self.job.recipients.len()).unwrap_or(u32::MAX),
             size,
             needs,
+            named: match &parts.content {
+                Content::RawMime(_) => self.named.clone().unwrap_or_default(),
+                Content::Structured(content) => {
+                    let named = content.to.iter().chain(&content.cc);
+                    named.map(|mailbox| mailbox.address.clone()).collect()
+                }
+            },
+            files: match &parts.content {
+                Content::RawMime(_) => Vec::new(),
+                Content::Structured(content) => content
+                    .attachments
+                    .as_slice()
+                    .iter()
+                    .map(|file| AttachedFile {
+                        name: file.name.clone(),
+                        is_shown: file.content_id.is_some(),
+                        is_empty: file.body.size == 0,
+                    })
+                    .collect(),
+            },
             attempts: if replay {
                 Vec::new()
             } else {
@@ -1026,8 +1117,8 @@ fn test_policy(account: AccountId) -> Result<Policy, Stop> {
             fallback: Vec::new(),
         }],
         limits: AttemptLimits {
-            max_attempts: NonZeroU32::MIN.saturating_add(4),
-            max_elapsed_seconds: DAY_SECONDS,
+            max_attempts: Some(NonZeroU32::MIN.saturating_add(4)),
+            max_elapsed_seconds: Some(DAY_SECONDS),
             // There is no other account to prefer meanwhile; the retry delay is enough.
             cooldown_seconds: 0,
         },
@@ -1127,8 +1218,10 @@ fn retry_policy(
     // Without a policy only the expiry of the message ends the wait.
     let (attempts, elapsed) = policy.map_or((NonZeroU32::MAX, Duration::MAX), |policy| {
         let limits = policy.limits();
-        let elapsed = u64::from(limits.max_elapsed_seconds.get());
-        (limits.max_attempts, Duration::from_secs(elapsed))
+        let elapsed = limits.max_elapsed_seconds.map_or(Duration::MAX, |most| {
+            Duration::from_secs(u64::from(most.get()))
+        });
+        (limits.max_attempts.unwrap_or(NonZeroU32::MAX), elapsed)
     });
     RetryPolicy::new(attempts, elapsed, base, max)
         .map_err(|_| Stop::Bug("the retry delays are not valid"))

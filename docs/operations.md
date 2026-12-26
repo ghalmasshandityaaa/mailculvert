@@ -17,9 +17,57 @@ Both are volumes, so they outlive the container. `docker compose down` keeps the
 
 The compose files publish every port on this machine only. Before you change that:
 
-1. **Dashboard and REST:** put a reverse proxy with HTTPS in front of port 8080. Section 12 of [architecture.md](architecture.md) lists what to set in the proxy. Name the proxy in `trusted_proxies`, or all its clients count as one.
-2. Set `MAILCULVERT_PUBLIC_URL` to the address that people open, and `MAILCULVERT_PUBLIC_HOST` to the name that applications connect to for SMTP. After the name changes, existing passkeys stop working.
-3. **SMTP:** ports 2525 and 4650 speak TLS themselves, so a proxy is not needed. The generated certificate is self-signed. Name your own with `tls_certificate` and `tls_private_key`; the gateway reads the files again when they change.
+1. Set `MAILCULVERT_PUBLIC_URL` to the address that people open, and `MAILCULVERT_PUBLIC_HOST` to the name that applications connect to for SMTP. After the name changes, existing passkeys stop working.
+2. Get a certificate, in one of the ways below. SMTP uses it on ports 2525 and 4650, which speak TLS themselves and need no proxy.
+3. Publish the dashboard and REST only over HTTPS: with a reverse proxy, or with the gateway's own HTTPS.
+
+### A certificate from Let's Encrypt
+
+The gateway can order a certificate and renew it by itself. Port 80 of every name must lead to port 8080 of the gateway from the internet, because the authority checks there that the name is yours. A proxy in front has to pass on `/.well-known/acme-challenge/`.
+
+| Setting | Value |
+|---|---|
+| `MAILCULVERT_ACME_NAMES` | all names, separated by commas, such as `mail.example.com`. Include `MAILCULVERT_PUBLIC_HOST` |
+| `MAILCULVERT_ACME_CONTACT` | an email address, which the authority receives |
+| `MAILCULVERT_ACME_ACCEPT_TERMS` | `true`, once you have read the terms of service of the authority |
+
+For another authority, set `MAILCULVERT_ACME_DIRECTORY` to the address of its directory. A private one may also need `MAILCULVERT_ACME_ROOT`, a PEM file with its root certificate, and `MAILCULVERT_ACME_ALLOW_INTERNAL=true` if its address is internal. An authority that asks for an account of its own (external account binding) is not supported.
+
+Until the first certificate is there, clients see the self-signed one. `GET /api/v1/certificate` shows the state, the last error and the time of the next attempt, and `POST /api/v1/certificate/renew` tries again now. If you test your setup, use the directory of the staging environment of Let's Encrypt first: the real one limits how often you can fail.
+
+### Your own certificate
+
+Name the files with `tls_certificate` and `tls_private_key`. The gateway reads them again when they change. This is also the way for wildcard names, and for a gateway that the authority cannot reach. Without any setting the certificate is self-signed, and applications have to be told to trust it.
+
+### HTTPS with a reverse proxy
+
+Put the proxy in front of port 8080. Section 12 of [architecture.md](architecture.md) lists what to set in the proxy. Name the proxy in `trusted_proxies`, or all its clients count as one.
+
+### HTTPS without a proxy
+
+The gateway serves the dashboard and REST over HTTPS itself, with the same certificate as SMTP. In `compose.override.yaml`:
+
+```yaml
+services:
+  mailculvert:
+    ports:
+      - "80:8080"
+      - "443:8443"
+      - "2525:2525"
+      - "4650:4650"
+    environment:
+      MAILCULVERT_PUBLIC_URL: https://mail.example.com
+      MAILCULVERT_PUBLIC_HOST: mail.example.com
+      MAILCULVERT_HTTPS_LISTEN: 0.0.0.0:8443
+      MAILCULVERT_HTTPS_REDIRECT: "true"
+      MAILCULVERT_ACME_NAMES: mail.example.com
+      MAILCULVERT_ACME_CONTACT: you@example.com
+      MAILCULVERT_ACME_ACCEPT_TERMS: "true"
+```
+
+`HTTPS_REDIRECT` sends browsers from port 80 to HTTPS and refuses everything else there. Keep it on when you publish port 80: without it the dashboard also works unencrypted.
+
+An alert opens when the certificate in use ends in less than 14 days, whoever issued it. A managed one that lasts less than 42 days counts only when its renewal has failed.
 
 Every setting can be a key in a TOML file or a variable. `mailculvert serve --help` lists them.
 
@@ -62,6 +110,21 @@ Two things are counted by each gateway for itself: the circuit breakers and the 
 
 One gateway is simpler, and enough unless you need it to survive the loss of a machine.
 
+## Changing settings
+
+Retention, workers, timeouts, message size, SMTP sessions, dashboard sessions, the disk reserve and the time zone are changed in the dashboard. Every gateway follows within seconds, and nothing restarts. Each change is a version with its author and reason, and you can go back to any of them. Before saving, the preview says how many messages, bodies and entries the change deletes. **What was deleted does not come back when you go back to an older version.**
+
+Addresses, ports, directories, database URLs, certificates and the log level stay in the configuration file or in variables, and need a restart. The dashboard lists them with their source. With Docker, a changed port also needs a changed port mapping.
+
+`workers` and `disk_reserve_mb` can be set in both places. In the configuration they go before the dashboard, for this gateway only.
+
+### From staging to production
+
+1. Export the configuration in staging. The file has the settings, provider accounts without secrets, routing policies and limits.
+2. Create the workspaces, projects and credentials in production with the same names.
+3. Import the file there. The preview names everything that would be created or changed, and everything that is wrong. The import does all of it or nothing.
+4. Give the new accounts their secrets, test and enable them, and choose the policy of each project. Sources, alerts, members and suppressions are set up in each installation.
+
 ## What you can lose, and how long it takes
 
 | Event | Accepted mail lost | Back after |
@@ -85,8 +148,9 @@ Start with the overview in the dashboard. It lists known problems, open incident
 | "Outcome unknown" | The connection failed after the hand-over. Look for the message at the provider, then decide on the queue page |
 | Applications get 535 or 401 | The credential was revoked, has expired, or is limited to other networks |
 | Applications get 550 5.7.1 | The sender, or the address in `From`, is not among the allowed senders of the credential |
-| Applications get 503 or 4xx over SMTP | Free disk space (`disk_reserve_mb`), a running storage move, or a full queue. They should send again |
-| A certificate error over SMTP | The generated certificate is self-signed. Use your own |
+| Applications get 503 or 4xx over SMTP | Free disk space (the disk reserve in the settings), a running storage move, or a full queue. They should send again |
+| A certificate error over SMTP | The generated certificate is self-signed. Use a managed one or your own |
+| The managed certificate does not come | `GET /api/v1/certificate` says why. Mostly port 80 of the name does not lead to the gateway |
 | No bounces are shown | Set up the delivery reports of the account |
 | "Metrics unavailable" | The metrics database. Mail is not affected |
 | The gateway does not start | It prints one line with the reason and what to do. [storage.md](storage.md) explains those about the database |

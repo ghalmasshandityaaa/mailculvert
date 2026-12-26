@@ -13,10 +13,11 @@
 //! | `order_requested` | `order`, which the next attempt will find; `resume` withdraws a pause |
 //! | `unknown_resolved` | `resolution`: `accepted` or `resend` |
 //! | `replayed` | `replay`: the new message |
+//! | `personal_data_erased` | |
 //!
 //! A detail holds codes, numbers and identifiers. Text from a provider or a client never gets in.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashSet};
 
 use mailculvert_app::ports::Entropy;
 use mailculvert_domain::{
@@ -24,6 +25,7 @@ use mailculvert_domain::{
         AccountId, AttemptId, EventId, MessageId, OutboxId, RecipientId, ReservationId, SourceId,
         SuppressionId,
     },
+    outcome::OutcomeEvent,
     state::{JobState, RecipientState},
     submission::{MessageClass, TenantScope},
     time::Timestamp,
@@ -33,10 +35,13 @@ use serde_json::{Value, json};
 use crate::{
     dialect::{Arg, Row, Tx, args},
     error::Fault,
+    outcomes,
     recipients::Change,
 };
 
 pub(crate) const METRICS: &str = "metrics";
+/// The ingress of mail that the gateway writes itself.
+pub(crate) const ALERT: &str = "alert";
 
 /// New identifiers for one transaction. They sort in the order they were made: the 12 bits after the
 /// time hold a counter, as RFC 9562 section 6.2 allows, and 62 random bits follow.
@@ -125,6 +130,14 @@ pub(crate) struct Journal {
     message: MessageId,
     events: Vec<Event>,
     metrics: Vec<Metric>,
+    outcomes: Vec<Told>,
+}
+
+/// An [`OutcomeEvent`] for the targets of a project environment.
+struct Told {
+    tenant: TenantScope,
+    event: OutcomeEvent,
+    body: Value,
 }
 
 struct Metric {
@@ -147,6 +160,7 @@ impl Journal {
             message,
             events: Vec::new(),
             metrics: Vec::new(),
+            outcomes: Vec::new(),
         }
     }
 
@@ -212,6 +226,20 @@ impl Journal {
                 "smtp_code": codes.smtp, "enhanced_code": codes.enhanced,
             });
             self.push(Some(*id), change.attempt, "recipient_state", detail);
+            // Nobody is told about mail of the gateway itself, so no notice causes another one.
+            if let Some(event) = OutcomeEvent::of(change.to)
+                && subject.ingress != ALERT
+            {
+                let accepted = change.accepted.map(|accepted| accepted.at);
+                let accepted = accepted.filter(|_| change.to == RecipientState::ProviderAccepted);
+                let at = change.occurred_at.or(accepted).unwrap_or(now);
+                let body = outcomes::body(subject, *id, change, codes, at);
+                self.outcomes.push(Told {
+                    tenant: subject.tenant,
+                    event,
+                    body,
+                });
+            }
         }
         if moved > 0 {
             let accepted = change.accepted.filter(|_| change.to.is_accepted());
@@ -295,7 +323,7 @@ impl Journal {
             &events,
         )
         .await?;
-        let metrics: Vec<[Arg<'_>; 4]> = self
+        let mut rows: Vec<[Arg<'_>; 4]> = self
             .metrics
             .into_iter()
             .map(|mut metric| {
@@ -303,7 +331,15 @@ impl Journal {
                 args![ids.outbox(), METRICS, metric.body.to_string(), now]
             })
             .collect();
-        tx.insert("outbox (id, topic, body, created_at)", &metrics)
+        let tenants: HashSet<TenantScope> = self.outcomes.iter().map(|told| told.tenant).collect();
+        for tenant in tenants {
+            for (target, events) in outcomes::listeners(tx, tenant).await? {
+                let told = self.outcomes.iter();
+                let told = told.filter(|t| t.tenant == tenant && events.contains(&t.event));
+                rows.extend(told.map(|t| args![ids.outbox(), target, t.body.to_string(), now]));
+            }
+        }
+        tx.insert("outbox (id, topic, body, created_at)", &rows)
             .await
     }
 }

@@ -7,7 +7,7 @@ use mailculvert_domain::{
     error::ErrorCode,
     id::{CredentialId, MessageId, PolicyId},
     permission::Scope,
-    routing::{Decision, Feature, Policy, PolicyDocument, Request},
+    routing::{AttachedFile, Decision, Feature, Policy, PolicyDocument, Request},
     submission::{EmailAddress, EnvelopeSender, MessageClass, Recipients, TenantScope},
     time::Timestamp,
 };
@@ -66,6 +66,10 @@ pub struct Hypothetical {
     /// The address in the `From` field, if it is another one than the sender.
     pub from: Option<String>,
     pub recipients: Vec<String>,
+    /// More recipients, whom the header does not name.
+    pub hidden: Vec<String>,
+    /// Names of attached files.
+    pub attachments: Vec<String>,
     pub class: MessageClass,
     pub size: u64,
     pub credential: Option<CredentialId>,
@@ -199,13 +203,38 @@ fn request(tenant: TenantScope, message: Hypothetical) -> Result<Request, Refusa
         (None, None) => None,
     };
     let mut recipients: Vec<EmailAddress> = Vec::with_capacity(message.recipients.len());
-    for (i, text) in message.recipients.iter().enumerate() {
-        match text.parse() {
-            Ok(address) => recipients.push(address),
-            Err(_) => invalid(format!("recipients[{i}]")),
+    for (list, texts) in [
+        ("recipients", &message.recipients),
+        ("hidden", &message.hidden),
+    ] {
+        for (i, text) in texts.iter().enumerate() {
+            match text.parse() {
+                Ok(address) => recipients.push(address),
+                Err(_) => invalid(format!("{list}[{i}]")),
+            }
         }
     }
-    if message.recipients.is_empty() || message.recipients.len() > MAX_RECIPIENTS {
+    let named = recipients[..recipients.len().min(message.recipients.len())].to_vec();
+    let mut files = Vec::with_capacity(message.attachments.len());
+    for (i, name) in message.attachments.iter().enumerate() {
+        match name.parse() {
+            Ok(name) => files.push(AttachedFile {
+                name,
+                is_shown: false,
+                is_empty: false,
+            }),
+            Err(_) => {
+                let text = "This is not a valid file name.";
+                errors.push(FieldError::new(
+                    format!("attachments[{i}]"),
+                    "invalid",
+                    text,
+                ));
+            }
+        }
+    }
+    let count = message.recipients.len() + message.hidden.len();
+    if !(1..=MAX_RECIPIENTS).contains(&count) {
         let text = "Give 1 to 1000 recipients.";
         errors.push(FieldError::new("recipients", "invalid", text));
     }
@@ -230,6 +259,8 @@ fn request(tenant: TenantScope, message: Hypothetical) -> Result<Request, Refusa
         recipients,
         size: message.size,
         needs: needs.map(|(_, feature)| feature).collect::<BTreeSet<_>>(),
+        named,
+        files,
         attempts: Vec::new(),
     })
 }

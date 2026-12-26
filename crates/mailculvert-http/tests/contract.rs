@@ -255,6 +255,8 @@ fn responses_fit_the_types_of_the_dashboard() {
         ("post", "/api/v1/routing/simulate", "Web.Simulation"),
         ("get", "/api/v1/limits", "Web.Page<Web.QuotaLimit>"),
         ("put", "/api/v1/limits/{id}", "Web.QuotaLimit"),
+        ("post", "/api/v1/limits/{id}/readings", "Web.QuotaLimit"),
+        ("get", "/api/v1/budgets", "Web.Page<Web.Budget>"),
         (
             "get",
             "/api/v1/limits/{id}/adjustments",
@@ -270,6 +272,21 @@ fn responses_fit_the_types_of_the_dashboard() {
             "post",
             "/api/v1/suppressions/import",
             "Web.SuppressionImport",
+        ),
+        (
+            "get",
+            "/api/v1/outcome-targets",
+            "Web.Page<Web.OutcomeTarget>",
+        ),
+        (
+            "put",
+            "/api/v1/outcome-targets/{id}",
+            "Web.ChangedOutcomeTarget",
+        ),
+        (
+            "post",
+            "/api/v1/outcome-targets/{id}/test",
+            "Web.OutcomeTargetTest",
         ),
         ("get", "/api/v1/accounts/{id}/events", "Web.AccountEvents"),
         (
@@ -336,8 +353,39 @@ fn responses_fit_the_types_of_the_dashboard() {
         ("get", "/api/v1/restoration", "Web.Restoration"),
         ("post", "/api/v1/restoration/decide", "{ messages: number }"),
         ("post", "/api/v1/restoration/quotas", "{ limits: number }"),
+        ("get", "/api/v1/certificate", "Web.TlsCertificate"),
         ("get", "/api/v1/keys", "Web.MasterKeys"),
         ("post", "/api/v1/keys", "{ version: number }"),
+        ("get", "/api/v1/settings", "Web.CurrentSettings"),
+        ("patch", "/api/v1/settings", "Web.CurrentSettings"),
+        (
+            "get",
+            "/api/v1/settings/startup",
+            "Web.Page<Web.StartupValue>",
+        ),
+        ("post", "/api/v1/settings/preview", "Web.SettingsEffects"),
+        (
+            "get",
+            "/api/v1/settings/versions",
+            "Web.Page<Web.SettingsVersion>",
+        ),
+        (
+            "post",
+            "/api/v1/settings/versions/{version}/restore",
+            "Web.CurrentSettings",
+        ),
+        (
+            "post",
+            "/api/v1/configuration/import/preview",
+            "Web.ImportedConfiguration",
+        ),
+        (
+            "post",
+            "/api/v1/configuration/import",
+            "Web.ImportedConfiguration",
+        ),
+        ("post", "/api/v1/personal-data/find", "Web.PersonalFindings"),
+        ("post", "/api/v1/personal-data/erase", "Web.ErasedData"),
         ("get", "/api/v1/session/options", "Web.SignInOptions"),
         (
             "post",

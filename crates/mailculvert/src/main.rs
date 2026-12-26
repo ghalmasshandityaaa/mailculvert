@@ -1,5 +1,6 @@
 //! The gateway as one program: commands, configuration, start and stop.
 
+mod acme;
 mod alerts;
 mod config;
 mod custody;
@@ -7,6 +8,7 @@ mod inputs;
 mod insight;
 mod logging;
 mod serve;
+mod settings;
 mod smtp;
 mod storage;
 mod system;

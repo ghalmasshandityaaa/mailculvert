@@ -21,11 +21,11 @@ use mailculvert_testkit::{factor::totp_code, fixture};
 use reqwest::Method;
 use serde_json::{Value, json};
 use support::{
-    PASSWORD, credential_id, grant_id,
+    PASSWORD, budget_id, credential_id, grant_id,
     inputs::{channel_id, incident_id, source_id},
     invitation_id, limit_id, member_id, message_id, policy_document, policy_id, project,
     provider_id, replay_id, role_id, service, service_account_id, service_token_id, site,
-    suppression_id, workspace,
+    suppression_id, target_id, workspace,
 };
 
 use BuiltinRole::{Admin, Developer, Operator, SuperAdmin, Viewer};
@@ -48,7 +48,7 @@ fn allowed(permission: Permission) -> &'static [BuiltinRole] {
         P::MessageReplay | P::MessageResolveUnknown | P::QueueControl => OPERATORS,
         P::CredentialManage | P::MessageTest | P::MessageSubmit => BUILDERS,
         P::ProjectManage => MANAGERS,
-        P::MemberManage | P::RoleManage => MANAGERS,
+        P::MemberManage | P::RoleManage | P::PersonalDataManage => MANAGERS,
         P::SourceManage | P::AlertManage => MANAGERS,
         P::IncidentAcknowledge => OPERATORS,
         P::SettingsManage | P::StorageManage | P::BackupManage | P::KeyManage => &[SuperAdmin],
@@ -174,6 +174,7 @@ fn sample(method: &Method, route: &str) -> Sample {
         _ if account_route(method, route).is_some() => account_route(method, route).unwrap(),
         _ if people_route(method, route).is_some() => people_route(method, route).unwrap(),
         _ if custody_route(method, route).is_some() => custody_route(method, route).unwrap(),
+        _ if settings_route(method, route).is_some() => settings_route(method, route).unwrap(),
         _ if insight_route(method, route).is_some() => insight_route(method, route).unwrap(),
         _ if input_route(method, route).is_some() => input_route(method, route).unwrap(),
         _ if tenancy_route(method, route).is_some() => tenancy_route(method, route).unwrap(),
@@ -390,6 +391,51 @@ fn custody_route(method: &Method, route: &str) -> Option<Sample> {
     })
 }
 
+/// Samples for the settings, the configuration as a file, and the data of one person.
+fn settings_route(method: &Method, route: &str) -> Option<Sample> {
+    let workspace = fixture::tenant(1).workspace;
+    let person = json!({ "workspace_id": workspace, "address": "nobody@example.net" });
+    let erasure = json!({ "workspace_id": workspace, "address": "nobody@example.net",
+        "cancel_waiting": true, "do_not_mail": true, "reason": "test" });
+    let changes = json!({ "retention": { "body_days": 7 } });
+    let file = json!({ "format": 1, "exported_at": 0, "names": {}, "settings": {}, "accounts": [],
+        "policies": [], "limits": [] });
+    let (body, success, version) = match (method.as_str(), route.strip_prefix("/api/v1/")?) {
+        ("GET", "settings" | "settings/startup" | "settings/versions" | "configuration/export") => {
+            (None, 200, None)
+        }
+        ("PATCH", "settings") => {
+            let body = json!({ "changes": changes, "reason": "test" });
+            (Some(body), 200, Some(0))
+        }
+        ("POST", "settings/preview") => (Some(json!({ "changes": changes })), 200, None),
+        ("POST", "settings/versions/{version}/restore") => {
+            (Some(json!({ "reason": "test" })), 200, Some(1))
+        }
+        ("POST", "configuration/import/preview") => (Some(json!({ "file": file })), 200, None),
+        // It is not the one of a preview.
+        ("POST", "configuration/import") => {
+            let body = json!({ "file": file, "fingerprint": "x", "reason": "test" });
+            (Some(body), 412, None)
+        }
+        ("POST", "personal-data/find" | "personal-data/export") => (Some(person), 200, None),
+        ("POST", "personal-data/erase") => (Some(erasure), 200, None),
+        _ => return None,
+    };
+    let is_person = route.contains("personal-data");
+    Some(Sample {
+        path: route.replace("{version}", "0"),
+        body,
+        success,
+        reach: if is_person {
+            Reach::Resource
+        } else {
+            Reach::Instance
+        },
+        version,
+    })
+}
+
 /// Samples for what people look at to know how the gateway does.
 fn insight_route(method: &Method, route: &str) -> Option<Sample> {
     let tenant = fixture::tenant(1);
@@ -422,6 +468,12 @@ fn insight_route(method: &Method, route: &str) -> Option<Sample> {
         ("GET", "/api/v1/audit" | "/api/v1/audit/export" | "/api/v1/domains") => {
             (Resource, in_workspace, None, 200, None)
         }
+        ("GET", "/.well-known/acme-challenge/{token}") => {
+            let path = route.replace("{token}", "unknown");
+            (Own, path, None, 404, None)
+        }
+        ("GET", "/api/v1/certificate") => (Instance, plain(), None, 200, None),
+        ("POST", "/api/v1/certificate/renew") => (Instance, plain(), None, 202, None),
         // Nobody checked it yet.
         ("GET", "/api/v1/audit/chain") => (Instance, plain(), None, 404, None),
         ("POST", "/api/v1/audit/chain") => (Instance, plain(), None, 200, None),
@@ -610,7 +662,7 @@ fn operator_route(method: &Method, route: &str) -> Option<Sample> {
         (
             "GET",
             "queue" | "queue/jobs" | "queue/pauses" | "unknown-outcomes" | "dead-letters"
-            | "policies" | "limits" | "suppressions",
+            | "policies" | "limits" | "budgets" | "suppressions" | "outcome-targets",
         ) => (list, None, 200, None),
         ("POST", "queue/pause") => (
             route.to_owned(),
@@ -689,6 +741,24 @@ fn operator_route(method: &Method, route: &str) -> Option<Sample> {
             let body = json!({ "cap": 5, "period": { "kind": "minute" } });
             (id(&limit_id(1)), Some(body), 200, Some(1))
         }
+        // It lies in the project, and nobody else uses it.
+        ("POST", "limits/{id}/readings") => (
+            id(&limit_id(1)),
+            Some(json!({ "used": 1, "reason": "test" })),
+            422,
+            None,
+        ),
+        ("POST", "budgets") => {
+            let body = json!({ "owner": { "kind": "project", "id": project }, "zone": "UTC", "stops": [],
+                "amount": { "micros": 5, "currency": "USD" } });
+            (route.to_owned(), Some(body), 201, None)
+        }
+        ("GET", "budgets/{id}") => (id(&budget_id(1)), None, 200, None),
+        ("PUT", "budgets/{id}") => {
+            let body = json!({ "amount_micros": 5, "stops": ["marketing"] });
+            (id(&budget_id(1)), Some(body), 200, Some(1))
+        }
+        ("DELETE", "budgets/{id}") => (id(&budget_id(1)), None, 204, Some(2)),
         ("DELETE", "limits/{id}") => (id(&limit_id(1)), None, 204, Some(2)),
         ("POST", "suppressions") => {
             let body = json!({ "workspace_id": workspace, "project_id": project,
@@ -705,6 +775,28 @@ fn operator_route(method: &Method, route: &str) -> Option<Sample> {
             204,
             None,
         ),
+        ("POST", "outcome-targets") => {
+            let destination = json!({ "kind": "webhook", "url": "https://app.example.com/mail" });
+            let body =
+                with(json!({ "destination": destination, "events": ["failed"], "enabled": true }));
+            (route.to_owned(), body, 201, None)
+        }
+        ("PUT", "outcome-targets/{id}") => {
+            let destination =
+                json!({ "kind": "mail", "from": "app@example.com", "to": "canary-1@example.com" });
+            let body = json!({ "destination": destination, "events": ["failed"], "enabled": true });
+            (id(&target_id(1)), Some(body), 200, Some(1))
+        }
+        // An address is tested with its code.
+        ("POST", "outcome-targets/{id}/test") => (id(&target_id(1)), None, 409, None),
+        ("POST", "outcome-targets/{id}/code") => (id(&target_id(1)), None, 202, None),
+        ("POST", "outcome-targets/{id}/confirm") => (
+            id(&target_id(1)),
+            Some(json!({ "code": "wrong" })),
+            422,
+            None,
+        ),
+        ("DELETE", "outcome-targets/{id}") => (id(&target_id(1)), None, 204, Some(2)),
         ("PUT", "accounts/{id}/cost") => {
             let body = json!({ "cost": { "micros": 100, "currency": "USD" } });
             (id(&fixture::account_id(1)), Some(body), 200, Some(1))
@@ -776,9 +868,12 @@ fn expected(who: Who, method: &Method, route: &str, access: Access, sample: &Sam
         (Access::Member, Who::Service(_)) => return 403,
         (Access::Member | Access::SignedIn, _) => return sample.success,
         // A builtin role gives these to people only.
-        (Access::Needs(P::MemberManage | P::RoleManage | P::SettingsManage), Who::Service(_)) => {
-            return 403;
-        }
+        (
+            Access::Needs(
+                P::MemberManage | P::RoleManage | P::SettingsManage | P::PersonalDataManage,
+            ),
+            Who::Service(_),
+        ) => return 403,
         // A test message has a person who sent it.
         (Access::Needs(P::MessageTest), Who::Service(role))
             if allowed(P::MessageTest).contains(&role) =>

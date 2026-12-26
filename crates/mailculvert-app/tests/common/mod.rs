@@ -304,6 +304,7 @@ pub fn structured(to: &[&str]) -> Structured<'static> {
             text: "Hello\n",
             html: "<p>Hello</p>",
         },
+        attachments: vec![],
     }
 }
 
@@ -324,7 +325,7 @@ fn dispatcher(
         Config {
             instance: InstanceId::new(fixture::START, [n; 10]),
             lease: LEASE,
-            workers,
+            settings: fixture::settings(u32::try_from(workers).unwrap()),
             poll: Duration::from_secs(1),
             hostname: "mx.example.com".parse().unwrap(),
         },

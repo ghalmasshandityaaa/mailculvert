@@ -24,6 +24,7 @@ use std::{
 use mailculvert_app::{
     identity::AuditEntry,
     ports::{BoxFuture, Clock, StoreError, TestStatus, TestStep},
+    settings::LiveSettings,
     storage::{Address, MoveError, MoveRecord, Moving, NewMove, StorageMoves, StorageStatus},
 };
 use mailculvert_crypto::{FieldContext, Keyring, Tenant};
@@ -49,7 +50,7 @@ use crate::{
 /// Opens the database at an address, after the checks of the egress policy.
 pub type Connect = Arc<dyn Fn(&Address) -> BoxFuture<'_, Result<Db, ConnectError>> + Send + Sync>;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct MoverConfig {
     /// How often to look for a move and for orders.
     pub poll: Duration,
@@ -59,8 +60,8 @@ pub struct MoverConfig {
     pub refresh: Duration,
     /// How long attempts may take to end before the pause is given up.
     pub drain: Duration,
-    /// In bytes, encrypted.
-    pub largest_body: u64,
+    /// With the size of the largest body that the target has to take.
+    pub settings: LiveSettings,
 }
 
 struct Inner {
@@ -912,7 +913,8 @@ impl Inner {
         };
         steps.push(step(TestStatus::Passed, "Connected and signed in."));
         let ours = self.installation().await.ok();
-        probe::check(&db, ours, self.config.largest_body, self.now(), &mut steps).await;
+        let largest = self.config.settings.get().delivery.largest_body();
+        probe::check(&db, ours, largest, self.now(), &mut steps).await;
         db.close().await;
         steps
     }

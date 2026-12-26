@@ -7,6 +7,7 @@ pub(super) const FORM: ProviderManifest = ProviderManifest {
     fields: &[TRANSPORT, API_KEY, WEBHOOK_SECRET],
     capture_only: false,
     verification: "Verify the sending domain in the Resend dashboard first.",
+    usage: None,
     fixed: &[],
 };
 

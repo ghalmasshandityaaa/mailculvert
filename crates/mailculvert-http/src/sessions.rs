@@ -78,6 +78,7 @@ fn factor(
 }
 
 pub fn signed_in(
+    app: &App,
     status: StatusCode,
     signed_in: &identity::SignedIn,
     arrival: &Arrival,
@@ -87,7 +88,7 @@ pub fn signed_in(
         signed_in.cookie.expose(),
         if arrival.secure { "; Secure" } else { "" }
     );
-    let body = axum::Json(views::Session::from(&signed_in.session));
+    let body = axum::Json(views::Session::new(&signed_in.session, app.time_zone()));
     (status, [(header::SET_COOKIE, cookie)], body).into_response()
 }
 
@@ -137,7 +138,7 @@ pub async fn create_administrator(
         .identity
         .create_first_administrator(request, &visit)
         .await?;
-    Ok(signed_in(StatusCode::CREATED, &created, &arrival))
+    Ok(signed_in(&app, StatusCode::CREATED, &created, &arrival))
 }
 
 /// Signs in with a password, and the second factor of whoever has one. Every cause of a refusal gives the same answer.
@@ -157,14 +158,17 @@ pub async fn sign_in(
         .identity
         .sign_in_with_factor(&body.email, password, factor, cookie, &visit)
         .await?;
-    Ok(signed_in(StatusCode::OK, &created, &arrival))
+    Ok(signed_in(&app, StatusCode::OK, &created, &arrival))
 }
 
 /// The current session, with the CSRF token.
 #[utoipa::path(get, path = "/api/v1/session", tag = "session",
     responses((status = 200, body = views::Session), (status = 401, body = Problem)))]
-pub async fn read_session(Member(session): Member) -> axum::Json<views::Session> {
-    axum::Json(views::Session::from(&session))
+pub async fn read_session(
+    State(app): State<App>,
+    Member(session): Member,
+) -> axum::Json<views::Session> {
+    axum::Json(views::Session::new(&session, app.time_zone()))
 }
 
 /// Confirms who is there, for actions that need a recent verification. Also shows the second factor in a

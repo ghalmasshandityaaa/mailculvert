@@ -21,10 +21,13 @@ Nothing else should need a change. If it does, the shared part is wrong: tell it
    - `max_size` is compared with the size of the MIME form, before base64.
    - `idempotency` only with a documented key and window.
    - Charge per recipient unless the vendor documents otherwise.
+   - `hidden` says what happens to a recipient whom the header does not name: `Taken`, `NotAlone` when a message with only hidden ones would show them to each other, or `Refused`. It is `Refused` wherever recipients come from the header.
+   - `files` holds the documented rules for attachments: extensions, characters in names, empty files, and whether a picture can be shown in the text.
 4. **Settings.** Take every field with `Fields` and end with `finish()`. Check anything that becomes part of a host name, path or header line. Only `receive` uses `webhook_secret`, but `connect` must take it out.
 5. **HTTP**: implement `Api`. It does no I/O.
    - Send only to the recipients of the attempt. `address()` splits them; a hidden one may go only where the vendor hides it.
    - Set `RECIPIENTS_FROM_HEADER` if raw MIME has no separate recipient list. The transport then refuses a message whose header names other people. It always removes `Bcc`.
+   - Return JSON as `DraftBody::Json`, with `file_mark` in place of the content of each attachment. The transport fills in the Base64, so that a file is in memory once.
    - Set the `Message-ID` from `mailculvert_app::render::message_id` where the vendor documents that it keeps one.
    - `verdict` accepts only the documented success with its ID. Read failures that a success can hide with `Verdict::Mixed`. Give a permanent class only to a documented code; everything else goes to `answer.by_status()`.
    - `probe` must prove the credentials and send nothing.

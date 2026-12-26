@@ -11,7 +11,10 @@ use mailculvert_domain::{
     quota::{LimitOwner, Period, Unit},
     replay::Replay,
     state::{AttemptOutcome, JobState, RecipientOutcome as Outcome, RecipientState as State},
-    submission::{Content, EmailAddress, MessageClass, Origin, SubmissionParts, TenantScope},
+    submission::{
+        Attachments, BodyRef, Content, EmailAddress, HeaderMailbox, Headers, MessageClass, Origin,
+        StructuredBody, StructuredContent, SubmissionParts, TenantScope,
+    },
     time::Timestamp,
 };
 use tokio::task::JoinSet;
@@ -23,7 +26,7 @@ use super::support::{
     new_id, pending, request, site,
 };
 
-fn release(lease: Lease, state: JobState, run_at: Timestamp, now: Timestamp) -> ReleaseJob {
+pub fn release(lease: Lease, state: JobState, run_at: Timestamp, now: Timestamp) -> ReleaseJob {
     ReleaseJob {
         lease,
         state,
@@ -607,6 +610,50 @@ pub async fn recheck_and_replay_look_at_the_visible_author(backend: &Backend) {
     };
     let again = allowed.replayed_submission(&replay, at(2)).unwrap();
     assert_eq!(again.parts().authors(), job.submission.parts().authors());
+}
+
+/// `"ceo@sender.example" <news@sender.example>` shows two addresses, and both have to be allowed until the end.
+pub async fn recheck_looks_at_the_addresses_in_a_display_name(backend: &Backend) {
+    let site = site(backend).await;
+    let allow = async |senders: &str| {
+        let sql = "UPDATE credentials SET allowed_senders = ?";
+        site.run(sql, &args![senders]).await;
+    };
+    allow(r#"["app@sender.example","news@sender.example","ceo@sender.example"]"#).await;
+    let address = |text: &str| text.parse::<EmailAddress>().unwrap();
+    let authors = vec![
+        address("news@sender.example"),
+        address("ceo@sender.example"),
+    ];
+    let content = StructuredContent {
+        from: HeaderMailbox {
+            name: Some("ceo@sender.example".parse().unwrap()),
+            address: address("news@sender.example"),
+        },
+        authors: authors.try_into().unwrap(),
+        reply_to: Vec::new(),
+        to: Vec::new(),
+        cc: Vec::new(),
+        subject: "Hello".parse().unwrap(),
+        headers: Headers::default(),
+        body: StructuredBody::Text {
+            text: BodyRef {
+                sha256: [0; 32],
+                size: 1,
+            },
+        },
+        attachments: Attachments::default(),
+    };
+    site.accept(request(SubmissionParts {
+        content: Content::Structured(Box::new(content)),
+        ..site.parts(1)
+    }))
+    .await;
+    let job = claim_one(&site, at(0)).await;
+    let look = async || site.store.recheck(job.lease, at(1)).await.unwrap();
+    assert!(look().await.sender_allowed);
+    allow(r#"["app@sender.example","news@sender.example"]"#).await;
+    assert!(!look().await.sender_allowed);
 }
 
 pub async fn test_message_needs_an_active_user(backend: &Backend) {

@@ -1,7 +1,5 @@
 //! Messages that ended without reaching everybody, and sending them again as new messages.
 
-use std::time::Duration;
-
 use mailculvert_domain::{
     error::ErrorCode,
     id::{JobId, MessageId, PolicyId, RecipientId, RequestId, SubmissionId},
@@ -23,8 +21,6 @@ use crate::{
     ports::{JobRecipient, PastAttemptRow, SealedPayload, StoreError},
 };
 
-/// How long the body of a message is kept after its last use.
-pub const PAYLOAD_RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Messages per request, for a preview as well as for a replay.
 pub const MAX_REPLAYS: usize = 200;
 

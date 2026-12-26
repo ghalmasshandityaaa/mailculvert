@@ -26,7 +26,7 @@ pub(crate) enum Owner {
 
 /// Every encrypted column but those of `payloads`, whose key version has a column of its own. The row is
 /// named by `id`.
-pub(crate) const SEALED: [(&str, &str, Owner); 18] = [
+pub(crate) const SEALED: [(&str, &str, Owner); 24] = [
     ("storage_role", "peer_enc", Owner::Instance),
     ("storage_moves", "source_enc", Owner::Instance),
     ("storage_moves", "target_enc", Owner::Instance),
@@ -41,10 +41,16 @@ pub(crate) const SEALED: [(&str, &str, Owner); 18] = [
     ("recipient_events", "address_enc", Owner::Instance),
     ("suppressions", "address_enc", Owner::Workspace),
     ("sources", "secret_enc", Owner::Project),
+    ("outcome_targets", "destination_enc", Owner::Project),
+    ("outcome_targets", "code_enc", Owner::Project),
     ("alert_settings", "document_enc", Owner::Instance),
     ("alert_channel_secrets", "secret_enc", Owner::Instance),
     ("alert_deliveries", "address_enc", Owner::Instance),
     ("alert_hours", "address_enc", Owner::Instance),
+    ("managed_certificate", "account_enc", Owner::Instance),
+    ("managed_certificate", "order_enc", Owner::Instance),
+    ("managed_certificate", "certificate_enc", Owner::Instance),
+    ("acme_challenges", "answer_enc", Owner::Instance),
 ];
 /// Tables whose rows depend on a key through a verifier or a MAC alone.
 const VERIFIERS: [&str; 8] = [
@@ -121,7 +127,8 @@ impl Db {
         }
         usage.data = data.into_iter().collect();
         let audit = "SELECT key_version FROM audit_entries UNION
-                     SELECT key_version FROM audit_head WHERE key_version IS NOT NULL";
+                     SELECT key_version FROM audit_head WHERE key_version IS NOT NULL UNION
+                     SELECT key_version FROM audit_start WHERE key_version IS NOT NULL";
         for row in tx.rows(audit, &[]).await? {
             usage.audit.push(row.number("key_version")?);
         }

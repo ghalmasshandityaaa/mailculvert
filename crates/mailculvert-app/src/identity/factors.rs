@@ -466,9 +466,9 @@ impl Directory {
     pub async fn sessions(&self, session: &Session) -> Result<Vec<OpenSession>, Refusal> {
         session.is_complete()?;
         let now = session.caller.now();
-        let seen_after = Timestamp::from_micros(
-            now.as_micros() - i64::try_from(super::sessions::IDLE.as_micros()).unwrap_or(0),
-        );
+        let idle = self.identity.settings.get().dashboard.idle();
+        let seen_after =
+            Timestamp::from_micros(now.as_micros() - i64::try_from(idle.as_micros()).unwrap_or(0));
         Ok(self
             .store
             .sessions(session.user.id, now, seen_after)

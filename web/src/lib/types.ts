@@ -10,6 +10,8 @@ export type Session = {
   // before POST /session/verify.
   second_factor: 'enroll' | 'verify' | null
   grants: { role: string; scope: Record<string, string>; permissions: string[]; expires_at: string | null }[]
+  // Of the settings, such as 'Asia/Jakarta'. Show times in it.
+  time_zone: string
 }
 export type SignInOptions = {
   password: boolean
@@ -178,6 +180,7 @@ export type ProviderManifest = {
   fields: ProviderField[]
   capture_only: boolean
   verification: string
+  usage: { permission: string | null } | null
 }
 // Millionths of the currency unit.
 export type Money = { micros: number; currency: string }
@@ -430,7 +433,8 @@ export type PolicyDocument = {
     members: { target: string; weight?: number | null; priority?: number | null; cost?: Money | null }[]
     fallback?: { pool: string; on: string[] }[] | null
   }[]
-  limits: { max_attempts: number; max_elapsed_seconds: number; cooldown_seconds: number }
+  // null takes the default of the settings.
+  limits: { max_attempts?: number | null; max_elapsed_seconds?: number | null; cooldown_seconds: number }
   sampling?: {
     min_attempts?: number | null
     window_seconds?: number | null
@@ -500,10 +504,19 @@ export type QuotaLimit = {
   cap: number
   period: Period
   version: number
-  // Others use it too: the next two and exhausted_at are null.
+  // Others use it too: the next five and exhausted_at are null.
   is_shared: boolean
   consumed: number | null
   reserved: number | null
+  // Counted by the provider beyond what the gateway sent.
+  elsewhere: number | null
+  kept_free: number | null
+  provider_reading: {
+    state: 'waiting' | 'read' | 'no_match' | 'forbidden' | 'unreachable' | 'unreadable'
+    detail: string | null
+    read_at: string | null
+    next_at: string | null
+  } | null
   remaining: number
   next_reset_at: string
   exhausted_at: string | null
@@ -516,7 +529,25 @@ export type LimitAdjustment = {
   reason: string
   actor: string
 }
-export type LimitPeriod = { at: string; consumed: number; reserved: number }
+export type LimitPeriod = { at: string; consumed: number; reserved: number; elsewhere: number }
+// Amounts are null when they would tell the price of an account that the instance shares.
+export type Budget = {
+  id: string
+  owner: { kind: 'account' | 'workspace' | 'project'; id: string }
+  amount: Money | null
+  spent: Money | null
+  reserved: Money | null
+  spent_percent: number
+  currency: string
+  zone: string
+  // Mail of these classes waits when nothing is left. All other mail goes on.
+  stops: MessageClass[]
+  counted_from: string
+  resets_at: string
+  forecast: { spent: Money | null; spent_percent: number; reached_at: string | null } | null
+  uncounted_account_ids: string[]
+  version: number
+}
 
 export type Suppression = {
   id: string
@@ -529,6 +560,31 @@ export type Suppression = {
   sensitive: boolean
 }
 export type SuppressionImport = { added: number; already_present: number; invalid: number[] }
+
+export type OutcomeEvent = 'failed' | 'provider_accepted' | 'delivered' | 'bounced' | 'complained'
+export type OutcomeDestination =
+  | { kind: 'webhook'; url: string; allow_internal_destination: boolean }
+  // verified_at is null until somebody has confirmed the address.
+  | { kind: 'mail'; from: string; to: string; verified_at: string | null }
+export type OutcomeTarget = {
+  id: string
+  workspace_id: string
+  project_id: string
+  environment: Environment
+  destination: OutcomeDestination
+  events: OutcomeEvent[]
+  enabled: boolean
+  shows_addresses: boolean
+  version: number
+  waiting: number
+  failures: number
+  problem: string | null
+  last_sent_at: string | null
+  lost: number
+}
+// The secret comes only once, when the gateway made it.
+export type ChangedOutcomeTarget = { target: OutcomeTarget; secret: string | null }
+export type OutcomeTargetTest = { ok: boolean; problem: string | null }
 
 export type StorageTarget =
   | {
@@ -590,6 +646,20 @@ export type Backup = {
   bodies_missing: number | null
   key_version: number | null
   problem: string | null
+}
+// `source` and `names` are of the certificate in use. `managed` is null when no authority is asked.
+export type TlsCertificate = {
+  source: 'generated' | 'files' | 'managed'
+  names: string[]
+  expires_at: string | null
+  managed: {
+    state: 'waiting' | 'ordering' | 'active' | 'failing'
+    authority: string
+    names: string[]
+    last_error: string | null
+    failed_at: string | null
+    next_attempt_at: string
+  } | null
 }
 export type Backups = {
   directory: string
@@ -697,6 +767,8 @@ export type AuditChainCheck = {
   intact: boolean
   entries: number | null
   broken_at: number | null
+  // Retention has removed the entries up to this time.
+  removed_until: string | null
 }
 
 export type LogEntry = {
@@ -1013,4 +1085,91 @@ export type MetricsDatabase = {
     rows_done: number
     problem: string | null
   } | null
+}
+
+// Settings. A change sends only what it changes: PATCH { changes: { retention: { body_days: 7 } }, reason } with If-Match.
+export type GatewaySettings = {
+  retention: { body_days: number; history_days: number; quarantine_days: number; sign_in_days: number; log_days: number; audit_days: number | null }
+  delivery: {
+    workers: number
+    attempt_timeout_seconds: number
+    connect_timeout_seconds: number
+    default_max_attempts: number
+    default_max_elapsed_seconds: number
+    max_message_bytes: number
+    disk_reserve_mb: number
+  }
+  smtp: {
+    max_sessions: number
+    max_sessions_per_address: number
+    sign_in_timeout_seconds: number
+    command_timeout_seconds: number
+    data_timeout_seconds: number
+    message_timeout_seconds: number
+  }
+  dashboard: { session_idle_minutes: number; session_hours: number; time_zone: string }
+}
+export type CurrentSettings = {
+  // 0 while these are the defaults.
+  version: number
+  settings: GatewaySettings
+  changed_by: string | null
+  changed_at: string | null
+  reason: string | null
+  // A start-up key of this gateway goes before the stored value.
+  pinned: { path: string; value: number; key: string }[]
+}
+export type SettingsVersion = {
+  version: number
+  settings: GatewaySettings
+  changed_by: string
+  changed_at: string | null
+  reason: string
+  differences: PolicyDifference[]
+}
+export type SettingsEffect = {
+  kind: 'bodies_deleted' | 'messages_deleted' | 'quarantine_deleted' | 'sign_ins_deleted' | 'audit_entries_deleted' | 'sessions_ended'
+  count: number
+}
+export type SettingsEffects = { differences: PolicyDifference[]; effects: SettingsEffect[] }
+export type StartupValue = {
+  key: string
+  value: string | null
+  source: 'default' | 'file' | 'variable'
+  change: 'restart' | 'restart_and_ports'
+}
+export type ImportedConfiguration = {
+  // The import wants the one of its preview.
+  fingerprint: string
+  items: {
+    kind: 'settings' | 'account' | 'policy' | 'limit'
+    action: 'create' | 'change' | 'keep'
+    name: string
+    differences: PolicyDifference[]
+  }[]
+  effects: SettingsEffect[]
+}
+
+// Personal data. The address goes into the body, never into a URL.
+export type EarlierCopies = { backups: number; backups_until: string | null; previous_database: boolean }
+export type PersonalFindings = {
+  found: {
+    kind: 'messages_received' | 'messages_sent' | 'message_contents' | 'provider_events' | 'suppressions' | 'saved_searches'
+    count: number
+    first_at: string | null
+    last_at: string | null
+  }[]
+  waiting: { messages: number; with_others: number }
+  elsewhere: ('member' | 'sender')[]
+  earlier_copies: EarlierCopies
+}
+export type ErasedData = {
+  messages: number
+  suppressions: number
+  saved_searches: number
+  cancelled: number
+  // false: send the same request again.
+  complete: boolean
+  waiting: number
+  earlier_copies: EarlierCopies
 }

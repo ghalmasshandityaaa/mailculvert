@@ -9,7 +9,7 @@ mod session;
 use std::{
     future::Future,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, PoisonError, RwLock},
     time::Duration,
 };
 
@@ -233,7 +233,8 @@ pub trait Transaction: Send {
 // Listener --------------------------------------------------------------------------
 
 pub struct Server<A, S> {
-    config: ServerConfig,
+    /// Each session keeps the one that it began with.
+    config: RwLock<Arc<ServerConfig>>,
     tls: TlsAcceptor,
     authenticator: A,
     sink: S,
@@ -254,13 +255,24 @@ impl<A: Authenticator, S: SubmissionSink> Server<A, S> {
     ) -> Self {
         Self {
             gate: Arc::new(Gate::new(&config)),
-            config,
+            config: RwLock::new(Arc::new(config)),
             tls: tls.into(),
             authenticator,
             sink,
             clock,
             entropy,
         }
+    }
+
+    fn config(&self) -> Arc<ServerConfig> {
+        Arc::clone(&self.config.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Changes the configuration for the sessions that begin from now on. Those that are open go on.
+    pub fn configure(&self, change: impl FnOnce(&mut ServerConfig)) {
+        let mut current = self.config.write().unwrap_or_else(PoisonError::into_inner);
+        change(Arc::make_mut(&mut current));
+        self.gate.configure(&current);
     }
 
     /// How many sessions are open, over all listeners.
@@ -300,7 +312,7 @@ impl<A: Authenticator, S: SubmissionSink> Server<A, S> {
         }
         drop(listener);
         let all_ended = async { while sessions.join_next().await.is_some() {} };
-        if timeout(self.config.shutdown_grace, all_ended)
+        if timeout(self.config().shutdown_grace, all_ended)
             .await
             .is_err()
         {
@@ -354,7 +366,7 @@ impl<A: Authenticator, S: SubmissionSink> Server<A, S> {
         self.entropy.fill(&mut random);
         let id = SmtpSessionId::new(self.clock.now(), random);
         tracing::debug!(session = %id, "smtp.server.session_opened");
-        let end = session::run(self, stream, client, id, mode, shutdown).await;
+        let end = session::run(self, &self.config(), stream, client, id, mode, shutdown).await;
         tracing::debug!(session = %id, end = ?end, "smtp.server.session_closed");
     }
 }

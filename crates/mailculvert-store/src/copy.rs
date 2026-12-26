@@ -737,7 +737,9 @@ pub(crate) async fn tally(
             "quota",
             "SELECT 'consumed' AS state, CAST(COALESCE(SUM(consumed), 0) AS {INT}) AS n FROM quota_buckets
              UNION ALL
-             SELECT 'reserved' AS state, CAST(COALESCE(SUM(reserved), 0) AS {INT}) AS n FROM quota_buckets",
+             SELECT 'reserved' AS state, CAST(COALESCE(SUM(reserved), 0) AS {INT}) AS n FROM quota_buckets
+             UNION ALL
+             SELECT 'elsewhere' AS state, CAST(COALESCE(SUM(elsewhere), 0) AS {INT}) AS n FROM quota_buckets",
         ),
         ("audit", "SELECT 'last' AS state, seq AS n FROM audit_head"),
     ] {

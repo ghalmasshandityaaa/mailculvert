@@ -281,6 +281,9 @@ pub struct AuditChainCheck {
     /// The first number at which the chain does not hold.
     #[schema(required)]
     pub broken_at: Option<i64>,
+    /// Retention has removed the entries up to this time. Null when all are there.
+    #[schema(required)]
+    pub removed_until: Option<String>,
 }
 
 impl From<insight::ChainCheck> for AuditChainCheck {
@@ -291,6 +294,7 @@ impl From<insight::ChainCheck> for AuditChainCheck {
             intact: check.result.is_ok(),
             entries: check.result.ok(),
             broken_at: check.result.err(),
+            removed_until: check.removed_until.map(time),
         }
     }
 }

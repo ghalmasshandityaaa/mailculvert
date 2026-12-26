@@ -1,6 +1,6 @@
 //! Sources and alerts of a site: the real use cases over the real store, with connectors that only pretend.
 
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
 use mailculvert_alerts::{
     About, AlertStore as _, Alerts, Change, Channel, ChannelKind, ConditionKind, Configuration,
@@ -8,6 +8,7 @@ use mailculvert_alerts::{
     IncidentState, Outbound, Severity, Subject,
 };
 use mailculvert_app::{
+    outcomes::{Call, OutcomeMail, OutcomeSender, Outcomes, Undelivered},
     ports::{BoxFuture, TestStatus, TestStep},
     sources::{
         AdmittedWebhook, InputSetChange, Quarantined, SourceHealth, SourceJournal as _,
@@ -24,7 +25,7 @@ use mailculvert_domain::{
 use mailculvert_providers::egress::Egress;
 use mailculvert_store::Store;
 use mailculvert_testkit::{SeededEntropy, TestClock, fixture};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{Site, fixture_entry, random, workspace};
 
@@ -91,10 +92,40 @@ impl GatewayMail for Pretending {
     }
 }
 
+/// What targets got: the calls, and the text of the mail.
+#[derive(Default)]
+pub struct Told {
+    pub calls: Mutex<Vec<Value>>,
+    pub mail: Mutex<Vec<String>>,
+}
+
+impl OutcomeSender for Told {
+    /// `refused` in the URL says what the application does.
+    fn call<'a>(&'a self, call: Call<'a>) -> BoxFuture<'a, Result<(), Undelivered>> {
+        let body = serde_json::from_slice(&call.body).unwrap();
+        self.calls.lock().unwrap().push(body);
+        let refuses = call.url.contains("refused");
+        Box::pin(async move {
+            let refused = Undelivered {
+                text: "The application answered 500.".to_owned(),
+                wait: None,
+            };
+            if refuses { Err(refused) } else { Ok(()) }
+        })
+    }
+
+    fn mail<'a>(&'a self, mail: OutcomeMail<'a>) -> BoxFuture<'a, Result<(), DomainError>> {
+        self.mail.lock().unwrap().push(mail.text);
+        Box::pin(async { Ok(()) })
+    }
+}
+
 pub struct Inputs {
     pub sources: Sources,
     pub webhooks: Arc<dyn Webhooks>,
     pub alerts: Arc<Alerts>,
+    pub outcomes: Arc<Outcomes>,
+    pub told: Arc<Told>,
     pub rest: Arc<AtomicBool>,
 }
 
@@ -103,7 +134,16 @@ pub fn inputs(store: &Store, clock: Arc<TestClock>) -> Inputs {
     let hello = "mx.example.com".parse().unwrap();
     let outbound = Outbound::new(Egress::from_system().unwrap(), hello, Arc::new(Pretending));
     let entropy = Arc::new(SeededEntropy::new(12));
+    let told = Arc::new(Told::default());
+    let outcomes = Outcomes::new(
+        shared(),
+        Arc::clone(&told) as _,
+        clock.clone(),
+        Arc::new(SeededEntropy::new(13)),
+    );
     Inputs {
+        outcomes: Arc::new(outcomes),
+        told,
         sources: Sources::new(
             shared(),
             shared(),

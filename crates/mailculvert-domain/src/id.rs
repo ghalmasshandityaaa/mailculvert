@@ -148,6 +148,8 @@ ids! {
     /// One move to another database.
     MoveId = "mov";
     BackupId = "bak";
+    /// Where an application hears what became of its mail.
+    OutcomeTargetId = "otg";
     /// A search that somebody keeps.
     SavedFilterId = "flt";
 }

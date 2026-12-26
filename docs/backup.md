@@ -25,7 +25,7 @@ mailculvert backup create [--directory DIR]
 mailculvert backup verify FILE
 ```
 
-`create` works while the gateway runs. Retention does not remove its files. `verify` reads the whole file, checks every part of it, and changes nothing.
+`create` works while the gateway runs. Retention does not remove its files, so they also keep what was erased since ([privacy.md](privacy.md)). `verify` reads the whole file, checks every part of it, and changes nothing.
 
 ## Restoring on a clean host
 

@@ -7,12 +7,14 @@ use bytes::Bytes;
 use hyper::header::{AUTHORIZATION, HeaderName, HeaderValue, RETRY_AFTER};
 use mailculvert_app::ports::{
     BoxFuture, Clock, CommitPoint, OutboundMessage, PayloadSource, Reply, SendReport, StoreError,
-    TestStatus, TestStep, Transport,
+    TestStatus, TestStep, Transport, Unread,
 };
 use mailculvert_domain::{
+    quota::{Counted, Figure, Span},
     retry::RejectionLevel,
     state::RecipientOutcome,
     submission::{EmailAddress, EnvelopeSender, StructuredContent},
+    time::Timestamp,
 };
 use mailculvert_smtp::{Secrets, base64};
 use serde_json::Value;
@@ -22,7 +24,7 @@ use zeroize::Zeroizing;
 
 use super::{
     aws,
-    content::{Texts, WithoutBcc, header_names_all, read_structured},
+    content::{Base64Stream, Texts, WithoutBcc, fill_in, header_names_all, read_structured},
     oauth::{TokenCache, TokenError},
 };
 use crate::http::{BodyError, HeaderMap, HttpClient, HttpLimits, HttpRequest, Method};
@@ -34,6 +36,8 @@ pub const LIMITS: HttpLimits = HttpLimits {
 };
 /// A longer wait than any vendor documents. Beyond it, the value is not believed.
 const MAX_RETRY_AFTER: u64 = 86_400;
+/// Characters of a vendor's text that are kept with the state of a reading.
+const MAX_EXPLANATION: usize = 300;
 
 /// Why a vendor refused, in the terms of docs/research/providers-a.md.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +138,31 @@ impl Answer {
         Verdict::Refused(Refusal::new(class, String::new()))
     }
 
+    /// A header that holds one whole number.
+    pub fn number(&self, name: &str) -> Option<u64> {
+        self.header(name)?.trim().parse().ok()
+    }
+
+    /// The calls that the vendor still takes until `until`, from the header `name`.
+    pub fn calls_left(&self, name: &str, until: Option<Timestamp>) -> Option<Figure> {
+        Some(Figure {
+            span: Span::Between { since: None, until },
+            counted: Counted::Requests,
+            used: None,
+            left: Some(self.number(name)?),
+        })
+    }
+
+    /// Why an answer other than 200 says nothing about usage. `text` is the vendor's.
+    pub fn unread(&self, text: &str) -> Unread {
+        let text = || format!("HTTP {} {text}", self.status).trim_end().to_owned();
+        match self.status {
+            401 | 403 => Unread::Forbidden(text()),
+            408 | 421 | 429 | 500..=599 => Unread::Unreachable(text()),
+            _ => Unread::Unreadable,
+        }
+    }
+
     fn retry_after(&self) -> Option<Duration> {
         let seconds = self
             .header(RETRY_AFTER.as_str())?
@@ -142,6 +171,26 @@ impl Answer {
             .ok()?;
         Some(Duration::from_secs(seconds.min(MAX_RETRY_AFTER)))
     }
+}
+
+/// A count that a vendor writes as a decimal number, rounded up. `None` for a negative one, which means no
+/// limit, and for nonsense.
+pub fn whole(number: Option<f64>) -> Option<u64> {
+    const MOST: f64 = 9_007_199_254_740_992.0;
+    let number = number.filter(|number| (0.0..=MOST).contains(number))?;
+    Some(number.ceil() as u64)
+}
+
+/// Half a minute after `now`, if a header says 30. A wait beyond a month is not believed.
+pub fn seconds_after(now: Timestamp, seconds: Option<u64>) -> Option<Timestamp> {
+    let seconds = seconds.filter(|seconds| *seconds <= 31 * 86_400)?;
+    Some(now.plus(Duration::from_secs(seconds)))
+}
+
+/// A moment that a header writes as a number of units since 1970.
+pub fn epoch(count: Option<u64>, unit: Duration) -> Option<Timestamp> {
+    let micros = u128::from(count?).checked_mul(unit.as_micros())?;
+    i64::try_from(micros).ok().map(Timestamp::from_micros)
 }
 
 /// This account cannot send this message, with a reason for the operator.
@@ -160,7 +209,10 @@ pub enum Encoding {
 }
 
 pub enum DraftBody {
-    Whole(Vec<u8>),
+    /// The fields of a structured message, with [`file_mark`] in place of the content of each file.
+    ///
+    /// [`file_mark`]: super::content::file_mark
+    Json(String),
     /// The stored raw message, without `Bcc`, between two fixed parts. It is encoded while it is
     /// read, so that only the finished body is in memory.
     ///
@@ -199,6 +251,17 @@ pub trait Api: Send + Sync + 'static {
     fn probe(&self) -> Result<HttpRequest, Unsuitable>;
     /// What the administrator reads about the answer to the probe.
     fn probed(&self, answer: &Answer) -> Result<String, String>;
+    /// What the answer to a message says about the vendor's own count. `sent_at` is from before the request.
+    fn figures(&self, _answer: &Answer, _sent_at: Timestamp) -> Vec<Figure> {
+        Vec::new()
+    }
+    /// Asks for the vendor's own count. `None` when the vendor documents no such request.
+    fn ask_usage(&self) -> Option<Result<HttpRequest, Unsuitable>> {
+        None
+    }
+    fn usage(&self, _answer: &Answer) -> Result<Vec<Figure>, Unread> {
+        Err(Unread::NotOffered)
+    }
 }
 
 pub enum SignIn {
@@ -263,8 +326,12 @@ impl From<StoreError> for Unsent {
 
 impl<A: Api> HttpTransport<A> {
     async fn prepare(&self, message: &OutboundMessage<'_>) -> Result<HttpRequest, Unsent> {
+        let mut files = None;
         let content = match read_structured(message).await? {
-            Some((content, texts)) => Stored::Structured(content, texts),
+            Some((content, texts, stored)) => {
+                files = Some((content.attachments.as_slice(), stored));
+                Stored::Structured(content, texts)
+            }
             None if A::RECIPIENTS_FROM_HEADER && !header_names_all(message).await? => {
                 return Err(Unsent::Unsuitable(OTHER_RECIPIENTS));
             }
@@ -275,7 +342,10 @@ impl<A: Api> HttpTransport<A> {
             .draft(message, content)
             .map_err(Unsent::Unsuitable)?;
         let body = match draft.body {
-            DraftBody::Whole(body) => body,
+            DraftBody::Json(json) => match files {
+                Some((files, stored)) => fill_in(json, message, files, stored).await?,
+                None => json.into_bytes(),
+            },
             DraftBody::Around(before, encoding, after) => {
                 let source = WithoutBcc {
                     source: message.body,
@@ -306,6 +376,7 @@ impl<A: Api> HttpTransport<A> {
             upstream_id: None,
             reply: None,
             retry_after: None,
+            figures: Vec::new(),
         };
         let request = match self.prepare(message).await {
             Ok(request) => request,
@@ -327,6 +398,7 @@ impl<A: Api> HttpTransport<A> {
             SignIn::OAuth(_) => request.headers.get(AUTHORIZATION).cloned(),
             _ => None,
         };
+        let sent_at = self.clock.now();
         let response = match self.client.send(request, commit).await {
             Ok(response) => response,
             Err(error) => {
@@ -363,7 +435,9 @@ impl<A: Api> HttpTransport<A> {
         tracing::info!(attempt = %message.attempt, status, "provider.http.answered");
         let token = token.as_ref().and_then(|value| value.to_str().ok());
         let token = token.and_then(|value| value.strip_prefix("Bearer "));
-        self.report(message, &answer, verdict, token)
+        let mut report = self.report(message, &answer, verdict, token);
+        report.figures = self.api.figures(&answer, sent_at);
+        report
     }
 
     fn report(
@@ -398,6 +472,7 @@ impl<A: Api> HttpTransport<A> {
             upstream_id: None,
             reply: reply(""),
             retry_after: answer.retry_after(),
+            figures: Vec::new(),
         };
         match verdict {
             Verdict::Accepted(id) => {
@@ -504,6 +579,41 @@ impl<A: Api> HttpTransport<A> {
     }
 }
 
+impl<A: Api> HttpTransport<A> {
+    async fn ask_usage(&self) -> Result<Vec<Figure>, Unread> {
+        let secrets = Secrets {
+            account: &self.secrets,
+            message: &[],
+        };
+        let hidden = |text: &str| {
+            let text = secrets.remove(text);
+            text.chars().take(MAX_EXPLANATION).collect::<String>()
+        };
+        let request = self.api.ask_usage().ok_or(Unread::NotOffered)?;
+        let mut request = request.map_err(|_| Unread::Unreadable)?;
+        let applied = self.sign_in.apply(&mut request, &*self.clock).await;
+        applied.map_err(|error| match error {
+            TokenError::Refused => Unread::Forbidden(hidden(&error.to_string())),
+            TokenError::Unavailable => Unread::Unreachable(hidden(&error.to_string())),
+        })?;
+        let response = self.client.fetch(request).await;
+        let response = response.map_err(|error| Unread::Unreachable(hidden(&error.to_string())))?;
+        let (status, headers) = (response.status.as_u16(), response.headers.clone());
+        let body = response.body().await;
+        let body = body.map_err(|error| Unread::Unreachable(hidden(&error.to_string())))?;
+        let answer = Answer {
+            status,
+            headers,
+            body,
+        };
+        self.api.usage(&answer).map_err(|unread| match unread {
+            Unread::Forbidden(text) => Unread::Forbidden(hidden(&text)),
+            Unread::Unreachable(text) => Unread::Unreachable(hidden(&text)),
+            other => other,
+        })
+    }
+}
+
 const NOT_SENT: (RecipientOutcome, RejectionLevel) = (
     RecipientOutcome::PreSubmissionFailure,
     RejectionLevel::Account,
@@ -521,9 +631,13 @@ impl<A: Api> Transport for HttpTransport<A> {
     fn test(&self) -> BoxFuture<'_, Vec<TestStep>> {
         Box::pin(self.check())
     }
+
+    fn usage(&self) -> BoxFuture<'_, Result<Vec<Figure>, Unread>> {
+        Box::pin(self.ask_usage())
+    }
 }
 
-/// Encodes chunk by chunk; only whole groups of three bytes until the last.
+/// Reads a raw message into the request around it.
 async fn encode(
     source: &dyn PayloadSource,
     before: Vec<u8>,
@@ -536,33 +650,17 @@ async fn encode(
         Encoding::Plain => size + after.len(),
         Encoding::Base64 => size.div_ceil(3) * 4 + after.len(),
     });
-    let mut push = |bytes: &[u8]| match encoding {
-        Encoding::Plain => out.extend_from_slice(bytes),
-        Encoding::Base64 => out.extend_from_slice(base64::encode(bytes).as_bytes()),
-    };
-    let mut carried: Vec<u8> = Vec::with_capacity(3);
+    let mut encoder = Base64Stream::default();
     let mut reader = source.open().await?;
     while let Some(chunk) = reader.next_chunk().await? {
-        let mut chunk = &chunk[..];
-        if !carried.is_empty() {
-            let missing = (3 - carried.len()).min(chunk.len());
-            let (start, rest) = chunk.split_at(missing);
-            carried.extend_from_slice(start);
-            chunk = rest;
-            if carried.len() < 3 {
-                continue;
+        match encoding {
+            Encoding::Plain => out.extend_from_slice(&chunk),
+            Encoding::Base64 => {
+                encoder.push(&chunk, &mut |text| out.extend_from_slice(text.as_bytes()));
             }
-            push(&carried);
-            carried.clear();
         }
-        let (whole, rest) = chunk.split_at(chunk.len() - chunk.len() % 3);
-        // In pieces, so that the encoded copy stays small.
-        for piece in whole.chunks(48 * 1024) {
-            push(piece);
-        }
-        carried.extend_from_slice(rest);
     }
-    push(&carried);
+    encoder.finish(&mut |text| out.extend_from_slice(text.as_bytes()));
     out.extend_from_slice(after);
     Ok(out)
 }

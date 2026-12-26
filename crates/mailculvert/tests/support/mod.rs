@@ -174,7 +174,7 @@ impl Installation {
                 }
             })
         };
-        let readers = [
+        let readers = vec![
             copy(Box::new(child.stdout.take().unwrap())),
             copy(Box::new(child.stderr.take().unwrap())),
         ];
@@ -196,16 +196,18 @@ impl Installation {
                 address("http_listen"),
                 address("smtp_listen"),
                 address("smtps_listen"),
+                address("https_listen"),
             ])
         })
         .await;
-        let [http, smtp, smtps] = addresses;
+        let [http, smtp, smtps, https] = addresses;
         Gateway {
             child,
             readers,
             http,
             smtp,
             smtps,
+            https,
             started_in: started.elapsed(),
         }
     }
@@ -241,11 +243,21 @@ impl Drop for Installation {
 
 pub struct Gateway {
     pub child: Child,
-    readers: [JoinHandle<()>; 2],
+    readers: Vec<JoinHandle<()>>,
     pub http: SocketAddr,
     pub smtp: SocketAddr,
     pub smtps: SocketAddr,
+    /// Port 0 when it is off.
+    pub https: SocketAddr,
     pub started_in: Duration,
+}
+
+impl Drop for Gateway {
+    /// A test that fails must not leave its gateway running.
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 impl Gateway {
@@ -260,9 +272,9 @@ impl Gateway {
             self.child.try_wait().unwrap()
         })
         .await;
-        let [out, err] = self.readers;
-        out.join().unwrap();
-        err.join().unwrap();
+        for reader in std::mem::take(&mut self.readers) {
+            reader.join().unwrap();
+        }
         status
     }
 
@@ -538,6 +550,20 @@ impl Smtp {
         address: SocketAddr,
         certificate: &CertificateDer<'static>,
     ) -> std::io::Result<Self> {
+        Self::start_tls_as("localhost", address, certificate).await
+    }
+
+    /// What the gateway has shown in the handshake.
+    pub fn certificate(&self) -> CertificateDer<'static> {
+        let (_, tls) = self.0.get_ref().get_ref();
+        tls.peer_certificates().unwrap()[0].clone().into_owned()
+    }
+
+    pub async fn start_tls_as(
+        name: &str,
+        address: SocketAddr,
+        certificate: &CertificateDer<'static>,
+    ) -> std::io::Result<Self> {
         let mut plain = Lines::new(TcpStream::connect(address).await?);
         ask(&mut plain, "").await?;
         ask(&mut plain, "EHLO client\r\n").await?;
@@ -546,7 +572,8 @@ impl Smtp {
         if !ready.starts_with("220") {
             return Err(std::io::Error::other(ready));
         }
-        let mut this = Self(Lines::new(encrypt(plain.into_inner(), certificate).await?));
+        let stream = encrypt(name, plain.into_inner(), certificate).await?;
+        let mut this = Self(Lines::new(stream));
         this.ask("EHLO client").await?;
         Ok(this)
     }
@@ -556,7 +583,7 @@ impl Smtp {
         certificate: &CertificateDer<'static>,
     ) -> std::io::Result<Self> {
         let stream = TcpStream::connect(address).await?;
-        let mut this = Self(Lines::new(encrypt(stream, certificate).await?));
+        let mut this = Self(Lines::new(encrypt("localhost", stream, certificate).await?));
         ask(&mut this.0, "").await?;
         this.ask("EHLO client").await?;
         Ok(this)
@@ -603,6 +630,7 @@ impl Smtp {
 }
 
 async fn encrypt(
+    name: &str,
     stream: TcpStream,
     certificate: &CertificateDer<'static>,
 ) -> std::io::Result<TlsStream<TcpStream>> {
@@ -614,7 +642,7 @@ async fn encrypt(
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let name = ServerName::try_from("localhost").unwrap();
+    let name = ServerName::try_from(name.to_owned()).unwrap();
     TlsConnector::from(Arc::new(config))
         .connect(name, stream)
         .await
@@ -627,6 +655,28 @@ pub fn message(token: &str) -> String {
          Subject: {SUBJECT}  {token}\r\n\r\n.{BODY}\r\n..\r\n\r\n{}\r\n b\u{fc}cher \r\n",
         "x".repeat(900)
     )
+}
+
+/// An authority that nobody knows, and a certificate of it for `localhost` with its key.
+pub fn authority() -> [String; 3] {
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+    let mut params = CertificateParams::new(Vec::new()).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let name = rcgen::DnType::CommonName;
+    params
+        .distinguished_name
+        .push(name, "Authority of the test");
+    let issuer = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let server = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    let server = server.signed_by(&key, &issuer).unwrap();
+    [issuer.pem(), server.pem(), key.serialize_pem()]
+}
+
+/// Free a moment ago, for something that needs to know its port before it starts.
+pub fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
 }
 
 // Mailpit --------------------------------------------------------------------------------
@@ -650,6 +700,12 @@ impl Mailpit {
                 .with_mapped_port(http, 8025.tcp())
         };
         Self::start_with(on).await
+    }
+
+    /// Refuses every recipient but this one with 550.
+    pub async fn start_for(recipient: &str) -> Self {
+        let only = format!("^{}$", recipient.replace('.', "\\."));
+        Self::start_with(|request| request.with_env_var("MP_SMTP_ALLOWED_RECIPIENTS", only)).await
     }
 
     async fn start_with(

@@ -16,17 +16,21 @@ use serde_json::Value;
 use utoipa::ToSchema;
 
 pub mod alerts;
+pub mod certificate;
 pub mod custody;
 pub mod directory;
 pub mod document;
 pub mod insight;
 pub mod metrics;
 pub mod operate;
+pub mod outcomes;
+pub mod personal_data;
+pub mod settings;
 pub mod sources;
 
 /// Schemas of the domain's code enums, which know nothing about OpenAPI.
 pub mod code {
-    use mailculvert_domain::{permission, quota, replay, routing, state, submission};
+    use mailculvert_domain::{outcome, permission, quota, replay, routing, state, submission};
     use utoipa::{
         PartialSchema, ToSchema,
         openapi::{ObjectBuilder, RefOr, Schema, schema::Type},
@@ -64,8 +68,8 @@ pub mod code {
         ReplayRefusal: replay::ReplayRefusal;
         Strategy: routing::Strategy;
         Weekday: quota::Weekday;
-        LimitPurpose: quota::Purpose;
-        LimitUnit: quota::Unit;
+        ReadingState: quota::ReadingState;
+        OutcomeEvent: outcome::OutcomeEvent;
     }
 }
 
@@ -161,10 +165,12 @@ pub struct Session {
     pub second_factor: Option<SecondFactorNeed>,
     /// Only those in force.
     pub grants: Vec<SessionGrant>,
+    /// Of the settings, for showing times. Such as `Asia/Jakarta`.
+    pub time_zone: String,
 }
 
-impl From<&identity::Session> for Session {
-    fn from(session: &identity::Session) -> Self {
+impl Session {
+    pub fn new(session: &identity::Session, time_zone: String) -> Self {
         Self {
             user: User {
                 id: session.user.id.to_string(),
@@ -178,6 +184,7 @@ impl From<&identity::Session> for Session {
                 identity::SecondFactorNeed::Verify => SecondFactorNeed::Verify,
             }),
             grants: session.caller.grants().map(SessionGrant::from).collect(),
+            time_zone,
         }
     }
 }
@@ -350,6 +357,16 @@ pub struct ProviderManifest {
     pub fields: Vec<ProviderField>,
     pub capture_only: bool,
     pub verification: &'static str,
+    /// Over HTTP, the gateway can ask how much the provider counts as used. Null when it cannot.
+    #[schema(required)]
+    pub usage: Option<UsageApi>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct UsageApi {
+    /// What the credentials need for it beyond sending. Then a limit follows the provider only when it says so.
+    #[schema(required)]
+    pub permission: Option<&'static str>,
 }
 
 impl From<&admin::ProviderManifest> for ProviderManifest {
@@ -380,6 +397,9 @@ impl From<&admin::ProviderManifest> for ProviderManifest {
             fields: fields.collect(),
             capture_only: manifest.capture_only,
             verification: manifest.verification,
+            usage: manifest.usage.map(|usage| UsageApi {
+                permission: usage.permission,
+            }),
         }
     }
 }

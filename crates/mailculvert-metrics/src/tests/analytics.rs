@@ -142,6 +142,7 @@ fn a_shared_limit_shows_only_what_is_left() {
     let usage = Usage {
         consumed: 900,
         reserved: 10,
+        elsewhere: 0,
     };
     let recent = RecentUse {
         since: seconds(now, -600),
@@ -154,8 +155,10 @@ fn a_shared_limit_shows_only_what_is_left() {
             limit,
             purpose: Purpose::Cap,
             scope: Scope::Instance,
+            follows_provider: false,
             version: 1,
         },
+        reading: None,
         usage,
         next_reset_at: seconds(now, 3600),
     };

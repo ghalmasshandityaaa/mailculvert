@@ -299,7 +299,9 @@ impl Db {
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Full)
-            .foreign_keys(true);
+            .foreign_keys(true)
+            // What is deleted is overwritten, so that it does not stay readable in free pages.
+            .pragma("secure_delete", "ON");
         let writer = PoolOptions::<Sqlite>::new()
             .max_connections(1)
             .idle_timeout(None)
@@ -413,6 +415,25 @@ impl Db {
             Pools::Postgres(pool) => pool.close().await,
             Pools::MySql(pool) => pool.close().await,
         }
+    }
+
+    /// Takes earlier versions of changed pages out of the write-ahead log of SQLite. Does nothing for the others,
+    /// which clean up by their own schedule.
+    pub(crate) async fn empty_log(&self) -> Result<(), Fault> {
+        let Pools::Sqlite { writer, .. } = &self.pools else {
+            return Ok(());
+        };
+        for run in 1..=MAX_RUNS {
+            let sql = "PRAGMA wal_checkpoint(TRUNCATE)";
+            let row = sqlx::query(sql).fetch_one(writer).await?;
+            if Row::Sqlite(row).int("busy")? == 0 {
+                return Ok(());
+            }
+            // Somebody still reads from it.
+            tokio::time::sleep(RETRY_STEP * 20 * run).await;
+        }
+        tracing::warn!(event = "store.log_not_emptied");
+        Ok(())
     }
 
     /// Open connections, and how many of them are idle.

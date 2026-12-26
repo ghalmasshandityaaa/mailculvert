@@ -148,7 +148,7 @@ fn verify(
 
 impl Webhooks for Connectors {
     fn max_body(&self) -> u64 {
-        max_source_size(self.shared.config.max_size)
+        max_source_size(self.shared.max_size())
     }
 
     fn admit(
@@ -196,7 +196,7 @@ struct Admitted {
 impl AdmittedWebhook for Admitted {
     fn receive(self: Box<Self>, request: WebhookRequest) -> BoxFuture<'static, WebhookAnswer> {
         Box::pin(async move {
-            if request.body.len() as u64 > max_source_size(self.shared.config.max_size) {
+            if request.body.len() as u64 > max_source_size(self.shared.max_size()) {
                 return WebhookAnswer::TooLarge;
             }
             let now = self.shared.clock.now();

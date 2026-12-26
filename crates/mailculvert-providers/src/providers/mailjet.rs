@@ -23,9 +23,13 @@ use mailculvert_app::{
     ports::{OutboundMessage, TransportKind},
     runtime::Manifest,
 };
-use mailculvert_domain::{routing::Feature, submission::EmailAddress, time::Timestamp};
+use mailculvert_domain::{
+    routing::{Feature, HiddenRecipients},
+    submission::EmailAddress,
+    time::Timestamp,
+};
 use mailculvert_smtp::client::Security;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use url::Url;
 
 use super::{
@@ -34,7 +38,9 @@ use super::{
         Answer, Api, Class, Draft, DraftBody, HttpTransport, NOT_STRUCTURED, Refusal, SignIn,
         Stored, Unsuitable, Verdict,
     },
-    brevo, cautious, invalid,
+    brevo, cautious,
+    content::file_mark,
+    invalid,
     vendor::{self, Vendor, VendorLogin},
     webhook::{
         BounceClass, EventKind, Events, Webhook, WebhookCall, WebhookEvent, WebhookRefusal,
@@ -54,9 +60,11 @@ fn manifest(transport: TransportKind) -> Option<Manifest> {
     let mut manifest = Manifest {
         max_size: Some(15_000_000),
         max_recipients: NonZeroU32::new(50),
+        hidden: HiddenRecipients::Refused,
         ..cautious()
     };
     if transport == TransportKind::Http {
+        manifest.hidden = HiddenRecipients::NotAlone;
         manifest.features.remove(&Feature::RawMime);
         manifest.features.remove(&Feature::NullSender);
     }
@@ -190,11 +198,30 @@ impl Api for Mailjet {
         if !custom.is_empty() {
             mail.insert("Headers".to_owned(), custom.into());
         }
+        let (mut shown, mut others) = (Vec::new(), Vec::new());
+        for (index, file) in content.attachments.as_slice().iter().enumerate() {
+            let mut value = json!({
+                "ContentType": file.media_type.as_str(),
+                "Filename": file.name.as_str(),
+                "Base64Content": file_mark(message, index),
+            });
+            if let Some(id) = &file.content_id {
+                value["ContentID"] = id.as_str().into();
+                shown.push(value);
+            } else {
+                others.push(value);
+            }
+        }
+        for (name, list) in [("InlinedAttachments", shown), ("Attachments", others)] {
+            if !list.is_empty() {
+                mail.insert(name.to_owned(), list.into());
+            }
+        }
         let body = Map::from_iter([("Messages".to_owned(), vec![Value::Object(mail)].into())]);
         Ok(Draft {
             url: self.url("v3.1/send")?,
             headers: headers(),
-            body: DraftBody::Whole(Value::Object(body).to_string().into_bytes()),
+            body: DraftBody::Json(Value::Object(body).to_string()),
         })
     }
 

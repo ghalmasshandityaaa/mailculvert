@@ -20,10 +20,15 @@ use std::{num::NonZeroU32, sync::Arc};
 
 use hyper::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue};
 use mailculvert_app::{
-    ports::{OutboundMessage, Reply, TransportKind},
+    ports::{OutboundMessage, Reply, TransportKind, Unread},
     runtime::Manifest,
 };
-use mailculvert_domain::{routing::Feature, submission::EmailAddress, time::Timestamp};
+use mailculvert_domain::{
+    quota::{Counted, Figure, Span},
+    routing::{Feature, HiddenRecipients},
+    submission::EmailAddress,
+    time::Timestamp,
+};
 use mailculvert_smtp::client::Security;
 use serde_json::Value;
 use url::Url;
@@ -56,6 +61,7 @@ fn manifest(transport: TransportKind) -> Option<Manifest> {
     let mut manifest = Manifest {
         max_size: Some(50_000_000),
         max_recipients: NonZeroU32::new(100),
+        hidden: HiddenRecipients::Refused,
         ..cautious()
     };
     if transport == TransportKind::Http {
@@ -260,6 +266,41 @@ impl Api for Smtp2go {
         } else {
             Err("The key may not send email.".to_owned())
         }
+    }
+
+    fn ask_usage(&self) -> Option<Result<HttpRequest, Unsuitable>> {
+        Some(url("stats/email_cycle").map(|url| HttpRequest {
+            method: Method::POST,
+            url,
+            headers: headers(),
+            body: bytes::Bytes::from_static(b"{}"),
+        }))
+    }
+
+    /// <https://developers.smtp2go.com/reference/email-cycle>
+    fn usage(&self, answer: &Answer) -> Result<Vec<Figure>, Unread> {
+        let body = answer.json();
+        let data = &body["data"];
+        if answer.status != 200 {
+            let text = data["error"].as_str().unwrap_or_default();
+            let code = data["error_code"].as_str().unwrap_or_default();
+            return Err(if code.ends_with("ENDPOINT_PERMISSION_DENIED") {
+                Unread::Forbidden(format!("HTTP {} {text}", answer.status))
+            } else {
+                answer.unread(text)
+            });
+        }
+        let used = data["cycle_used"].as_u64().ok_or(Unread::Unreadable)?;
+        let bound = |name: &str| utc(data[name].as_str()?);
+        Ok(vec![Figure {
+            span: Span::Between {
+                since: bound("cycle_start"),
+                until: bound("cycle_end"),
+            },
+            counted: Counted::Emails,
+            used: Some(used),
+            left: data["cycle_remaining"].as_u64(),
+        }])
     }
 }
 

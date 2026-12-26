@@ -14,10 +14,10 @@ export const tenancy: Answer = (call) => {
 
 const field = (name: string, label: string, extra: Partial<ProviderField> = {}): ProviderField => ({ name, label, kind: 'text', required: true, secret: false, transport: null, options: [], ...extra })
 const providers = (): ProviderManifest[] => [
-  { kind: 'smtp', name: 'SMTP server', transports: ['smtp'], capture_only: false, verification: 'Works with any provider that offers SMTP.', fields: [
+  { kind: 'smtp', name: 'SMTP server', transports: ['smtp'], capture_only: false, usage: null, verification: 'Works with any provider that offers SMTP.', fields: [
     field('host', 'Host'), field('port', 'Port', { kind: 'number' }), field('tls', 'Encryption', { kind: 'select', options: [{ value: 'implicit', label: 'TLS from the start' }, { value: 'none', label: 'None, internal network only' }] }),
     field('username', 'Username', { required: false }), field('password', 'Password', { required: false, secret: true })] },
-  { kind: 'brevo', name: 'Brevo', transports: ['http', 'smtp'], capture_only: false, verification: 'Verify the sending domain at Brevo first.', fields: [
+  { kind: 'brevo', name: 'Brevo', transports: ['http', 'smtp'], capture_only: false, usage: null, verification: 'Verify the sending domain at Brevo first.', fields: [
     field('transport', 'Connection', { kind: 'select', options: [{ value: 'http', label: 'HTTP API' }, { value: 'smtp', label: 'SMTP' }] }), field('api_key', 'API key', { secret: true, transport: 'http' }),
     field('username', 'SMTP login', { transport: 'smtp' }), field('smtp_key', 'SMTP key', { secret: true, transport: 'smtp' }), field('webhook_secret', 'Webhook secret', { required: false, secret: true })] },
 ]
@@ -35,7 +35,7 @@ export const accounts = (): Account[] => [
 /** The first account, for somebody whose workspace only uses it. */
 export const sharedAccount = (): Account => account(1, 'smtp', 'Main relay', { details_hidden: true, senders: [{ pattern: '@acme.example', verified_at: at(9000), workspace_ids: null }] })
 export const limit = (n: number, kind: QuotaLimit['owner']['kind'], owner: string, extra: Partial<QuotaLimit> = {}): QuotaLimit => ({
-  id: id('lim', n), owner: { kind, id: owner }, purpose: 'cap', unit: 'recipients', cap: 50_000, period: { kind: 'day', zone: 'UTC', at: '00:00:00' }, version: 3, is_shared: false, consumed: 38_000, reserved: 0, remaining: 12_000, next_reset_at: at(-20_000), exhausted_at: null, ...extra,
+  id: id('lim', n), owner: { kind, id: owner }, purpose: 'cap', unit: 'recipients', cap: 50_000, period: { kind: 'day', zone: 'UTC', at: '00:00:00' }, version: 3, is_shared: false, consumed: 38_000, reserved: 0, elsewhere: 0, kept_free: 0, provider_reading: null, remaining: 12_000, next_reset_at: at(-20_000), exhausted_at: null, ...extra,
 })
 
 export const projects = (): Project[] => [

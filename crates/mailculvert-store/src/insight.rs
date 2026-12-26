@@ -56,7 +56,7 @@ const fn path_context(id: &AccountId, workspace: Option<WorkspaceId>) -> FieldCo
     }
 }
 
-const fn filter_context(id: &SavedFilterId) -> FieldContext<'_> {
+pub(crate) const fn filter_context(id: &SavedFilterId) -> FieldContext<'_> {
     FieldContext {
         table: "saved_filters",
         column: "filter_enc",
@@ -263,7 +263,7 @@ impl Store {
     }
 
     async fn load_check(&self) -> Result<Option<ChainCheck>, Fault> {
-        let sql = "SELECT * FROM audit_checks WHERE id = 1";
+        let sql = "SELECT c.*, s.removed_until FROM audit_checks c JOIN audit_start s ON s.id = 1 WHERE c.id = 1";
         let row = self.db.read().await?.row(sql, &[]).await?;
         row.map(|row| {
             Ok(ChainCheck {
@@ -273,6 +273,7 @@ impl Store {
                     Some(seq) => Err(seq),
                     None => Ok(row.number("entries")?),
                 },
+                removed_until: row.opt_time("removed_until")?,
             })
         })
         .transpose()
@@ -287,6 +288,9 @@ impl Store {
         let duration = started.elapsed();
         let micros = signed(u64::try_from(duration.as_micros()).unwrap_or(u64::MAX))?;
         let entries = result.ok().map(signed).transpose()?;
+        let start = "SELECT removed_until FROM audit_start WHERE id = 1";
+        let start = self.db.read().await?.row(start, &[]).await?;
+        let start = start.ok_or(Fault::corrupt("audit_start"))?;
         let kept: Result<(), Fault> = transact!(self.db, |tx| {
             tx.execute("DELETE FROM audit_checks", &[]).await?;
             tx.execute(
@@ -306,6 +310,7 @@ impl Store {
             checked_at: now,
             duration: Duration::from_micros(micros.unsigned_abs()),
             result,
+            removed_until: start.opt_time("removed_until")?,
         })
     }
 

@@ -229,7 +229,7 @@ fn setup(plan: &Plan) -> (World, Arc<TestDispatcher>) {
         Config {
             instance: InstanceId::new(fixture::START, [5; 10]),
             lease: LEASE,
-            workers: 4,
+            settings: fixture::settings(4),
             poll: Duration::from_secs(1),
             hostname: "mx.example.com".parse().unwrap(),
         },

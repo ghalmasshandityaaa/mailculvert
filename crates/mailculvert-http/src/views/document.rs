@@ -113,8 +113,9 @@ pub struct PoolFallback {
 
 #[derive(ToSchema)]
 pub struct PolicyLimits {
-    max_attempts: u32,
-    max_elapsed_seconds: u32,
+    /// Null for the default of the settings. So is the next one.
+    max_attempts: Option<u32>,
+    max_elapsed_seconds: Option<u32>,
     cooldown_seconds: u32,
 }
 

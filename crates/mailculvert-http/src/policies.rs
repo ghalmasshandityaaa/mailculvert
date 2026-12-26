@@ -274,7 +274,14 @@ pub struct HypotheticalMessage {
     sender: String,
     /// The address in the `From` field. The sender when it is left out, so the null sender needs it.
     from: Option<String>,
+    /// Whom `To` and `Cc` name.
     recipients: Vec<String>,
+    /// Recipients whom nobody else sees.
+    #[serde(default)]
+    hidden: Vec<String>,
+    /// File names. Some providers refuse some types.
+    #[serde(default)]
+    attachments: Vec<String>,
     #[schema(value_type = code::MessageClass)]
     class: MessageClass,
     size_bytes: u64,
@@ -348,6 +355,8 @@ pub async fn simulate(
                 sender: message.sender,
                 from: message.from,
                 recipients: message.recipients,
+                hidden: message.hidden,
+                attachments: message.attachments,
                 class: message.class,
                 size: message.size_bytes,
                 credential: credential.transpose()?,

@@ -1,7 +1,8 @@
 //! The audit chain (architecture section 11).
 //!
 //! The MAC of an entry covers all its columns and the MAC of the entry before. `audit_head` names the last
-//! entry under a seal of its own, so entries missing at the end are noticed too. What nobody can notice
+//! entry under a seal of its own, so entries missing at the end are noticed too. `audit_start` does the same for
+//! the beginning, where retention removes old entries. What nobody can notice
 //! with the database alone is that all of it was replaced by an older copy.
 
 use mailculvert_app::{
@@ -9,12 +10,17 @@ use mailculvert_app::{
     ports::StoreError,
 };
 use mailculvert_crypto::{AuditMac, CryptoError, Keyring};
-use mailculvert_domain::permission::{Principal, ScopeColumns};
+use mailculvert_domain::{
+    permission::{Principal, ScopeColumns},
+    time::Timestamp,
+};
 
 use crate::{
     Store,
+    db::{End, transact},
     dialect::{Arg, Row, Tx, args},
     error::Fault,
+    history::{ENTRIES, last_removable},
 };
 
 const PAGE: i64 = 500;
@@ -237,16 +243,63 @@ impl Head {
     }
 }
 
+/// Where the chain begins. Retention moves it forward, and seals it as the end is sealed.
+struct Start {
+    seq: i64,
+    mac: [u8; 32],
+}
+
+const START: &[u8] = b"audit_start";
+
+impl Start {
+    /// `None` when the seal does not fit: then somebody else removed entries.
+    async fn load(tx: &mut Tx, keyring: &Keyring) -> Result<Option<Self>, Fault> {
+        let sql = "SELECT seq, mac, removed_until, key_version, seal FROM audit_start WHERE id = 1";
+        let Some(row) = tx.row(sql, &[]).await? else {
+            return Ok(None);
+        };
+        let seq = row.int("seq")?;
+        if seq == 0 {
+            return Ok(Some(Self { seq, mac: [0; 32] }));
+        }
+        let (Some(Ok(mac)), Some(until), Some(_)) = (
+            row.opt_bytes("mac")?.map(<[u8; 32]>::try_from),
+            row.opt_int("removed_until")?,
+            row.opt_bytes("seal")?,
+        ) else {
+            return Ok(None);
+        };
+        let seal = stored_mac(&row, "seal")?;
+        let (at, until) = (seq.to_be_bytes(), until.to_be_bytes());
+        let fields = [Some(START), Some(&at[..]), Some(&until[..])];
+        Ok(match keyring.verify_audit_mac(&mac, &fields, &seal) {
+            Ok(()) => Some(Self { seq, mac }),
+            Err(CryptoError::AuditMismatch) => None,
+            Err(error) => return Err(error.into()),
+        })
+    }
+
+    async fn move_to(tx: &mut Tx, keyring: &Keyring, last: &Row) -> Result<(), Fault> {
+        let (seq, until) = (last.int("seq")?, last.int("at")?);
+        let mac = stored_mac(last, "mac")?.mac;
+        let (at, removed) = (seq.to_be_bytes(), until.to_be_bytes());
+        let seal = keyring.audit_mac(&mac, &[Some(START), Some(&at[..]), Some(&removed[..])]);
+        tx.execute(
+            "UPDATE audit_start SET seq = ?, mac = ?, removed_until = ?, key_version = ?, seal = ? WHERE id = 1",
+            &args![seq, &mac[..], until, i64::from(seal.key_version), &seal.mac[..]],
+        )
+        .await?;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuditCheck {
-    Intact {
-        entries: u64,
-    },
+    /// Those that retention has removed do not count.
+    Intact { entries: u64 },
     /// The first place where the chain does not hold: an entry that was changed, or one that is missing,
     /// moved or added.
-    Broken {
-        seq: i64,
-    },
+    Broken { seq: i64 },
 }
 
 impl Store {
@@ -255,9 +308,42 @@ impl Store {
         Ok(self.walk_audit().await?)
     }
 
+    /// Removes the entries up to `until` from the beginning of the chain. The start is sealed again in the same
+    /// transaction, so what is left can be checked as before. Returns how many are gone.
+    pub(crate) async fn trim_audit(&self, until: Timestamp) -> Result<u64, Fault> {
+        let mut trimmed = 0;
+        loop {
+            let gone = transact!(self.db, |tx| {
+                // The lock of the chain. Its end must be genuine, or a removal would hide the trouble.
+                Head::lock(tx, &self.keyring).await?;
+                let start = Start::load(tx, &self.keyring).await?.ok_or_else(|| {
+                    tracing::error!(event = "audit.chain_broken");
+                    Fault::corrupt("audit chain")
+                })?;
+                let last = last_removable(tx, until).await?.min(start.seq + ENTRIES);
+                if last <= start.seq {
+                    return Ok(End::Rollback(0));
+                }
+                let sql = "SELECT seq, at, mac, key_version FROM audit_entries WHERE seq = ?";
+                let last = tx.row(sql, &args![last]).await?;
+                // A gap is for the check to find.
+                let last = last.ok_or(Fault::corrupt("audit chain"))?;
+                Start::move_to(tx, &self.keyring, &last).await?;
+                let sql = "DELETE FROM audit_entries WHERE seq <= ?";
+                Ok(End::Commit(
+                    tx.execute(sql, &args![last.int("seq")?]).await?,
+                ))
+            })?;
+            trimmed += gone;
+            if gone < ENTRIES.unsigned_abs() {
+                return Ok(trimmed);
+            }
+        }
+    }
+
     pub(crate) async fn walk_audit(&self) -> Result<AuditCheck, Fault> {
-        let mut tx = self.db.read().await?;
-        // One statement, so that head and last entry belong together.
+        // Of one moment, so that start, entries and end belong together also while retention removes some.
+        let mut tx = self.db.snapshot().await?;
         let row = tx
             .row(
                 "SELECT h.seq, h.mac, h.key_version, h.seal,
@@ -272,7 +358,10 @@ impl Store {
             last_seq = row.opt_int("last_seq")?;
         }
 
-        let (mut seq, mut mac) = (0_i64, [0; 32]);
+        let Some(start) = Start::load(&mut tx, &self.keyring).await? else {
+            return Ok(AuditCheck::Broken { seq: 1 });
+        };
+        let (mut seq, mut mac) = (start.seq, start.mac);
         let mut below = i64::MIN;
         let end = head.as_ref().map_or(i64::MAX, |head| head.seq);
         loop {
@@ -305,10 +394,10 @@ impl Store {
             }
         }
         let ends_well = head.is_some_and(|head| head.seq == seq && head.mac == mac)
-            && last_seq.unwrap_or(0) == seq;
+            && last_seq.unwrap_or(start.seq) == seq;
         Ok(if ends_well {
             AuditCheck::Intact {
-                entries: seq.unsigned_abs(),
+                entries: (seq - start.seq).unsigned_abs(),
             }
         } else {
             AuditCheck::Broken { seq: seq + 1 }

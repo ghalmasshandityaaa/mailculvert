@@ -566,10 +566,169 @@ pub enum StructuredBody {
     Html { html: BodyRef },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidAttachment {
+    #[error(
+        "the file name is empty, longer than 200 bytes, or has characters that a file cannot have everywhere"
+    )]
+    Name,
+    #[error("the content type is not of the form type/subtype, or is one for whole messages")]
+    MediaType,
+    #[error("a content ID has 1 to 127 letters, digits or characters of .-_@+")]
+    ContentId,
+    #[error("a content ID is given more than once")]
+    RepeatedContentId,
+    #[error("a message has at most 50 attachments")]
+    TooMany,
+    #[error("an inline attachment needs an HTML body that shows it")]
+    NothingShowsIt,
+}
+
+macro_rules! checked_text {
+    ($($(#[$doc:meta])* $name:ident($error:ident): $check:expr;)+) => {$(
+        $(#[$doc])*
+        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+        #[serde(try_from = "String")]
+        pub struct $name(String);
+
+        impl $name {
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = InvalidAttachment;
+
+            fn try_from(text: String) -> Result<Self, InvalidAttachment> {
+                let check: fn(&str) -> bool = $check;
+                if check(&text) {
+                    Ok(Self(text))
+                } else {
+                    Err(InvalidAttachment::$error)
+                }
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = InvalidAttachment;
+
+            fn from_str(text: &str) -> Result<Self, InvalidAttachment> {
+                text.to_owned().try_into()
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(&self.0)
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "[{} bytes]", self.0.len())
+            }
+        }
+    )+};
+}
+
+checked_text! {
+    /// The name that a reader saves the file under. Never a path, and shown as it is: no character
+    /// changes the direction of writing, which could make a program look like a picture.
+    FileName(Name): is_file_name;
+
+    /// `type/subtype` without parameters. Not `multipart` or `message`: those may not be base64
+    /// (RFC 2046 section 5.2.1), and a reader would open them as mail.
+    MediaType(MediaType): is_media_type;
+
+    /// What the HTML names as `cid:`, without angle brackets.
+    ContentId(ContentId): is_content_id;
+}
+
+fn is_file_name(name: &str) -> bool {
+    let is_bad = |c: char| {
+        c.is_control()
+            || r#"<>:"/\|?*"#.contains(c)
+            || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    // Windows drops spaces and dots at the end, so the name would become another one.
+    (1..=200).contains(&name.len())
+        && !name.starts_with(char::is_whitespace)
+        && !name.ends_with(|c: char| c.is_whitespace() || c == '.')
+        && !name.chars().any(is_bad)
+}
+
+fn is_media_type(text: &str) -> bool {
+    // RFC 6838 section 4.2.
+    let is_name = |name: &str| {
+        (1..=127).contains(&name.len())
+            && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b))
+    };
+    text.split_once('/').is_some_and(|(kind, subtype)| {
+        let is_mail = ["multipart", "message"]
+            .iter()
+            .any(|mail| kind.eq_ignore_ascii_case(mail));
+        is_name(kind) && is_name(subtype) && !is_mail
+    })
+}
+
+fn is_content_id(text: &str) -> bool {
+    (1..=127).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_@+".contains(&b))
+}
+
+/// A file that goes with a structured message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Attachment {
+    pub name: FileName,
+    pub media_type: MediaType,
+    /// Set for a picture that the HTML shows.
+    pub content_id: Option<ContentId>,
+    pub body: BodyRef,
+}
+
+/// The files of a message in the order in which they are stored: first those that the HTML shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<Attachment>")]
+pub struct Attachments(Vec<Attachment>);
+
+impl TryFrom<Vec<Attachment>> for Attachments {
+    type Error = InvalidAttachment;
+
+    fn try_from(mut files: Vec<Attachment>) -> Result<Self, InvalidAttachment> {
+        if files.len() > Self::MAX {
+            return Err(InvalidAttachment::TooMany);
+        }
+        let mut seen = BTreeSet::new();
+        let mut ids = files.iter().filter_map(|file| file.content_id.as_ref());
+        if !ids.all(|id| seen.insert(id)) {
+            return Err(InvalidAttachment::RepeatedContentId);
+        }
+        files.sort_by_key(|file| file.content_id.is_none());
+        Ok(Self(files))
+    }
+}
+
+impl Attachments {
+    pub const MAX: usize = 50;
+
+    pub fn as_slice(&self) -> &[Attachment] {
+        &self.0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StructuredContent {
     pub from: HeaderMailbox,
+    /// Whom `from` shows: its address, and every other one that its name spells out.
+    pub authors: Authors,
     #[serde(default)]
     pub reply_to: Vec<HeaderMailbox>,
     #[serde(default)]
@@ -580,6 +739,8 @@ pub struct StructuredContent {
     #[serde(default)]
     pub headers: Headers,
     pub body: StructuredBody,
+    #[serde(default)]
+    pub attachments: Attachments,
 }
 
 /// The addresses that a message shows as its author, in `From` and `Sender`. At least one.
@@ -691,7 +852,7 @@ impl SubmissionParts {
     pub fn authors(&self) -> &[EmailAddress] {
         match &self.content {
             Content::RawMime(raw) => raw.authors.as_slice(),
-            Content::Structured(content) => std::slice::from_ref(&content.from.address),
+            Content::Structured(content) => content.authors.as_slice(),
         }
     }
 }
@@ -795,6 +956,7 @@ mod tests {
                     name: Some("secret-name".parse().unwrap()),
                     address: address("secret-from@example.com"),
                 },
+                authors: address("secret-from@example.com").into(),
                 reply_to: vec![],
                 to: vec![],
                 cc: vec![],
@@ -803,8 +965,105 @@ mod tests {
                     .try_into()
                     .unwrap(),
                 body: StructuredBody::Text { text: body },
+                attachments: vec![file("secret-file.pdf", None)].try_into().unwrap(),
             })),
         }
+    }
+
+    fn file(name: &str, content_id: Option<&str>) -> Attachment {
+        Attachment {
+            name: name.parse().unwrap(),
+            media_type: "application/pdf".parse().unwrap(),
+            content_id: content_id.map(|id| id.parse().unwrap()),
+            body: BodyRef {
+                sha256: [0; 32],
+                size: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn a_file_name_is_no_path_and_reads_as_it_is() {
+        for good in [
+            "a",
+            "Rechnung März 2026.pdf",
+            ".profile",
+            "請求書.pdf",
+            "a'b;c%d.txt",
+        ] {
+            assert!(good.parse::<FileName>().is_ok(), "{good}");
+        }
+        let long = "x".repeat(201);
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "C:x",
+            "a\"b",
+            "a\r\nb",
+            "a\0",
+            " a",
+            "a ",
+            "a.exe.",
+            "photo\u{202e}gpj.exe",
+            "a\u{2066}b",
+            "a\u{200f}b",
+            "a\u{2028}b",
+            &long,
+        ] {
+            assert!(bad.parse::<FileName>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_media_type_has_two_names_and_is_no_mail() {
+        for good in [
+            "application/pdf",
+            "image/svg+xml",
+            "application/vnd.ms-excel",
+        ] {
+            assert!(good.parse::<MediaType>().is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "pdf",
+            "a/",
+            "/b",
+            "a/b/c",
+            "text/plain; charset=utf-8",
+            "a/b\r\nX: y",
+            "a /b",
+            "message/rfc822",
+            "Multipart/mixed",
+            "text/\"x\"",
+            "tëxt/plain",
+        ] {
+            assert!(bad.parse::<MediaType>().is_err(), "{bad:?}");
+        }
+        for bad in ["", "a b", "<a@b>", "a>\r\nX: y", "a\"b"] {
+            assert!(bad.parse::<ContentId>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn what_the_html_shows_comes_first_and_has_its_own_id() {
+        let files = [
+            file("a", None),
+            file("b", Some("b")),
+            file("c", None),
+            file("d", Some("d")),
+        ];
+        let sorted = Attachments::try_from(files.to_vec()).unwrap();
+        let names = sorted.as_slice().iter().map(|file| file.name.as_str());
+        assert_eq!(names.collect::<String>(), "bdac");
+        let twice = vec![file("a", Some("x")), file("b", Some("x"))];
+        let repeated = Err(InvalidAttachment::RepeatedContentId);
+        assert_eq!(Attachments::try_from(twice), repeated);
+        let many = |count| Attachments::try_from(vec![file("a", None); count]);
+        assert!(many(50).is_ok());
+        assert_eq!(many(51), Err(InvalidAttachment::TooMany));
     }
 
     #[test]

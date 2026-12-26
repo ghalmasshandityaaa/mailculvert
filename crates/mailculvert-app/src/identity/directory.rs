@@ -381,7 +381,13 @@ pub struct Expiring {
 /// an administrator alone does not let a program decide who else gets in.
 pub const FOR_PEOPLE: mailculvert_domain::permission::PermissionSet = {
     use mailculvert_domain::permission::{Permission as P, PermissionSet};
-    PermissionSet::of(&[P::MemberManage, P::RoleManage, P::SettingsManage])
+    // Nothing can ask a program for the verification that an erasure needs.
+    PermissionSet::of(&[
+        P::MemberManage,
+        P::RoleManage,
+        P::SettingsManage,
+        P::PersonalDataManage,
+    ])
 };
 
 /// The builtin role as a service account holds it.
@@ -706,6 +712,7 @@ mod tests {
                         Permission::MemberManage
                             | Permission::RoleManage
                             | Permission::SettingsManage
+                            | Permission::PersonalDataManage
                     );
                 assert_eq!(held.contains(*permission), expected, "{role} {permission}");
             }

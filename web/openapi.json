@@ -10,6 +10,45 @@
     "version": "0.1.0"
   },
   "paths": {
+    "/.well-known/acme-challenge/{token}": {
+      "get": {
+        "tags": [
+          "certificate"
+        ],
+        "summary": "For the certificate authority. The answer is no secret.",
+        "operationId": "challenge",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/accounts": {
       "get": {
         "tags": [
@@ -1372,6 +1411,520 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Backups"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/budgets": {
+      "get": {
+        "tags": [
+          "quotas"
+        ],
+        "summary": "The budgets of the caller's scopes. One that is wider also covers others, and is not listed.",
+        "operationId": "list",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "environment",
+            "in": "query",
+            "description": "Only together with `project_id`.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Environment"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_Budget"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "quotas"
+        ],
+        "summary": "Also needs `provider.read` on the instance when mail in it may go through a priced account that the instance\nshares, because the price of such an account is not shown to its users.",
+        "operationId": "create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateBudget"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Budget"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/budgets/{id}": {
+      "get": {
+        "tags": [
+          "quotas"
+        ],
+        "operationId": "read",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Budget"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "quotas"
+        ],
+        "summary": "Owner, currency and time zone stay, and so does what was spent. Mail that waits for money goes on when there is\nenough now.",
+        "operationId": "change",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeBudget"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Budget"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "quotas"
+        ],
+        "operationId": "delete",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/certificate": {
+      "get": {
+        "tags": [
+          "certificate"
+        ],
+        "summary": "What the gateway that answers shows to its clients, and how the renewal goes. Never the private key.",
+        "operationId": "read",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TlsCertificate"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/certificate/renew": {
+      "post": {
+        "tags": [
+          "certificate"
+        ],
+        "summary": "Orders a new certificate now. 409 when the certificate is not managed, and 429 while the authority wants no\norders.",
+        "operationId": "renew",
+        "responses": {
+          "202": {},
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/configuration/export": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Settings, provider accounts without secrets, routing policies and limits, as a file for another installation.\nAlso needs `provider.manage`, `route.manage` and `quota.manage` for the whole instance.",
+        "operationId": "export",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/configuration/import": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "All of the file, or nothing. 412 when the file or this installation changed since the preview.",
+        "operationId": "import",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportConfiguration"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportedConfiguration"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/configuration/import/preview": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Checks the file as a whole and names everything that is wrong. Changes nothing.",
+        "operationId": "preview_import",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewImport"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportedConfiguration"
                 }
               }
             }
@@ -3596,6 +4149,73 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/limits/{id}/readings": {
+      "post": {
+        "tags": [
+          "quotas"
+        ],
+        "summary": "Corrects the count by what the provider shows, for an account through which others send too. Afterwards no more\nis free than either side says. It replaces the reading before it, so it can also give back what that one took,\nbut never what the gateway itself counted. `elsewhere` of the answer is the difference.",
+        "operationId": "state_usage",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StateUsage"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaLimit"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
             "content": {
               "application/json": {
                 "schema": {
@@ -5894,6 +6514,454 @@
         }
       }
     },
+    "/api/v1/outcome-targets": {
+      "get": {
+        "tags": [
+          "outcomes"
+        ],
+        "operationId": "list",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "environment",
+            "in": "query",
+            "description": "Only together with `project_id`.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Environment"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_OutcomeTarget"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "outcomes"
+        ],
+        "summary": "One of each kind for a project environment. The signing secret is shown only here, and only when the gateway\nmade it.",
+        "operationId": "create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTarget"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangedTarget"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/outcome-targets/{id}": {
+      "put": {
+        "tags": [
+          "outcomes"
+        ],
+        "summary": "Replaces the settings. Another address must be confirmed again. Whoever changes a target answers for the\naddresses that it shows. Switched off, it forgets what waits.",
+        "operationId": "change",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TargetSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangedTarget"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "outcomes"
+        ],
+        "operationId": "remove",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/outcome-targets/{id}/code": {
+      "post": {
+        "tags": [
+          "outcomes"
+        ],
+        "summary": "Sends a code to the address of a mail target, at most once a minute.",
+        "operationId": "send_code",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {},
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/outcome-targets/{id}/confirm": {
+      "post": {
+        "tags": [
+          "outcomes"
+        ],
+        "summary": "Takes the code that the address got. Five wrong ones, or 30 minutes, end it.",
+        "operationId": "confirm",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmTarget"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutcomeTarget"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/outcome-targets/{id}/test": {
+      "post": {
+        "tags": [
+          "outcomes"
+        ],
+        "summary": "Calls the webhook once with `type` `test` and no events.",
+        "operationId": "test",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TargetTest"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/overview": {
       "get": {
         "tags": [
@@ -5952,6 +7020,177 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Overview"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/personal-data/erase": {
+      "post": {
+        "tags": [
+          "personal data"
+        ],
+        "summary": "Takes the address and the content out of messages that have ended. Counts and times stay. It cannot be undone.",
+        "operationId": "erase",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ErasePerson"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErasedData"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/personal-data/export": {
+      "post": {
+        "tags": [
+          "personal data"
+        ],
+        "summary": "All of it as one file, without content and without the addresses of others. Audited without the address.",
+        "operationId": "export",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PersonOf"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalDataFile"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/personal-data/find": {
+      "post": {
+        "tags": [
+          "personal data"
+        ],
+        "summary": "How much there is and from when, what would stay after an erasure, and what waits. Audited without the address.",
+        "operationId": "find",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PersonOf"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalFindings"
                 }
               }
             }
@@ -9758,6 +10997,310 @@
         }
       }
     },
+    "/api/v1/settings": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "The settings that count in every gateway, and which of them this one overrides.",
+        "operationId": "read",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CurrentSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Makes a new version. Every gateway follows it within seconds.",
+        "operationId": "change",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CurrentSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/settings/preview": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "What would change, and what would be deleted because of it. Changes nothing.",
+        "operationId": "preview",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsEffects"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/settings/startup": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "The configuration that this gateway was started with. A secret or an address of a database is only `set`.",
+        "operationId": "startup",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_StartupValue"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/settings/versions": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Newest first, each with what it changed.",
+        "operationId": "versions",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_SettingsVersion"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/settings/versions/{version}/restore": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Goes back to the values of an earlier version, 0 for the defaults. That makes a new version.",
+        "operationId": "restore",
+        "parameters": [
+          {
+            "name": "version",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CurrentSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/setup": {
       "get": {
         "tags": [
@@ -12876,6 +14419,37 @@
         },
         "additionalProperties": false
       },
+      "AttachedFile": {
+        "type": "object",
+        "required": [
+          "name",
+          "content_type",
+          "content"
+        ],
+        "properties": {
+          "content": {
+            "type": "string",
+            "format": "byte",
+            "description": "Base64 in one line, with padding."
+          },
+          "content_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For a picture that `html` shows with `<img src=\"cid:...\">`."
+          },
+          "content_type": {
+            "type": "string",
+            "description": "Such as `application/pdf`, without parameters."
+          },
+          "name": {
+            "type": "string",
+            "description": "With its extension and without a path."
+          }
+        },
+        "additionalProperties": false
+      },
       "Attempt": {
         "type": "object",
         "required": [
@@ -12989,7 +14563,8 @@
           "duration_ms",
           "intact",
           "entries",
-          "broken_at"
+          "broken_at",
+          "removed_until"
         ],
         "properties": {
           "broken_at": {
@@ -13018,6 +14593,13 @@
           },
           "intact": {
             "type": "boolean"
+          },
+          "removed_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Retention has removed the entries up to this time. Null when all are there."
           }
         }
       },
@@ -13409,6 +14991,185 @@
           "half_open"
         ]
       },
+      "Budget": {
+        "type": "object",
+        "description": "Money for a calendar month, by the prices of the accounts at the time of sending. An estimate, never an invoice.",
+        "required": [
+          "id",
+          "owner",
+          "amount",
+          "spent",
+          "reserved",
+          "spent_percent",
+          "currency",
+          "zone",
+          "stops",
+          "counted_from",
+          "resets_at",
+          "forecast",
+          "uncounted_account_ids",
+          "version"
+        ],
+        "properties": {
+          "amount": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Money",
+                "description": "Amounts are null when mail may go through an account that the instance shares and whose price the caller\nmay not see."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "counted_from": {
+            "type": "string",
+            "description": "What was sent before does not count."
+          },
+          "currency": {
+            "type": "string"
+          },
+          "forecast": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BudgetForecast",
+                "description": "Null in the first day."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "owner": {
+            "$ref": "#/components/schemas/BudgetOwnerRef"
+          },
+          "reserved": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Money",
+                "description": "For attempts that run now."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resets_at": {
+            "type": "string"
+          },
+          "spent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Money"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "spent_percent": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "stops": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MessageClass"
+            },
+            "description": "Mail of these classes waits when nothing is left. All other mail goes on."
+          },
+          "uncounted_account_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Enabled accounts whose mail does not count, because they have no price or one in another currency. Empty\nwhen the amounts are left out."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "zone": {
+            "type": "string",
+            "description": "Of the calendar whose months count."
+          }
+        }
+      },
+      "BudgetForecast": {
+        "type": "object",
+        "description": "How the month ends if money is spent like so far.",
+        "required": [
+          "spent",
+          "spent_percent",
+          "reached_at"
+        ],
+        "properties": {
+          "reached_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Null when the budget lasts."
+          },
+          "spent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Money"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "spent_percent": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "BudgetOwnerRef": {
+        "type": "object",
+        "required": [
+          "kind",
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "account",
+              "workspace",
+              "project"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "CertificateSource": {
+        "type": "string",
+        "enum": [
+          "generated",
+          "files",
+          "managed"
+        ]
+      },
+      "CertificateState": {
+        "type": "string",
+        "enum": [
+          "waiting",
+          "ordering",
+          "active",
+          "failing"
+        ]
+      },
       "ChangeAccountAccess": {
         "type": "object",
         "required": [
@@ -13520,6 +15281,27 @@
         },
         "additionalProperties": false
       },
+      "ChangeBudget": {
+        "type": "object",
+        "required": [
+          "amount_micros",
+          "stops"
+        ],
+        "properties": {
+          "amount_micros": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "stops": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MessageClass"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
       "ChangeGrant": {
         "type": "object",
         "properties": {
@@ -13560,6 +15342,21 @@
           "cap": {
             "type": "integer",
             "format": "int64",
+            "minimum": 0
+          },
+          "follows_provider": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "kept_free": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Stays when it is left out, like the next one.",
             "minimum": 0
           },
           "period": {
@@ -13665,6 +15462,43 @@
         },
         "additionalProperties": false
       },
+      "ChangeSettings": {
+        "type": "object",
+        "required": [
+          "changes",
+          "reason"
+        ],
+        "properties": {
+          "changes": {
+            "type": "object",
+            "description": "Only what changes, by section and name: `{\"retention\": {\"body_days\": 7}}`."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Kept with the version and in the audit trail, so without personal data."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ChangedTarget": {
+        "type": "object",
+        "required": [
+          "target",
+          "secret"
+        ],
+        "properties": {
+          "secret": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For checking the signatures. Only when the gateway just made it, and only this once."
+          },
+          "target": {
+            "$ref": "#/components/schemas/OutcomeTarget"
+          }
+        }
+      },
       "ChannelOption": {
         "type": "object",
         "required": [
@@ -13750,6 +15584,18 @@
           "pending",
           "failed"
         ]
+      },
+      "ConfirmTarget": {
+        "type": "object",
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       },
       "ConfirmTotp": {
         "type": "object",
@@ -13937,6 +15783,45 @@
         },
         "additionalProperties": false
       },
+      "CreateBudget": {
+        "type": "object",
+        "required": [
+          "owner",
+          "amount",
+          "zone",
+          "stops"
+        ],
+        "properties": {
+          "amount": {
+            "$ref": "#/components/schemas/Money",
+            "description": "For each calendar month. Only accounts with a price in this currency count."
+          },
+          "owner": {
+            "$ref": "#/components/schemas/BudgetOwnerRef"
+          },
+          "spent_before_micros": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Millionths that this month has cost already. Left out, the budget counts from now.",
+            "minimum": 0
+          },
+          "stops": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MessageClass"
+            },
+            "description": "Mail of these classes waits when the money is spent, until the next month. Empty to only watch."
+          },
+          "zone": {
+            "type": "string",
+            "description": "IANA name of the time zone in which months begin."
+          }
+        },
+        "additionalProperties": false
+      },
       "CreateCredential": {
         "type": "object",
         "required": [
@@ -14101,6 +15986,19 @@
           "cap": {
             "type": "integer",
             "format": "int64",
+            "minimum": 0
+          },
+          "follows_provider": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Asks the provider regularly how much it counts. Left out, that happens when the credentials that send are\nenough for it."
+          },
+          "kept_free": {
+            "type": "integer",
+            "format": "int64",
+            "description": "A part of the cap that others need who send through the same provider account.",
             "minimum": 0
           },
           "owner": {
@@ -14301,6 +16199,40 @@
         },
         "additionalProperties": false
       },
+      "CreateTarget": {
+        "type": "object",
+        "required": [
+          "project_id",
+          "environment",
+          "destination",
+          "events",
+          "enabled"
+        ],
+        "properties": {
+          "destination": {
+            "$ref": "#/components/schemas/TargetDestination"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/Environment"
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OutcomeEvent"
+            }
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "shows_addresses": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
       "Credential": {
         "type": "object",
         "required": [
@@ -14387,6 +16319,52 @@
           "smtp"
         ]
       },
+      "CurrentSettings": {
+        "type": "object",
+        "required": [
+          "version",
+          "settings",
+          "changed_by",
+          "changed_at",
+          "reason",
+          "pinned"
+        ],
+        "properties": {
+          "changed_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "changed_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A user or service account. Null for the defaults."
+          },
+          "pinned": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PinnedSetting"
+            }
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "settings": {
+            "$ref": "#/components/schemas/SettingsDocument"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "For `If-Match`. 0 while these are the defaults."
+          }
+        }
+      },
       "CustomRole": {
         "type": "object",
         "required": [
@@ -14419,6 +16397,30 @@
               "null"
             ],
             "description": "Null for a role that every workspace can use."
+          }
+        }
+      },
+      "DashboardSettings": {
+        "type": "object",
+        "required": [
+          "session_idle_minutes",
+          "session_hours",
+          "time_zone"
+        ],
+        "properties": {
+          "session_hours": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "session_idle_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "time_zone": {
+            "type": "string",
+            "description": "Such as `Asia/Jakarta`. Only for showing times."
           }
         }
       },
@@ -14672,6 +16674,57 @@
           }
         }
       },
+      "DeliverySettings": {
+        "type": "object",
+        "required": [
+          "workers",
+          "attempt_timeout_seconds",
+          "connect_timeout_seconds",
+          "default_max_attempts",
+          "default_max_elapsed_seconds",
+          "max_message_bytes",
+          "disk_reserve_mb"
+        ],
+        "properties": {
+          "attempt_timeout_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "connect_timeout_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "default_max_attempts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "For routing policies that name none. So is the next one.",
+            "minimum": 0
+          },
+          "default_max_elapsed_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "disk_reserve_mb": {
+            "type": "integer",
+            "format": "int32",
+            "description": "0 turns the check off.",
+            "minimum": 0
+          },
+          "max_message_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "workers": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
       "DeliveryVerdict": {
         "type": "string",
         "enum": [
@@ -14839,6 +16892,34 @@
           }
         }
       },
+      "EarlierCopies": {
+        "type": "object",
+        "description": "Copies that no erasure reaches.",
+        "required": [
+          "backups",
+          "backups_until",
+          "previous_database"
+        ],
+        "properties": {
+          "backups": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Backup files that this installation knows of. All of them can hold the data.",
+            "minimum": 0
+          },
+          "backups_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "By when they are gone at the present schedule. Null with backups: somebody has to delete them."
+          },
+          "previous_database": {
+            "type": "boolean",
+            "description": "The database that the installation moved away from still exists."
+          }
+        }
+      },
       "EditAccount": {
         "type": "object",
         "required": [
@@ -14893,6 +16974,17 @@
         },
         "additionalProperties": false
       },
+      "EffectName": {
+        "type": "string",
+        "enum": [
+          "bodies_deleted",
+          "messages_deleted",
+          "quarantine_deleted",
+          "sign_ins_deleted",
+          "audit_entries_deleted",
+          "sessions_ended"
+        ]
+      },
       "EffectivePermission": {
         "type": "object",
         "required": [
@@ -14908,6 +17000,13 @@
             "$ref": "#/components/schemas/Permission"
           }
         }
+      },
+      "ElsewhereName": {
+        "type": "string",
+        "enum": [
+          "member",
+          "sender"
+        ]
       },
       "EngineName": {
         "type": "string",
@@ -14941,6 +17040,85 @@
           "staging",
           "development"
         ]
+      },
+      "ErasePerson": {
+        "type": "object",
+        "required": [
+          "workspace_id",
+          "address",
+          "cancel_waiting",
+          "do_not_mail",
+          "reason"
+        ],
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "cancel_waiting": {
+            "type": "boolean",
+            "description": "Cancels messages to or from the address that have not ended, for all their recipients."
+          },
+          "do_not_mail": {
+            "type": "boolean",
+            "description": "Keeps a hash of the address, which only refuses mail to it. Without it, suppressions of the address go too."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Kept in the audit trail, so without the name of the person."
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ErasedData": {
+        "type": "object",
+        "required": [
+          "messages",
+          "suppressions",
+          "saved_searches",
+          "cancelled",
+          "complete",
+          "waiting",
+          "earlier_copies"
+        ],
+        "properties": {
+          "cancelled": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "complete": {
+            "type": "boolean",
+            "description": "False when there was no time for all of it. Send the same request again."
+          },
+          "earlier_copies": {
+            "$ref": "#/components/schemas/EarlierCopies"
+          },
+          "messages": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "saved_searches": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "suppressions": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Entries that were removed, or that have only a hash now.",
+            "minimum": 0
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Messages that have not ended, and so were not touched.",
+            "minimum": 0
+          }
+        }
       },
       "EventStatus": {
         "type": "object",
@@ -15014,6 +17192,154 @@
           }
         }
       },
+      "ExportedMessage": {
+        "type": "object",
+        "description": "Says nothing about other people, only the domain of the sender.",
+        "required": [
+          "id",
+          "project_id",
+          "environment",
+          "class",
+          "state",
+          "created_at",
+          "finished_at",
+          "size_bytes",
+          "sender_domain",
+          "is_author",
+          "received",
+          "content_stored"
+        ],
+        "properties": {
+          "class": {
+            "$ref": "#/components/schemas/MessageClass"
+          },
+          "content_stored": {
+            "type": "boolean",
+            "description": "The body can be read with `GET /api/v1/messages/{id}/source`. It can name other people."
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/Environment"
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "is_author": {
+            "type": "boolean",
+            "description": "The person is the sender or an author."
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "received": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ExportedReceipt",
+                "description": "Null when the person only sent it."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sender_domain": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "state": {
+            "$ref": "#/components/schemas/MessageState"
+          }
+        }
+      },
+      "ExportedReceipt": {
+        "type": "object",
+        "description": "The person as a recipient.",
+        "required": [
+          "state",
+          "reason",
+          "smtp_code",
+          "enhanced_code",
+          "updated_at",
+          "events"
+        ],
+        "properties": {
+          "enhanced_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReportedEvent"
+            },
+            "description": "What the provider reported."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "smtp_code": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "state": {
+            "$ref": "#/components/schemas/RecipientState"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        }
+      },
+      "ExportedSuppression": {
+        "type": "object",
+        "required": [
+          "project_id",
+          "reason",
+          "created_at",
+          "expires_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Null for the whole workspace."
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
       "Factors": {
         "type": "object",
         "required": [
@@ -15047,6 +17373,48 @@
         "enum": [
           "bounce",
           "complaint"
+        ]
+      },
+      "FoundData": {
+        "type": "object",
+        "required": [
+          "kind",
+          "count",
+          "first_at",
+          "last_at"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "first_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/FoundName"
+          },
+          "last_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "FoundName": {
+        "type": "string",
+        "enum": [
+          "messages_received",
+          "messages_sent",
+          "message_contents",
+          "provider_events",
+          "suppressions",
+          "saved_searches"
         ]
       },
       "Grant": {
@@ -15141,6 +17509,13 @@
           "size_bytes"
         ],
         "properties": {
+          "attachments": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "File names. Some providers refuse some types."
+          },
           "class": {
             "$ref": "#/components/schemas/MessageClass"
           },
@@ -15160,6 +17535,13 @@
             ],
             "description": "The address in the `From` field. The sender when it is left out, so the null sender needs it."
           },
+          "hidden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Recipients whom nobody else sees."
+          },
           "raw_mime": {
             "type": "boolean",
             "description": "Submitted as MIME, which not every provider takes."
@@ -15168,7 +17550,8 @@
             "type": "array",
             "items": {
               "type": "string"
-            }
+            },
+            "description": "Whom `To` and `Cc` name."
           },
           "sender": {
             "type": "string",
@@ -15274,6 +17657,62 @@
           }
         }
       },
+      "ImportAction": {
+        "type": "string",
+        "enum": [
+          "create",
+          "change",
+          "keep"
+        ]
+      },
+      "ImportConfiguration": {
+        "type": "object",
+        "required": [
+          "file",
+          "fingerprint",
+          "reason"
+        ],
+        "properties": {
+          "file": {
+            "type": "object"
+          },
+          "fingerprint": {
+            "type": "string",
+            "description": "From the preview of this file."
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ImportItem": {
+        "type": "object",
+        "required": [
+          "kind",
+          "action",
+          "name",
+          "differences"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ImportAction"
+          },
+          "differences": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PolicyDifference"
+            }
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ImportedKind"
+          },
+          "name": {
+            "type": "string",
+            "description": "What it is or belongs to, such as `Shop / Main relay`. Empty for the settings."
+          }
+        }
+      },
       "ImportSuppressions": {
         "type": "object",
         "required": [
@@ -15309,6 +17748,42 @@
           }
         },
         "additionalProperties": false
+      },
+      "ImportedConfiguration": {
+        "type": "object",
+        "required": [
+          "fingerprint",
+          "items",
+          "effects"
+        ],
+        "properties": {
+          "effects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SettingsEffect"
+            },
+            "description": "What the settings of the file do."
+          },
+          "fingerprint": {
+            "type": "string",
+            "description": "Stands for the file and for what is here. The import wants the one of its preview."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ImportItem"
+            }
+          }
+        }
+      },
+      "ImportedKind": {
+        "type": "string",
+        "enum": [
+          "settings",
+          "account",
+          "policy",
+          "limit"
+        ]
       },
       "InAppNotice": {
         "type": "object",
@@ -15530,15 +18005,15 @@
               "string",
               "null"
             ],
-            "description": "Of the limit, account, source or credential."
+            "description": "Of the limit, account, source, credential or budget."
           },
           "kind": {
             "type": "string",
-            "description": "`limit`, `queue`, `account`, `environment`, `source`, `credential`, `budget`, `disk`, `storage`,\n`audit_chain`, `metrics` or `backup`."
+            "description": "`limit`, `queue`, `account`, `environment`, `source`, `credential`, `budget`, `disk`, `storage`,\n`audit_chain`, `metrics`, `backup` or `certificate`."
           },
           "scope": {
             "type": "object",
-            "description": "Of a queue, an environment or a budget.",
+            "description": "Of a queue or an environment.",
             "additionalProperties": {
               "type": "string"
             },
@@ -15993,13 +18468,19 @@
         "required": [
           "at",
           "consumed",
-          "reserved"
+          "reserved",
+          "elsewhere"
         ],
         "properties": {
           "at": {
             "type": "string"
           },
           "consumed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "elsewhere": {
             "type": "integer",
             "format": "int64",
             "minimum": 0
@@ -16020,6 +18501,7 @@
       },
       "LimitUnit": {
         "type": "string",
+        "description": "The unit of a limit. A budget counts money.",
         "enum": [
           "messages",
           "recipients",
@@ -16172,6 +18654,49 @@
           },
           "zone": {
             "type": "string"
+          }
+        }
+      },
+      "ManagedCertificate": {
+        "type": "object",
+        "required": [
+          "state",
+          "authority",
+          "names",
+          "last_error",
+          "failed_at",
+          "next_attempt_at"
+        ],
+        "properties": {
+          "authority": {
+            "type": "string",
+            "description": "Address of the directory of the authority."
+          },
+          "failed_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the last attempt failed, in the words of the authority if it gave any."
+          },
+          "names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "That the configuration asks for."
+          },
+          "next_attempt_at": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/CertificateState"
           }
         }
       },
@@ -17158,6 +19683,157 @@
           }
         }
       },
+      "OutcomeDestination": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The secret is never shown again.",
+            "required": [
+              "url",
+              "allow_internal_destination",
+              "kind"
+            ],
+            "properties": {
+              "allow_internal_destination": {
+                "type": "boolean"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "webhook"
+                ]
+              },
+              "url": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "from",
+              "to",
+              "verified_at",
+              "kind"
+            ],
+            "properties": {
+              "from": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "mail"
+                ]
+              },
+              "to": {
+                "type": "string"
+              },
+              "verified_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "When somebody confirmed the address. Until then it gets nothing but the code."
+              }
+            }
+          }
+        ]
+      },
+      "OutcomeEvent": {
+        "type": "string",
+        "enum": [
+          "failed",
+          "provider_accepted",
+          "delivered",
+          "bounced",
+          "complained"
+        ]
+      },
+      "OutcomeTarget": {
+        "type": "object",
+        "required": [
+          "id",
+          "workspace_id",
+          "project_id",
+          "environment",
+          "destination",
+          "events",
+          "enabled",
+          "shows_addresses",
+          "version",
+          "waiting",
+          "failures",
+          "problem",
+          "last_sent_at",
+          "lost"
+        ],
+        "properties": {
+          "destination": {
+            "$ref": "#/components/schemas/OutcomeDestination"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/Environment"
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OutcomeEvent"
+            }
+          },
+          "failures": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Failed calls in a row.",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_sent_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lost": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Events that were dropped because they could not be delivered within a day.",
+            "minimum": 0
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the last call failed. Empty after one that worked."
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "shows_addresses": {
+            "type": "boolean",
+            "description": "Asked for. It counts while the one who set it up may read addresses."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Events that are not delivered yet.",
+            "minimum": 0
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        }
+      },
       "Overview": {
         "type": "object",
         "description": "A part that is null needs a permission that the caller does not have.",
@@ -17601,6 +20277,133 @@
                     "string",
                     "null"
                   ]
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
+      "Page_Budget": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "Money for a calendar month, by the prices of the accounts at the time of sending. An estimate, never an invoice.",
+              "required": [
+                "id",
+                "owner",
+                "amount",
+                "spent",
+                "reserved",
+                "spent_percent",
+                "currency",
+                "zone",
+                "stops",
+                "counted_from",
+                "resets_at",
+                "forecast",
+                "uncounted_account_ids",
+                "version"
+              ],
+              "properties": {
+                "amount": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Money",
+                      "description": "Amounts are null when mail may go through an account that the instance shares and whose price the caller\nmay not see."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "counted_from": {
+                  "type": "string",
+                  "description": "What was sent before does not count."
+                },
+                "currency": {
+                  "type": "string"
+                },
+                "forecast": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/BudgetForecast",
+                      "description": "Null in the first day."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "owner": {
+                  "$ref": "#/components/schemas/BudgetOwnerRef"
+                },
+                "reserved": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Money",
+                      "description": "For attempts that run now."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "resets_at": {
+                  "type": "string"
+                },
+                "spent": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Money"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "spent_percent": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "stops": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MessageClass"
+                  },
+                  "description": "Mail of these classes waits when nothing is left. All other mail goes on."
+                },
+                "uncounted_account_ids": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Enabled accounts whose mail does not count, because they have no price or one in another currency. Empty\nwhen the amounts are left out."
+                },
+                "version": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "zone": {
+                  "type": "string",
+                  "description": "Of the calendar whose months count."
                 }
               }
             }
@@ -18424,13 +21227,19 @@
               "required": [
                 "at",
                 "consumed",
-                "reserved"
+                "reserved",
+                "elsewhere"
               ],
               "properties": {
                 "at": {
                   "type": "string"
                 },
                 "consumed": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "elsewhere": {
                   "type": "integer",
                   "format": "int64",
                   "minimum": 0
@@ -18677,6 +21486,109 @@
           }
         }
       },
+      "Page_OutcomeTarget": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "workspace_id",
+                "project_id",
+                "environment",
+                "destination",
+                "events",
+                "enabled",
+                "shows_addresses",
+                "version",
+                "waiting",
+                "failures",
+                "problem",
+                "last_sent_at",
+                "lost"
+              ],
+              "properties": {
+                "destination": {
+                  "$ref": "#/components/schemas/OutcomeDestination"
+                },
+                "enabled": {
+                  "type": "boolean"
+                },
+                "environment": {
+                  "$ref": "#/components/schemas/Environment"
+                },
+                "events": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/OutcomeEvent"
+                  }
+                },
+                "failures": {
+                  "type": "integer",
+                  "format": "int32",
+                  "description": "Failed calls in a row.",
+                  "minimum": 0
+                },
+                "id": {
+                  "type": "string"
+                },
+                "last_sent_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "lost": {
+                  "type": "integer",
+                  "format": "int64",
+                  "description": "Events that were dropped because they could not be delivered within a day.",
+                  "minimum": 0
+                },
+                "problem": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Why the last call failed. Empty after one that worked."
+                },
+                "project_id": {
+                  "type": "string"
+                },
+                "shows_addresses": {
+                  "type": "boolean",
+                  "description": "Asked for. It counts while the one who set it up may read addresses."
+                },
+                "version": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "waiting": {
+                  "type": "integer",
+                  "format": "int64",
+                  "description": "Events that are not delivered yet.",
+                  "minimum": 0
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
       "Page_PolicyDifference": {
         "type": "object",
         "required": [
@@ -18830,7 +21742,8 @@
                 "transports",
                 "fields",
                 "capture_only",
-                "verification"
+                "verification",
+                "usage"
               ],
               "properties": {
                 "capture_only": {
@@ -18853,6 +21766,17 @@
                   "items": {
                     "type": "string"
                   }
+                },
+                "usage": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/UsageApi",
+                      "description": "Over HTTP, the gateway can ask how much the provider counts as used. Null when it cannot."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "verification": {
                   "type": "string"
@@ -19238,6 +22162,9 @@
                 "is_shared",
                 "consumed",
                 "reserved",
+                "elsewhere",
+                "kept_free",
+                "provider_reading",
                 "remaining",
                 "next_reset_at",
                 "exhausted_at"
@@ -19256,6 +22183,15 @@
                   "format": "int64",
                   "minimum": 0
                 },
+                "elsewhere": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int64",
+                  "description": "What the provider counted beyond `consumed`, because others send through the same account.",
+                  "minimum": 0
+                },
                 "exhausted_at": {
                   "type": [
                     "string",
@@ -19270,6 +22206,15 @@
                   "type": "boolean",
                   "description": "Others use it too. Then only what is left is shown, and the next fields are null."
                 },
+                "kept_free": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int64",
+                  "description": "Left to those others. What they used comes out of it first.",
+                  "minimum": 0
+                },
                 "next_reset_at": {
                   "type": "string"
                 },
@@ -19278,6 +22223,17 @@
                 },
                 "period": {
                   "$ref": "#/components/schemas/Period"
+                },
+                "provider_reading": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/ProviderReading",
+                      "description": "Null when the gateway does not ask the provider."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "purpose": {
                   "$ref": "#/components/schemas/LimitPurpose"
@@ -19659,6 +22615,64 @@
           }
         }
       },
+      "Page_SettingsVersion": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "version",
+                "settings",
+                "changed_by",
+                "changed_at",
+                "reason",
+                "differences"
+              ],
+              "properties": {
+                "changed_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "changed_by": {
+                  "type": "string"
+                },
+                "differences": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PolicyDifference"
+                  },
+                  "description": "Against the version before."
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "settings": {
+                  "$ref": "#/components/schemas/SettingsDocument"
+                },
+                "version": {
+                  "type": "integer",
+                  "format": "int64"
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
       "Page_SignInEvent": {
         "type": "object",
         "required": [
@@ -19743,6 +22757,52 @@
                 "reads_local_file": {
                   "type": "boolean",
                   "description": "It reads from the disk of the gateway, which an instance administrator has to approve."
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque. Valid only with the same filter."
+          }
+        }
+      },
+      "Page_StartupValue": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "key",
+                "value",
+                "source",
+                "change"
+              ],
+              "properties": {
+                "change": {
+                  "$ref": "#/components/schemas/StartupChangeName"
+                },
+                "key": {
+                  "type": "string"
+                },
+                "source": {
+                  "$ref": "#/components/schemas/StartupSourceName"
+                },
+                "value": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Null when it is not set. `set` for what is not shown, such as a database address."
                 }
               }
             }
@@ -20387,11 +23447,119 @@
           "incident.acknowledge",
           "audit.read",
           "export.create",
+          "personal_data.manage",
           "settings.manage",
           "storage.manage",
           "backup.manage",
           "key.manage"
         ]
+      },
+      "PersonOf": {
+        "type": "object",
+        "required": [
+          "workspace_id",
+          "address"
+        ],
+        "properties": {
+          "address": {
+            "type": "string",
+            "description": "Complete."
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "PersonalDataFile": {
+        "type": "object",
+        "description": "Only describes the file, which is written piece by piece.",
+        "required": [
+          "workspace_id",
+          "address",
+          "exported_at",
+          "suppressions",
+          "messages"
+        ],
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "exported_at": {
+            "type": "string"
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExportedMessage"
+            }
+          },
+          "suppressions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExportedSuppression"
+            }
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        }
+      },
+      "PersonalFindings": {
+        "type": "object",
+        "description": "Counts and times, and nothing of the content.",
+        "required": [
+          "found",
+          "waiting",
+          "elsewhere",
+          "earlier_copies"
+        ],
+        "properties": {
+          "earlier_copies": {
+            "$ref": "#/components/schemas/EarlierCopies"
+          },
+          "elsewhere": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ElsewhereName"
+            },
+            "description": "Parts of the configuration that an erasure does not change."
+          },
+          "found": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FoundData"
+            }
+          },
+          "waiting": {
+            "$ref": "#/components/schemas/WaitingMessages"
+          }
+        }
+      },
+      "PinnedSetting": {
+        "type": "object",
+        "description": "A stored setting that a start-up key of this gateway goes before.",
+        "required": [
+          "path",
+          "value",
+          "key"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The start-up key."
+          },
+          "path": {
+            "type": "string",
+            "description": "Such as `delivery.workers`."
+          },
+          "value": {
+            "type": "integer",
+            "format": "int32",
+            "description": "What counts in this gateway.",
+            "minimum": 0
+          }
+        }
       },
       "PolicyBinding": {
         "type": "object",
@@ -20495,8 +23663,6 @@
       "PolicyLimits": {
         "type": "object",
         "required": [
-          "max_attempts",
-          "max_elapsed_seconds",
           "cooldown_seconds"
         ],
         "properties": {
@@ -20506,12 +23672,19 @@
             "minimum": 0
           },
           "max_attempts": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int32",
+            "description": "Null for the default of the settings. So is the next one.",
             "minimum": 0
           },
           "max_elapsed_seconds": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int32",
             "minimum": 0
           }
@@ -20707,6 +23880,19 @@
           }
         }
       },
+      "PreviewImport": {
+        "type": "object",
+        "required": [
+          "file"
+        ],
+        "properties": {
+          "file": {
+            "type": "object",
+            "description": "As it was exported."
+          }
+        },
+        "additionalProperties": false
+      },
       "PreviewReplay": {
         "type": "object",
         "description": "Either `message_ids` with 1 to 200 messages, or `filter`, which takes the first 200 it finds.",
@@ -20742,6 +23928,27 @@
               "string",
               "null"
             ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "PreviewSettings": {
+        "type": "object",
+        "properties": {
+          "changes": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "As in the change."
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Instead of `changes`: what going back to this version would do."
           }
         },
         "additionalProperties": false
@@ -20937,7 +24144,8 @@
           "transports",
           "fields",
           "capture_only",
-          "verification"
+          "verification",
+          "usage"
         ],
         "properties": {
           "capture_only": {
@@ -20961,6 +24169,17 @@
               "type": "string"
             }
           },
+          "usage": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UsageApi",
+                "description": "Over HTTP, the gateway can ask how much the provider counts as used. Null when it cannot."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "verification": {
             "type": "string"
           }
@@ -20978,6 +24197,41 @@
           },
           "value": {
             "type": "string"
+          }
+        }
+      },
+      "ProviderReading": {
+        "type": "object",
+        "description": "How asking the provider for its own count goes.",
+        "required": [
+          "state",
+          "detail",
+          "read_at",
+          "next_at"
+        ],
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the provider said, if it refused."
+          },
+          "next_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "read_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last answer that could be read."
+          },
+          "state": {
+            "$ref": "#/components/schemas/ReadingState"
           }
         }
       },
@@ -21541,6 +24795,9 @@
           "is_shared",
           "consumed",
           "reserved",
+          "elsewhere",
+          "kept_free",
+          "provider_reading",
           "remaining",
           "next_reset_at",
           "exhausted_at"
@@ -21559,6 +24816,15 @@
             "format": "int64",
             "minimum": 0
           },
+          "elsewhere": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "What the provider counted beyond `consumed`, because others send through the same account.",
+            "minimum": 0
+          },
           "exhausted_at": {
             "type": [
               "string",
@@ -21573,6 +24839,15 @@
             "type": "boolean",
             "description": "Others use it too. Then only what is left is shown, and the next fields are null."
           },
+          "kept_free": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Left to those others. What they used comes out of it first.",
+            "minimum": 0
+          },
           "next_reset_at": {
             "type": "string"
           },
@@ -21581,6 +24856,17 @@
           },
           "period": {
             "$ref": "#/components/schemas/Period"
+          },
+          "provider_reading": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProviderReading",
+                "description": "Null when the gateway does not ask the provider."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "purpose": {
             "$ref": "#/components/schemas/LimitPurpose"
@@ -21630,6 +24916,17 @@
             "description": "The process can do its work."
           }
         }
+      },
+      "ReadingState": {
+        "type": "string",
+        "enum": [
+          "waiting",
+          "read",
+          "no_match",
+          "forbidden",
+          "unreachable",
+          "unreadable"
+        ]
       },
       "RecentLogs": {
         "type": "object",
@@ -21828,6 +25125,21 @@
           }
         }
       },
+      "ReportedEvent": {
+        "type": "object",
+        "required": [
+          "at",
+          "kind"
+        ],
+        "properties": {
+          "at": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          }
+        }
+      },
       "ResolveUnknown": {
         "type": "object",
         "required": [
@@ -21914,6 +25226,18 @@
           }
         }
       },
+      "RestoreSettings": {
+        "type": "object",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "RestoredDecision": {
         "type": "string",
         "enum": [
@@ -21952,6 +25276,53 @@
           }
         },
         "additionalProperties": false
+      },
+      "RetentionSettings": {
+        "type": "object",
+        "required": [
+          "body_days",
+          "history_days",
+          "quarantine_days",
+          "sign_in_days",
+          "log_days",
+          "audit_days"
+        ],
+        "properties": {
+          "audit_days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Null keeps the audit trail for ever.",
+            "minimum": 0
+          },
+          "body_days": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "history_days": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "log_days": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "quarantine_days": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "sign_in_days": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
       },
       "RotateCredential": {
         "type": "object",
@@ -22822,7 +26193,8 @@
           "csrf_token",
           "verified_at",
           "second_factor",
-          "grants"
+          "grants",
+          "time_zone"
         ],
         "properties": {
           "csrf_token": {
@@ -22846,6 +26218,10 @@
                 "type": "null"
               }
             ]
+          },
+          "time_zone": {
+            "type": "string",
+            "description": "Of the settings, for showing times. Such as `Asia/Jakarta`."
           },
           "user": {
             "$ref": "#/components/schemas/User"
@@ -22919,6 +26295,108 @@
           }
         },
         "additionalProperties": false
+      },
+      "SettingsDocument": {
+        "type": "object",
+        "required": [
+          "retention",
+          "delivery",
+          "smtp",
+          "dashboard"
+        ],
+        "properties": {
+          "dashboard": {
+            "$ref": "#/components/schemas/DashboardSettings"
+          },
+          "delivery": {
+            "$ref": "#/components/schemas/DeliverySettings"
+          },
+          "retention": {
+            "$ref": "#/components/schemas/RetentionSettings"
+          },
+          "smtp": {
+            "$ref": "#/components/schemas/SmtpSettings"
+          }
+        }
+      },
+      "SettingsEffect": {
+        "type": "object",
+        "description": "Of what is there now, and would go within the hour.",
+        "required": [
+          "kind",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "kind": {
+            "$ref": "#/components/schemas/EffectName"
+          }
+        }
+      },
+      "SettingsEffects": {
+        "type": "object",
+        "required": [
+          "differences",
+          "effects"
+        ],
+        "properties": {
+          "differences": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PolicyDifference"
+            }
+          },
+          "effects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SettingsEffect"
+            },
+            "description": "Without what nothing happens to."
+          }
+        }
+      },
+      "SettingsVersion": {
+        "type": "object",
+        "required": [
+          "version",
+          "settings",
+          "changed_by",
+          "changed_at",
+          "reason",
+          "differences"
+        ],
+        "properties": {
+          "changed_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "changed_by": {
+            "type": "string"
+          },
+          "differences": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PolicyDifference"
+            },
+            "description": "Against the version before."
+          },
+          "reason": {
+            "type": "string"
+          },
+          "settings": {
+            "$ref": "#/components/schemas/SettingsDocument"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
       },
       "Setup": {
         "type": "object",
@@ -23246,6 +26724,49 @@
             "minimum": 0
           },
           "tls_port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "SmtpSettings": {
+        "type": "object",
+        "required": [
+          "max_sessions",
+          "max_sessions_per_address",
+          "sign_in_timeout_seconds",
+          "command_timeout_seconds",
+          "data_timeout_seconds",
+          "message_timeout_seconds"
+        ],
+        "properties": {
+          "command_timeout_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "data_timeout_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_sessions": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_sessions_per_address": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "message_timeout_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "sign_in_timeout_seconds": {
             "type": "integer",
             "format": "int32",
             "minimum": 0
@@ -23712,6 +27233,84 @@
           }
         }
       },
+      "StartupChangeName": {
+        "type": "string",
+        "enum": [
+          "restart",
+          "restart_and_ports"
+        ]
+      },
+      "StartupSourceName": {
+        "type": "string",
+        "enum": [
+          "default",
+          "file",
+          "variable"
+        ]
+      },
+      "StartupValue": {
+        "type": "object",
+        "required": [
+          "key",
+          "value",
+          "source",
+          "change"
+        ],
+        "properties": {
+          "change": {
+            "$ref": "#/components/schemas/StartupChangeName"
+          },
+          "key": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/StartupSourceName"
+          },
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Null when it is not set. `set` for what is not shown, such as a database address."
+          }
+        }
+      },
+      "StateUsage": {
+        "type": "object",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "read_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it showed that, at most a day ago. Now, if it is left out."
+          },
+          "reason": {
+            "type": "string"
+          },
+          "remaining": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "used": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "What the provider shows as used in the current period, or `remaining`. Exactly one of them.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "StepStatus": {
         "type": "string",
         "enum": [
@@ -24032,12 +27631,20 @@
       },
       "StructuredMessage": {
         "type": "object",
-        "description": "The envelope is taken from `from`, `to`, `cc` and `bcc`. For attachments send raw MIME.",
+        "description": "The envelope is taken from `from`, `to`, `cc` and `bcc`.",
         "required": [
           "from",
           "subject"
         ],
         "properties": {
+          "attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AttachedFile"
+            },
+            "description": "The size limit counts them as Base64.",
+            "maxItems": 50
+          },
           "bcc": {
             "type": "array",
             "items": {
@@ -24216,6 +27823,64 @@
           }
         }
       },
+      "TargetDestination": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Gets a signed call.",
+            "required": [
+              "url",
+              "kind"
+            ],
+            "properties": {
+              "allow_internal_destination": {
+                "type": "boolean",
+                "description": "Lets the URL lead into your own network. Needs `settings.manage` and a recent verification."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "webhook"
+                ]
+              },
+              "secret": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "`whsec_` and 24 to 64 bytes in Base64. Left out, the one so far stays while the URL does, and\notherwise the gateway makes one."
+              },
+              "url": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Gets a report, at most every 15 minutes, once somebody has confirmed the address.",
+            "required": [
+              "from",
+              "to",
+              "kind"
+            ],
+            "properties": {
+              "from": {
+                "type": "string",
+                "description": "An address that an account of the project may send as."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "mail"
+                ]
+              },
+              "to": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
       "TargetRequest": {
         "type": "object",
         "required": [
@@ -24227,6 +27892,52 @@
           }
         },
         "additionalProperties": false
+      },
+      "TargetSettings": {
+        "type": "object",
+        "required": [
+          "destination",
+          "events",
+          "enabled"
+        ],
+        "properties": {
+          "destination": {
+            "$ref": "#/components/schemas/TargetDestination"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OutcomeEvent"
+            },
+            "description": "At least one. For mail only `failed`, `bounced` and `complained`."
+          },
+          "shows_addresses": {
+            "type": "boolean",
+            "description": "Complete addresses of recipients. Needs `message.read_sensitive`, and ends when you lose it."
+          }
+        },
+        "additionalProperties": false
+      },
+      "TargetTest": {
+        "type": "object",
+        "required": [
+          "ok",
+          "problem"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
       },
       "TestAlertChannel": {
         "type": "object",
@@ -24283,6 +27994,44 @@
           },
           "summary": {
             "type": "string"
+          }
+        }
+      },
+      "TlsCertificate": {
+        "type": "object",
+        "required": [
+          "source",
+          "names",
+          "expires_at",
+          "managed"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "managed": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ManagedCertificate",
+                "description": "Null when the configuration asks no authority."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "In the certificate that is in use."
+          },
+          "source": {
+            "$ref": "#/components/schemas/CertificateSource"
           }
         }
       },
@@ -24400,6 +28149,21 @@
           }
         }
       },
+      "UsageApi": {
+        "type": "object",
+        "required": [
+          "permission"
+        ],
+        "properties": {
+          "permission": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the credentials need for it beyond sending. Then a limit follows the provider only when it says so."
+          }
+        }
+      },
       "User": {
         "type": "object",
         "required": [
@@ -24467,6 +28231,27 @@
           "oldest_at": {
             "type": "string",
             "description": "When the oldest one was accepted."
+          }
+        }
+      },
+      "WaitingMessages": {
+        "type": "object",
+        "required": [
+          "messages",
+          "with_others"
+        ],
+        "properties": {
+          "messages": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Not sent yet, or on hold. An erasure leaves them alone unless it cancels them first.",
+            "minimum": 0
+          },
+          "with_others": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Of these, with other recipients too. A cancellation takes the message from all of them.",
+            "minimum": 0
           }
         }
       },

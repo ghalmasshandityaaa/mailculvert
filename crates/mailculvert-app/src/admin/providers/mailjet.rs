@@ -7,6 +7,7 @@ pub(super) const FORM: ProviderManifest = ProviderManifest {
     fields: &[TRANSPORT, API_KEY, SECRET_KEY, REGION, WEBHOOK_SECRET],
     capture_only: false,
     verification: "Validate the sender or domain in Mailjet first.",
+    usage: None,
     fixed: &[],
 };
 

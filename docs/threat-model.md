@@ -98,6 +98,10 @@ Paths are below `crates/`, without the prefix `mailculvert-`: `smtp/src/data.rs`
 | Stored password sent to a new server | `app/src/tenancy/accounts.rs`, `DESTINATION`; `app/src/sources.rs`, `SourceDraft::check` | `an_edit_never_takes_a_password_elsewhere`, `a_stored_password_never_follows_a_source_to_another_server` | A01 |
 | Gateway used to look around in DNS | Own domains only, 10 checks in 10 minutes for each person, 2 at once: `app/src/insight/domains.rs`; 20 seconds and 100 questions each: `providers/src/dns.rs` | none | A01, API4 |
 | Markup or mentions in an alert | `alerts/src/channel/http.rs`; `alerts/src/notice.rs`, `clean` | `a_name_cannot_be_anything_but_text` | A05 |
+| Mail to strangers because of a failure (backscatter) | The destination is a setting and never comes from a message, and an address must be confirmed: `app/src/outcomes.rs`, `check`; `store/src/outcomes.rs`, `LISTENS` | `a_final_failure_is_told_to_the_application_and_to_nobody_else`, `an_address_is_confirmed_with_its_code` | A06 |
+| Reports about reports without end | Mail of the gateway itself has no events: `store/src/journal.rs`, `recipients` | `nobody_hears_about_mail_of_the_gateway_itself` | API4 |
+| Recipients shown to an application that may not see them | Masked, and the right is looked up for each call: `store/src/outcomes.rs`, `claim` | `an_address_is_shown_while_whoever_asked_may_read_it` | A01, API3 |
+| Hidden recipient shown to another one | The manifest and the adapter: `providers/src/providers/content.rs`, `address` | `HttpKit::run` for every provider: `hides_what_the_manifest_says` | A01 |
 
 ### People and permissions
 
@@ -142,7 +146,11 @@ Paths are below `crates/`, without the prefix `mailculvert-`: `smtp/src/data.rs`
 | Encrypted value moved to another row or tenant | The place is authenticated: `crypto/src/envelope.rs`, `open_field` | `opens_only_in_its_own_place`, `a_body_opens_only_for_its_own_payload_and_tenant` | A04, A08 |
 | Key files that others can read, or that are links | `crypto/src/keyring.rs`, `check_private` | `refuses_unsafe_permissions_and_links` | A02 |
 | Data left under an old key | `store/src/rotate.rs`. A value is replaced only if it is unchanged | `a_rotation_leaves_nothing_under_the_old_key`, `every_encrypted_column_is_counted`, `killed_at_every_step_of_a_rotation` | A04 |
-| Audit entries changed, moved or removed | Chain with a sealed end: `store/src/audit.rs` | `every_changed_column_is_found`, `removed_moved_and_added_entries_are_found` | A08, A09 |
+| Audit entries changed, moved or removed | Chain with a sealed start and end: `store/src/audit.rs` | `every_changed_column_is_found`, `removed_moved_and_added_entries_are_found`, `the_audit_trail_holds_after_its_beginning_went` | A08, A09 |
+| Personal data kept for longer than needed | Retention: `store/src/history.rs`, `purge_history`; erasure: `store/src/personal_data.rs` | `a_shorter_retention_deletes_what_its_preview_counted`, `an_erased_person_is_nowhere` | A06 |
+| Data of a person shown to another workspace | `app/src/personal_data.rs`; the hash of an address differs in each workspace | `a_person_is_found_exported_and_erased` | A01, API1 |
+| Retention shortened to destroy evidence | Recent verification, a version with the author, and at least 90 days of audit trail: `app/src/settings.rs`, `change` | `one_of_two_administrators_changes_the_settings` | A07, A09 |
+| Secret or half a configuration in an import or export | `app/src/configuration.rs`; one transaction: `store/src/configuration.rs`, `import` | `a_configuration_moves_as_a_whole_or_not_at_all` | A02, A08 |
 | Damaged, cut or foreign backup | `store/src/archive.rs`, `Reader`; a restore needs an empty database: `store/src/restore.rs`, `prepare` | `a_damaged_cut_or_foreign_backup_changes_nothing` | A08 |
 | Old mail sent after a restore | All unfinished mail is paused: `store/src/restore.rs`, `settle_backup` | `a_backup_under_load_restores_everything_and_sends_nothing` | A06 |
 | Two databases in use after a move | Role and epoch checked in every writing transaction: `store/src/db.rs`, `admit`; `store/src/moves.rs`, `switch` | `a_move_under_load_loses_and_repeats_nothing`, `killed_at_every_step_of_a_move`, `retired_database_gives_no_work` | A08, A10 |
@@ -182,8 +190,9 @@ Paths are below `crates/`, without the prefix `mailculvert-`: `smtp/src/data.rs`
 
 - A database URL with `sslmode=require`, `sslmode=disable`, `ssl-mode=REQUIRED` or `ssl-mode=PREFERRED` turns the check of the server off. The same holds for an internal database without TLS that was approved in the dashboard. The log says `storage.server_not_verified` for a URL.
 - After a restore, credentials, grants and tokens that were revoked since the backup work again. Revoke them once more.
-- Three columns stay readable: `users.email`, `account_senders.pattern` and `credentials.allowed_senders`. So do the domains of senders and recipients. The metrics database is not encrypted. It holds counts with the IDs of workspaces, projects and accounts, but no addresses.
+- Columns with the configuration stay readable: `users.email`, `invitations.email`, `account_senders.pattern`, `credentials.allowed_senders` and `sources.senders`. So do IP addresses of sign-ins, answers of providers, and the domains of senders and recipients. The metrics database is not encrypted. It holds counts with the IDs of workspaces, projects and accounts, but no addresses.
 - Deleting the old database after a move deletes its rows. Copies can stay in free pages, logs and backups of that database. Bodies and secrets in them are encrypted; the readable columns are not.
+- An erasure does not reach backups, logs of the database server and providers. [privacy.md](privacy.md) lists what to do about them. After a restore, repeat the erasures that came after the backup.
 - A core dump can hold keys and mail. The compose files turn dumps off; with `docker run` add `--ulimit core=0`, and without a container use `ulimit -c 0`. The compose files set no memory limit, because the right one depends on your largest messages.
 - Limits on sign-in attempts and connections are counted by each gateway for itself, and start again with it. Behind address translation many SMTP clients share one address, and so its limits.
 - Events of Brevo, Postmark, Mailjet and SMTP2GO are protected by the secret in their address only. For Mailgun, the memory of calls it has seen is lost on a restart and is not shared between gateways. Keep these addresses private and use HTTPS.

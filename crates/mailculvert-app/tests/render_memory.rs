@@ -15,8 +15,9 @@ use mailculvert_app::{
 use mailculvert_domain::{
     id::{CredentialId, MessageId},
     submission::{
-        BodyRef, Content, ContractVersion, DeliveryMode, EnvelopeSender, HeaderMailbox, Headers,
-        MessageClass, Origin, StructuredBody, StructuredContent, SubmissionParts,
+        Attachments, BodyRef, Content, ContractVersion, DeliveryMode, EnvelopeSender,
+        HeaderMailbox, Headers, MessageClass, Origin, StructuredBody, StructuredContent,
+        SubmissionParts,
     },
 };
 use mailculvert_testkit::fixture;
@@ -77,12 +78,14 @@ async fn a_body_of_25_mib_is_not_buffered() {
         };
         let content = StructuredContent {
             from: from.clone(),
+            authors: from.address.clone().into(),
             reply_to: vec![],
             to: vec![],
             cc: vec![],
             subject: "Large".parse().unwrap(),
             headers: Headers::default(),
             body: StructuredBody::Html { html },
+            attachments: Attachments::default(),
         };
         let parts = SubmissionParts {
             version: ContractVersion::V1,

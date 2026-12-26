@@ -3,16 +3,15 @@
 use std::collections::BTreeSet;
 
 use bytes::{Bytes, BytesMut};
-use mail_parser::MessageParser;
-use mailculvert_app::ports::{
-    BoxFuture, OutboundMessage, PayloadReader, PayloadSource, StoreError,
+use mailculvert_app::{
+    header::{head_end, named, split},
+    ports::{BoxFuture, OutboundMessage, PayloadReader, PayloadSource, StoreError},
+    render::{Stored as Bodies, bodies},
 };
 use mailculvert_domain::submission::{
-    BodyRef, Content, EmailAddress, HeaderMailbox, StructuredBody, StructuredContent,
+    Attachment, Content, EmailAddress, HeaderMailbox, StructuredContent,
 };
-
-/// More than any accepted header, which is limited at submission.
-const MAX_HEAD: usize = 1024 * 1024;
+use mailculvert_smtp::base64;
 
 /// A stored raw message without its `Bcc` field and with `prefix`, complete header lines, in front.
 ///
@@ -58,31 +57,6 @@ impl PayloadReader for Rejoined {
     }
 }
 
-/// Reads until the header is complete. The first part can hold the beginning of the body.
-async fn split(source: &dyn PayloadSource) -> Result<(Bytes, Box<dyn PayloadReader>), StoreError> {
-    let mut reader = source.open().await?;
-    let mut head = BytesMut::new();
-    while head_end(&head) == head.len() {
-        match reader.next_chunk().await? {
-            Some(chunk) => head.extend_from_slice(&chunk),
-            None => break,
-        }
-        if head.len() > MAX_HEAD && head_end(&head) == head.len() {
-            return Err(StoreError::Corrupt("the message header has no end"));
-        }
-    }
-    Ok((head.freeze(), reader))
-}
-
-/// Where the last header line ends: before the empty line, or at the end of the text.
-fn head_end(text: &[u8]) -> usize {
-    if text.starts_with(b"\r\n") {
-        return 0;
-    }
-    let end = text.windows(4).position(|four| four == b"\r\n\r\n");
-    end.map_or(text.len(), |at| at + 2)
-}
-
 /// Each field with its continuation lines, then everything from the empty line on.
 fn fields(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     let (mut head, mut body) = text.split_at(head_end(text));
@@ -113,70 +87,137 @@ fn is_bcc(field: &[u8]) -> bool {
 ///
 /// For vendors that take the recipients from the header, or do not say what they do with the ones
 /// that only the envelope has. They could otherwise skip a hidden recipient, or send again to
-/// somebody who already has the message or is suppressed.
+/// somebody who already has the message or is suppressed. The route avoids such an account before it
+/// comes to this; see [`HiddenRecipients::Refused`].
+///
+/// [`HiddenRecipients::Refused`]: mailculvert_domain::routing::HiddenRecipients::Refused
 pub async fn header_names_all(message: &OutboundMessage<'_>) -> Result<bool, StoreError> {
-    let (head, _) = split(message.body).await?;
-    let parsed = MessageParser::default().parse_headers(&head[..]);
-    let Some(parsed) = parsed else {
-        return Ok(false);
-    };
-    let mut named = BTreeSet::new();
-    for list in [parsed.to(), parsed.cc()].into_iter().flatten() {
-        for mailbox in list.mailboxes() {
-            let Some(address) = mailbox
-                .address()
-                .and_then(|a| a.parse::<EmailAddress>().ok())
-            else {
-                return Ok(false);
-            };
-            named.insert(address);
-        }
-    }
+    let named: BTreeSet<_> = named(message.body).await?.into_iter().collect();
     Ok(named == message.recipients.iter().cloned().collect())
 }
 
-/// Text and HTML of a structured message. The payload holds the text and then the HTML.
+/// Text and HTML of a structured message.
 #[derive(Default)]
 pub struct Texts {
     pub text: Option<String>,
     pub html: Option<String>,
 }
 
-/// `None` when the message is not structured.
+/// `None` when the message is not structured. The reader has the files left.
 pub async fn read_structured<'a>(
     message: &OutboundMessage<'a>,
-) -> Result<Option<(&'a StructuredContent, Texts)>, StoreError> {
+) -> Result<Option<(&'a StructuredContent, Texts, Bodies)>, StoreError> {
     let Content::Structured(content) = message.content else {
         return Ok(None);
     };
-    let (text, html) = match content.body {
-        StructuredBody::TextAndHtml { text, html } => (Some(text), Some(html)),
-        StructuredBody::Text { text } => (Some(text), None),
-        StructuredBody::Html { html } => (None, Some(html)),
-    };
-    let mut reader = message.body.open().await?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = reader.next_chunk().await? {
-        bytes.extend_from_slice(&chunk);
+    let mut stored = Bodies::open(message.body).await?;
+    let mut texts = Texts::default();
+    for (kind, body) in bodies(&content.body) {
+        let mut text = Vec::with_capacity(usize::try_from(body.size).unwrap_or(0));
+        let mut left = body.size;
+        while left > 0 {
+            text.extend_from_slice(&stored.take(&mut left).await?);
+        }
+        let text = String::from_utf8(text);
+        let text = text.map_err(|_| StoreError::Corrupt("the text of a structured message"))?;
+        let place = if kind == "text/html" {
+            &mut texts.html
+        } else {
+            &mut texts.text
+        };
+        *place = Some(text);
     }
-    const DAMAGED: StoreError = StoreError::Corrupt("the parts of a structured message");
-    let mut take = |part: Option<BodyRef>| {
-        let Some(part) = part else { return Ok(None) };
-        let size = usize::try_from(part.size)
-            .ok()
-            .filter(|size| *size <= bytes.len());
-        let rest = bytes.split_off(size.ok_or(DAMAGED)?);
-        let part = std::mem::replace(&mut bytes, rest);
-        String::from_utf8(part).map(Some).map_err(|_| DAMAGED)
-    };
-    let texts = Texts {
-        text: take(text)?,
-        html: take(html)?,
-    };
-    if !bytes.is_empty() {
-        return Err(DAMAGED);
+    Ok(Some((content, texts, stored)))
+}
+
+/// Stands in JSON where the content of a file belongs. Nobody could write it into a message: the attempt
+/// began after that.
+pub fn file_mark(message: &OutboundMessage<'_>, index: usize) -> String {
+    format!("{}/{index}", message.attempt)
+}
+
+/// Puts the files into the JSON as Base64, with one copy of them in memory.
+pub async fn fill_in(
+    json: String,
+    message: &OutboundMessage<'_>,
+    files: &[Attachment],
+    mut stored: Bodies,
+) -> Result<Vec<u8>, StoreError> {
+    const LOST: StoreError = StoreError::Corrupt("a file has no place in the request");
+    if files.is_empty() {
+        stored.end().await?;
+        return Ok(json.into_bytes());
     }
-    Ok(Some((content, texts)))
+    let mut marks = Vec::with_capacity(files.len());
+    for (index, file) in files.iter().enumerate() {
+        // With the quotes, or the first would be found in the tenth.
+        let mark = format!("\"{}\"", file_mark(message, index));
+        let at = json.find(&mark).ok_or(LOST)? + 1;
+        let size = usize::try_from(file.body.size.div_ceil(3) * 4).map_err(|_| LOST)?;
+        marks.push((at, mark.len() - 2, size, index));
+    }
+    // The vendor's order can be another one than that in which the files are stored.
+    marks.sort_unstable();
+    let grown: usize = marks.iter().map(|(_, _, size, _)| size).sum();
+    let mut out = Vec::with_capacity(json.len() + grown);
+    let mut starts = vec![0; files.len()];
+    let mut done = 0;
+    for (at, length, size, index) in marks {
+        out.extend_from_slice(&json.as_bytes()[done..at]);
+        starts[index] = out.len();
+        out.resize(out.len() + size, 0);
+        done = at + length;
+    }
+    out.extend_from_slice(&json.as_bytes()[done..]);
+    for (file, mut at) in files.iter().zip(starts) {
+        let mut push = |encoded: &str| {
+            out[at..at + encoded.len()].copy_from_slice(encoded.as_bytes());
+            at += encoded.len();
+        };
+        let mut encoder = Base64Stream::default();
+        let mut left = file.body.size;
+        while left > 0 {
+            encoder.push(&stored.take(&mut left).await?, &mut push);
+            tokio::task::consume_budget().await;
+        }
+        encoder.finish(&mut push);
+    }
+    stored.end().await?;
+    Ok(out)
+}
+
+/// Encodes chunk by chunk; only whole groups of three bytes until the end.
+#[derive(Default)]
+pub struct Base64Stream {
+    carried: Vec<u8>,
+}
+
+impl Base64Stream {
+    pub fn push(&mut self, mut chunk: &[u8], out: &mut impl FnMut(&str)) {
+        if !self.carried.is_empty() {
+            let missing = (3 - self.carried.len()).min(chunk.len());
+            let (start, rest) = chunk.split_at(missing);
+            self.carried.extend_from_slice(start);
+            chunk = rest;
+            if self.carried.len() < 3 {
+                return;
+            }
+            out(&base64::encode(&self.carried));
+            self.carried.clear();
+        }
+        let (whole, rest) = chunk.split_at(chunk.len() - chunk.len() % 3);
+        // In pieces, so that the encoded copy stays small.
+        for piece in whole.chunks(48 * 1024) {
+            out(&base64::encode(piece));
+        }
+        self.carried.extend_from_slice(rest);
+    }
+
+    pub fn finish(self, out: &mut impl FnMut(&str)) {
+        if !self.carried.is_empty() {
+            out(&base64::encode(&self.carried));
+        }
+    }
 }
 
 /// The recipients of one attempt as the fields `to`, `cc` and `bcc` of a vendor.

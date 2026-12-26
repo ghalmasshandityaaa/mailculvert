@@ -11,6 +11,7 @@ pub(super) const FORM: ProviderManifest = ProviderManifest {
         30 messages a minute: set limits on this account that fit your tenant. Microsoft reports \
         no delivery events. The Graph API refuses a message with hidden (Bcc) recipients: choose \
         SMTP to send those.",
+    usage: None,
     fixed: &[],
 };
 

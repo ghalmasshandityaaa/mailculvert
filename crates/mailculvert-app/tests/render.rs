@@ -14,8 +14,9 @@ use mailculvert_app::{
 use mailculvert_domain::{
     id::{CredentialId, MessageId},
     submission::{
-        BodyRef, Content, ContractVersion, DeliveryMode, EnvelopeSender, Header, HeaderMailbox,
-        Headers, MessageClass, Origin, StructuredBody, StructuredContent, SubmissionParts,
+        Attachment, Attachments, BodyRef, Content, ContractVersion, DeliveryMode, EnvelopeSender,
+        Header, HeaderMailbox, Headers, MessageClass, Origin, StructuredBody, StructuredContent,
+        SubmissionParts,
     },
 };
 use mailculvert_testkit::fixture;
@@ -61,6 +62,17 @@ struct Message {
     headers: Vec<(String, String)>,
     text: Option<String>,
     html: Option<String>,
+    /// Name, content ID and content.
+    files: Vec<(String, Option<String>, Vec<u8>)>,
+}
+
+impl Message {
+    /// In the order in which they are stored.
+    fn sorted(&self) -> Vec<&(String, Option<String>, Vec<u8>)> {
+        let mut files: Vec<_> = self.files.iter().collect();
+        files.sort_by_key(|(_, id, _)| id.is_none());
+        files
+    }
 }
 
 fn mailbox(name: Option<&str>, address: &str) -> HeaderMailbox {
@@ -80,6 +92,7 @@ fn simple(text: Option<&str>, html: Option<&str>) -> Message {
         headers: vec![],
         text: text.map(str::to_owned),
         html: html.map(str::to_owned),
+        files: vec![],
     }
 }
 
@@ -98,6 +111,7 @@ async fn plan(message: &Message, stored: &Pieces) -> Result<Rendering, StoreErro
         .map(|(name, value)| Header::new(name.clone(), value.parse().unwrap()).unwrap());
     let content = StructuredContent {
         from: message.from.clone(),
+        authors: message.from.address.clone().into(),
         reply_to: message.reply_to.clone(),
         to: message.to.clone(),
         cc: message.cc.clone(),
@@ -113,6 +127,7 @@ async fn plan(message: &Message, stored: &Pieces) -> Result<Rendering, StoreErro
                 text: body(text.as_ref().unwrap()),
             },
         },
+        attachments: attachments(message),
     };
     let parts = SubmissionParts {
         version: ContractVersion::V1,
@@ -136,10 +151,27 @@ async fn plan(message: &Message, stored: &Pieces) -> Result<Rendering, StoreErro
     Rendering::plan(id(), &parts, &content, &host, stored).await
 }
 
+fn attachments(message: &Message) -> Attachments {
+    let files = message.files.iter().map(|(name, id, content)| Attachment {
+        name: name.parse().unwrap(),
+        media_type: "application/x-any".parse().unwrap(),
+        content_id: id.as_ref().map(|id| id.parse().unwrap()),
+        body: BodyRef {
+            sha256: [0; 32],
+            size: content.len() as u64,
+        },
+    });
+    files.collect::<Vec<_>>().try_into().unwrap()
+}
+
 fn stored(message: &Message, size: usize) -> Pieces {
     let bodies = [&message.text, &message.html].map(|b| b.as_deref().unwrap_or(""));
+    let mut bytes = bodies.concat().into_bytes();
+    for (_, _, content) in message.sorted() {
+        bytes.extend_from_slice(content);
+    }
     Pieces {
-        bytes: bodies.concat().into(),
+        bytes: bytes.into(),
         size,
     }
 }
@@ -231,7 +263,8 @@ fn check(message: &Message, bytes: &[u8]) {
     // What the client set and what the gateway adds, and nothing else.
     let lists = [&message.reply_to, &message.to, &message.cc];
     let lists = lists.into_iter().filter(|list| !list.is_empty()).count();
-    let own = 7 + usize::from(message.text.is_none() || message.html.is_none());
+    let is_single = message.text.is_none() || message.html.is_none();
+    let own = 7 + usize::from(is_single && message.files.is_empty());
     assert_eq!(parsed.headers().len(), own + lists + message.headers.len());
 
     let bodies = [("plain", &message.text), ("html", &message.html)];
@@ -240,8 +273,29 @@ fn check(message: &Message, bytes: &[u8]) {
         .filter_map(|(kind, body)| Some((kind, body.as_ref()?)))
         .collect();
     let leaves: Vec<_> = parsed.parts().filter(|p| !p.is_multipart()).collect();
-    assert_eq!(leaves.len(), bodies.len());
-    for (part, (kind, body)) in leaves.iter().zip(bodies) {
+    assert_eq!(leaves.len(), bodies.len() + message.files.len());
+    let (texts, files) = leaves.split_at(bodies.len());
+    for (part, (name, id, content)) in files.iter().zip(message.sorted()) {
+        let shown = part.content_disposition().unwrap();
+        let kind = if id.is_some() { "inline" } else { "attachment" };
+        assert_eq!(shown.ctype(), kind);
+        assert_eq!(part.attachment_name(), Some(name.as_str()));
+        assert_eq!(part.content_id(), id.as_deref());
+        let (decoded, problems) = part.decoded_checked();
+        assert!(problems.is_empty());
+        assert_eq!(&*decoded, content);
+    }
+    // A picture is found next to the HTML that shows it, and never offered beside the texts.
+    let is = |kind: &str| {
+        let kinds = parsed.parts().filter_map(|p| p.content_type());
+        kinds.filter(|t| t.subtype() == Some(kind)).count()
+    };
+    let shown = message.files.iter().filter(|(_, id, _)| id.is_some());
+    let shown = shown.count();
+    assert_eq!(is("related"), usize::from(shown > 0));
+    assert_eq!(is("mixed"), usize::from(shown < message.files.len()));
+    assert_eq!(is("alternative"), usize::from(!is_single));
+    for (part, (kind, body)) in texts.iter().zip(bodies) {
         let content_type = part.content_type().unwrap();
         assert_eq!(content_type.subtype(), Some(kind));
         assert_eq!(content_type.attribute("charset"), Some("utf-8"));
@@ -333,6 +387,36 @@ fn mailboxes(count: std::ops::Range<usize>) -> impl Strategy<Value = Vec<HeaderM
     prop::collection::vec(mailbox, count)
 }
 
+fn files() -> impl Strategy<Value = Vec<(String, bool, Vec<u8>)>> {
+    let piece = select(vec![
+        "a",
+        "ü",
+        "日本語",
+        "👩‍👩‍👧",
+        " ",
+        "'",
+        "%",
+        "%41",
+        ";",
+        "=",
+        "(",
+        ".",
+        "=utf-8Q",
+        "long-name-",
+    ]);
+    let name = prop::collection::vec(piece, 0..20).prop_map(|pieces| {
+        let name: String = pieces
+            .concat()
+            .chars()
+            .filter(|c| *c != '?')
+            .take(40)
+            .collect();
+        format!("x{name}.pdf")
+    });
+    let content = prop::collection::vec(any::<u8>(), 0..300);
+    prop::collection::vec((name, any::<bool>(), content), 0..4)
+}
+
 fn messages() -> impl Strategy<Value = Message> {
     let bodies = prop_oneof![
         (text(&[]), text(&[])).prop_map(|(text, html)| (Some(text), Some(html))),
@@ -347,9 +431,18 @@ fn messages() -> impl Strategy<Value = Message> {
         header_text(),
         prop::collection::vec(header_text(), 0..4),
         bodies,
+        files(),
     )
         .prop_map(
-            |(mut from, reply_to, to, cc, subject, values, (text, html))| Message {
+            |(mut from, reply_to, to, cc, subject, values, (text, html), files)| Message {
+                files: files
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (name, is_shown, content))| {
+                        let id = (is_shown && html.is_some()).then(|| format!("{i}@x"));
+                        (name, id, content)
+                    })
+                    .collect(),
                 from: from.remove(0),
                 reply_to,
                 to,
@@ -418,6 +511,57 @@ async fn a_short_message_looks_like_this() {
     );
     let bytes = render(&message, 3).await;
     assert_eq!(String::from_utf8(bytes).unwrap(), expected);
+}
+
+#[tokio::test]
+async fn files_look_like_this() {
+    let message = Message {
+        files: vec![
+            ("Rechnung März.pdf".to_owned(), None, b"%PDF".to_vec()),
+            (
+                "logo.png".to_owned(),
+                Some("logo@x".to_owned()),
+                vec![0, 13, 10, 255],
+            ),
+        ],
+        ..simple(None, Some("<img src=\"cid:logo@x\">\n"))
+    };
+    let id = id();
+    let expected = format!(
+        "Content-Type: multipart/mixed; boundary=\"=_m.{id}\"\r\n\
+         \r\n\
+         --=_m.{id}\r\n\
+         Content-Type: multipart/related; type=\"text/html\";\r\n\
+         \x20boundary=\"=_r.{id}\"\r\n\
+         \r\n\
+         --=_r.{id}\r\n\
+         Content-Type: text/html; charset=\"utf-8\"\r\n\
+         Content-Transfer-Encoding: quoted-printable\r\n\
+         \r\n\
+         <img src=3D\"cid:logo@x\">\r\n\
+         \r\n\
+         --=_r.{id}\r\n\
+         Content-Type: application/x-any\r\n\
+         Content-Transfer-Encoding: base64\r\n\
+         Content-Disposition: inline; filename=\"logo.png\"\r\n\
+         Content-ID: <logo@x>\r\n\
+         \r\n\
+         AA0K/w==\r\n\
+         \r\n\
+         --=_r.{id}--\r\n\
+         \r\n\
+         --=_m.{id}\r\n\
+         Content-Type: application/x-any\r\n\
+         Content-Transfer-Encoding: base64\r\n\
+         Content-Disposition: attachment; filename*=UTF-8''Rechnung%20M%C3%A4rz.pdf\r\n\
+         \r\n\
+         JVBERg==\r\n\
+         \r\n\
+         --=_m.{id}--\r\n"
+    );
+    let bytes = String::from_utf8(render(&message, 3).await).unwrap();
+    let (_, body) = bytes.split_once("MIME-Version: 1.0\r\n").unwrap();
+    assert_eq!(body, expected);
 }
 
 #[tokio::test]

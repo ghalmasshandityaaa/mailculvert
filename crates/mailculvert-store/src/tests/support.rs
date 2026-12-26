@@ -181,6 +181,8 @@ impl Backend {
         use testcontainers::{ImageExt as _, runners::AsyncRunner as _};
         let container = testcontainers_modules::postgres::Postgres::default()
             .with_tag("18")
+            // Several cases run at a time, each with pools of its own.
+            .with_cmd(["-c", "fsync=off", "-c", "max_connections=400"])
             .start()
             .await
             .unwrap();
@@ -207,6 +209,7 @@ impl Backend {
                 "--innodb-flush-log-at-trx-commit=0",
                 "--innodb-flush-method=nosync",
                 "--innodb-doublewrite=OFF",
+                "--max-connections=400",
             ])
             .with_startup_timeout(std::time::Duration::from_secs(180))
             .start()
@@ -495,8 +498,8 @@ impl Site {
                 fallback: Vec::new(),
             }],
             limits: AttemptLimits {
-                max_attempts: NonZeroU32::new(5).unwrap(),
-                max_elapsed_seconds: NonZeroU32::new(3600).unwrap(),
+                max_attempts: NonZeroU32::new(5),
+                max_elapsed_seconds: NonZeroU32::new(3600),
                 cooldown_seconds: 60,
             },
             sampling: Default::default(),
@@ -610,6 +613,7 @@ impl Site {
                 load: Load {
                     recipients: recipients.len() as u32,
                     bytes: 900,
+                    price: None,
                 },
                 charging: CHARGING,
                 reports_delivery: true,
@@ -829,7 +833,11 @@ impl Started {
                 )
             })
             .count() as u32;
-        let refused = mailculvert_domain::quota::Refused { rejected, failed };
+        let refused = mailculvert_domain::quota::Refused {
+            rejected,
+            failed,
+            of: outcomes.len() as u32,
+        };
         let quota: Vec<(LimitId, Settlement)> = self
             .reserved
             .iter()

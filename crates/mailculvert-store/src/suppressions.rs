@@ -35,7 +35,7 @@ const SUPPRESSIONS: &str =
     "SELECT s.id, s.workspace_id, s.project_key, s.address_enc, s.reason, s.created_at, s.expires_at
      FROM suppressions s";
 
-const fn context(id: &SuppressionId, workspace: WorkspaceId) -> FieldContext<'_> {
+pub(crate) const fn context(id: &SuppressionId, workspace: WorkspaceId) -> FieldContext<'_> {
     FieldContext {
         table: "suppressions",
         column: "address_enc",

@@ -1,4 +1,4 @@
-use super::{Field, FieldKind, ProviderManifest, TRANSPORT, required};
+use super::{Field, FieldKind, ProviderManifest, TRANSPORT, UsageApi, required};
 
 pub(super) const FORM: ProviderManifest = ProviderManifest {
     kind: "brevo",
@@ -8,6 +8,7 @@ pub(super) const FORM: ProviderManifest = ProviderManifest {
     capture_only: false,
     verification: "Verify the sender or domain in Brevo first. Mail over the free daily \
         allowance is queued, not refused: set a quota for it here.",
+    usage: Some(UsageApi { permission: None }),
     fixed: &[],
 };
 

@@ -40,7 +40,7 @@ use mailculvert_domain::{
     error::{DomainError, ErrorCode},
     id::AccountId,
     quota::{Charge, ChargeBasis, ChargingRule, Provider},
-    routing::Feature,
+    routing::{Feature, FileRules, HiddenRecipients},
     submission::DomainName,
 };
 use rustls::pki_types::CertificateDer;
@@ -193,6 +193,8 @@ struct Kind {
 fn cautious() -> Manifest {
     Manifest {
         features: Feature::ALL.iter().copied().collect(),
+        hidden: HiddenRecipients::Taken,
+        files: FileRules::ANY,
         max_size: None,
         max_recipients: NonZeroU32::new(100),
         charging: ChargingRule {

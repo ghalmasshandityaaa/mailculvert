@@ -18,9 +18,9 @@ This file fixes the conventions and the first slice so that the dashboard and `m
 ## Sessions
 
 - Login sets `mc_session`: `HttpOnly`, `SameSite=Strict`, `Path=/`, and `Secure` when the request arrived over TLS or from a trusted proxy that says so.
-- A session ends after 1 hour without a request, after 12 hours, or when it is revoked. The browser keeps the cookie after that: it opens nothing, but it marks a browser that has signed in before, so that failed sign-ins of others cannot lock its user out.
+- A session ends after 1 hour without a request, after 12 hours, or when it is revoked. The settings change both times. `time_zone` in a session is the one in which to show times. The browser keeps the cookie after that: it opens nothing, but it marks a browser that has signed in before, so that failed sign-ins of others cannot lock its user out.
 - Every request that changes state must carry `X-CSRF-Token`, taken from `GET /api/v1/session`, and pass an `Origin` check.
-- Issuing or rotating a credential, allowing an internal destination, and every change to members, grants, roles, invitations, service accounts, security settings, identity providers and the own ways to sign in are sensitive actions. Sensitive actions need a verification newer than 10 minutes. Otherwise the reply is 403 with code `verification_required`, and the dashboard asks for it through `POST /api/v1/session/verify`.
+- Issuing or rotating a credential, allowing an internal destination, changing the settings, moving a configuration, everything about the data of a person, and every change to members, grants, roles, invitations, service accounts, security settings, identity providers and the own ways to sign in are sensitive actions. Sensitive actions need a verification newer than 10 minutes. Otherwise the reply is 403 with code `verification_required`, and the dashboard asks for it through `POST /api/v1/session/verify`.
 - A verification takes a password, a code or a passkey. For a member with a second factor, the password alone is not enough, and the second factor alone is.
 - At sign-in with a password, a wrong password, a missing or wrong second factor and too many guesses at one get the same 401 `authentication_failed`. Typed codes are limited for each person, not for each session; `POST /api/v1/session/verify` then answers 429. A passkey still works. The sign-in form always offers the field for a code.
 - `second_factor` in a session is null when nothing is missing. `enroll`: the instance or a workspace requires a second factor and the member has none; the rights there are withheld, and the member can set one up in this session. `verify`: the member has one and did not show it, for example after a sign-in through a provider; there are no rights until `POST /api/v1/session/verify`.
@@ -40,7 +40,7 @@ This file fixes the conventions and the first slice so that the dashboard and `m
 | `POST /api/v1/session/verify` | `{ password, code, passkey }`, at least one | 204 |
 | `DELETE /api/v1/session` | | 204 |
 | `GET /api/v1/projects` | | list of Project |
-| `GET /api/v1/providers` | | capability manifests: `{ kind, name, transports, fields: [{ name, label, kind, required, secret, transport, options: [{ value, label }] }], capture_only, verification }` |
+| `GET /api/v1/providers` | | capability manifests: `{ kind, name, transports, fields: [{ name, label, kind, required, secret, transport, options: [{ value, label }] }], capture_only, verification, usage }`. `usage` is `{ permission }` when the gateway can ask for the provider's own count over HTTP; `permission` names what the credentials need for it beyond sending |
 | `GET /api/v1/accounts` | | list of Account, with those that the instance shares with a workspace of the caller |
 | `POST /api/v1/accounts` | `{ provider, name, workspace_id, settings, secrets, senders, max_concurrency, allow_internal_destination }` | 201 Account in state `draft`. `allow_internal_destination: true` lets this account's exact host and port resolve to a private or loopback address; it needs `settings.manage` and is audited |
 | `POST /api/v1/accounts/{id}/test` | | `{ ok, steps: [{ name, status, detail, duration_ms }] }`. Sends no mail |
@@ -205,19 +205,27 @@ Limits, policies and accounts need `If-Match` where the table says so; without i
 | `GET /api/v1/policies/{id}/difference` | `route.read` | `from`, `to` | list of `{ path, before, after }` |
 | `POST /api/v1/policies/{id}/activate` | `route.manage` | `If-Match`, `{ version }` | RoutingPolicy |
 | `POST /api/v1/policies/{id}/bind` | `route.manage` | `{ project_id, environment }` | RoutingPolicy |
-| `POST /api/v1/routing/simulate` | `route.read` | `{ message_id }` or `{ project_id, environment, message }`, with `policy_id` and `policy_version`, or `draft`, or neither | Simulation. `message_id` also needs `message.read`. `message.from` is the address in the `From` field, by default the `sender`; the null sender needs it |
+| `POST /api/v1/routing/simulate` | `route.read` | `{ message_id }` or `{ project_id, environment, message }`, with `policy_id` and `policy_version`, or `draft`, or neither | Simulation. `message_id` also needs `message.read`. `message.from` is the address in the `From` field, by default the `sender`; the null sender needs it. `message.hidden` are recipients whom nobody else sees, and `message.attachments` file names, because some providers refuse some of both |
 | `GET /api/v1/limits` | `quota.read` | scope | list of QuotaLimit with its use |
-| `POST /api/v1/limits` | `quota.manage` | `{ owner: { kind, id }, purpose, unit, cap, period }` | 201 QuotaLimit |
+| `POST /api/v1/limits` | `quota.manage` | `{ owner: { kind, id }, purpose, unit, cap, period, kept_free, follows_provider }`, the last two optional | 201 QuotaLimit |
 | `GET /api/v1/limits/{id}` | `quota.read` | | QuotaLimit |
-| `PUT /api/v1/limits/{id}` | `quota.manage` | `If-Match`, `{ cap, period }` | QuotaLimit |
+| `PUT /api/v1/limits/{id}` | `quota.manage` | `If-Match`, `{ cap, period, kept_free, follows_provider }`; the last two stay when left out | QuotaLimit |
 | `DELETE /api/v1/limits/{id}` | `quota.manage` | `If-Match` | 204 |
-| `GET /api/v1/limits/{id}/history` | `quota.read` | | list of `{ at, consumed, reserved }`, newest first; 404 for a shared limit |
+| `GET /api/v1/limits/{id}/history` | `quota.read` | | list of `{ at, consumed, reserved, elsewhere }`, newest first; 404 for a shared limit |
 | `GET /api/v1/limits/{id}/adjustments` | `quota.read` | | list of LimitAdjustment, newest first; 404 for a shared limit |
 | `POST /api/v1/limits/{id}/adjustments` | `quota.manage` | `{ delta, reason }` | QuotaLimit |
+| `POST /api/v1/limits/{id}/readings` | `quota.manage` | `{ used or remaining, read_at, reason }`: what the provider shows for the current period, at most a day ago | QuotaLimit; `elsewhere` is the difference. 422 for a limit that no provider counts |
+| `GET /api/v1/budgets` | `quota.read` | scope | list of Budget |
+| `POST /api/v1/budgets` | `quota.manage` | `{ owner: { kind, id }, amount: { micros, currency }, zone, stops, spent_before_micros }`; the owner is an account, project or workspace | 201 Budget |
+| `GET /api/v1/budgets/{id}` | `quota.read` | | Budget |
+| `PUT /api/v1/budgets/{id}` | `quota.manage` | `If-Match`, `{ amount_micros, stops }` | Budget |
+| `DELETE /api/v1/budgets/{id}` | `quota.manage` | `If-Match` | 204 |
 | `GET /api/v1/suppressions` | `message.read` | `workspace_id`, `project_id`, `address`, `reveal` | list of Suppression |
 | `POST /api/v1/suppressions` | `queue.control` | `{ workspace_id, project_id, address, reason, expires_at }` | 201 Suppression; 409 when it is there |
 | `POST /api/v1/suppressions/import` | `queue.control` | `{ workspace_id, project_id, addresses, reason, expires_at }`, at most 1000 addresses | `{ added, already_present, invalid }`, where `invalid` holds positions |
 | `DELETE /api/v1/suppressions/{id}` | `queue.control` | `reason` in the query | 204 |
+
+Amounts of a budget are null for callers without `provider.read` on the instance while its mail may go through a priced account that the instance shares, because that price is not theirs to see. They cannot create, change or delete such a budget either.
 
 The types, the policy document and the period of a limit are in `web/openapi.json` and `web/src/lib/types.ts`.
 
@@ -279,6 +287,9 @@ All of these need a role on the whole instance. Whatever moves data, or changes 
 | `GET /api/v1/restoration` | `backup.manage` | | Restoration; 404 when the installation was never restored |
 | `POST /api/v1/restoration/decide` | `backup.manage` | `{ decision: "release" \| "cancel", acknowledge_duplicate_risk, reason }` | `{ messages }`; 422 for `release` without `acknowledge_duplicate_risk: true` |
 | `POST /api/v1/restoration/quotas` | `backup.manage` | `{ reason }` | `{ limits }`: how many had their current window marked as used |
+| `GET /api/v1/certificate` | `settings.manage` | | TlsCertificate: `source`, `names` and `expires_at` of the one in use, and `managed` with `state`, `last_error` and `next_attempt_at`, or null when no authority is asked |
+| `POST /api/v1/certificate/renew` | `settings.manage` | | 202; 409 when it is not managed, 429 with `Retry-After` while the authority wants no order |
+| `GET /.well-known/acme-challenge/{token}` | public | | the answer for the authority, as plain text, or 404 |
 | `GET /api/v1/keys` | `key.manage` | | Keys: versions, their use, and what is left to wrap |
 | `POST /api/v1/keys` | `key.manage` | | 201 `{ version }`, which is not used yet |
 | `POST /api/v1/keys/{version}/activate` | `key.manage` | | 202; 409 until every running gateway has the version |
@@ -287,6 +298,29 @@ All of these need a role on the whole instance. Whatever moves data, or changes 
 A `target` is `{ kind: "server", engine, host, port, database, username, password, tls, allow_internal_destination, certificate_authorities }`, `{ kind: "sqlite" }`, or `{ kind: "previous", move_id }` for the database that a move left. The password is stored encrypted and never returned. After new mail, going back is a move in the other direction and never a switch back; the interface says so where it offers `previous`.
 
 When the data moves, the gateway starts again in the same process: open connections end, and the listeners stay open.
+
+## Settings and personal data
+
+`docs/privacy.md` explains retention and what an erasure reaches.
+
+| Method and path | Permission | Request | Response |
+|---|---|---|---|
+| `GET /api/v1/settings` | `settings.manage` | | CurrentSettings: `version`, 0 for the defaults, the values, and `pinned`: those that a start-up key of this gateway goes before |
+| `PATCH /api/v1/settings` | `settings.manage` | `If-Match`, `{ changes, reason }` | CurrentSettings; 412 when somebody was faster |
+| `POST /api/v1/settings/preview` | `settings.manage` | `{ changes }` or `{ version }` | SettingsEffects: what differs, and how much of what is there would be deleted |
+| `GET /api/v1/settings/versions` | `settings.manage` | | list of SettingsVersion, newest first, each with author, reason and differences |
+| `POST /api/v1/settings/versions/{version}/restore` | `settings.manage` | `If-Match`, `{ reason }` | CurrentSettings. It is a new version |
+| `GET /api/v1/settings/startup` | `settings.manage` | | list of StartupValue: every key of the configuration of this gateway, its value or `set`, its `source`, and `change`: `restart` or `restart_and_ports` |
+| `GET /api/v1/configuration/export` | `settings.manage`, `provider.manage`, `route.manage` and `quota.manage` on the instance | | one JSON file, without secrets |
+| `POST /api/v1/configuration/import/preview` | the same | `{ file }` | ImportedConfiguration: every entry with `create`, `change` or `keep`, and a `fingerprint`; 422 names every wrong entry |
+| `POST /api/v1/configuration/import` | the same | `{ file, fingerprint, reason }` | ImportedConfiguration; 412 when the file or the installation is not that of the preview any more |
+| `POST /api/v1/personal-data/find` | `personal_data.manage` in the workspace | `{ workspace_id, address }` | PersonalFindings: counts and times, mail that waits, and earlier copies |
+| `POST /api/v1/personal-data/export` | the same | the same | one JSON file: messages, reports and suppressions of this person, and no address of anybody else |
+| `POST /api/v1/personal-data/erase` | the same | `{ workspace_id, address, cancel_waiting, do_not_mail, reason }` | ErasedData; `complete: false` asks for the same request again. `cancel_waiting` also needs `queue.control` |
+
+- `changes` holds only what changes, by section: `{ "retention": { "body_days": 7 } }`. `null` is a value, and only `audit_days` takes it.
+- The settings are for the whole instance, and count in every gateway within seconds.
+- An address goes into the body, never into a URL, which proxies write into their logs.
 
 ## Inputs
 
@@ -298,7 +332,7 @@ SMTP, REST and any number of sources are the inputs. One version covers all of t
 | `GET /api/v1/inputs` | `provider.read` | | Inputs: both switches, and the sources of the caller's scopes with status, health and lag |
 | `PATCH /api/v1/inputs` | `source.manage` | `If-Match`, `{ changes }`, 1 to 50 | Inputs. 422 lists every problem of every change; 409 `last_input` when nothing enabled would be left |
 | `POST /api/v1/sources/{id}/test` | `source.manage` | | AccountTest. Takes no message |
-| `GET /api/v1/quarantine` | `message.read` | scope, `source_id` | list of QuarantinedMessage, newest first, for 30 days: reason and size, nothing of the message |
+| `GET /api/v1/quarantine` | `message.read` | scope, `source_id` | list of QuarantinedMessage, newest first, for as long as the settings say: reason and size, nothing of the message |
 | `POST /v1/sources/{id}/messages` | signature | `webhook-id`, `webhook-timestamp`, `webhook-signature` | 200 once stored. 401 for every wrong signature and for a source that does not exist, 413, 422 with the reason as code, 503 to try again |
 
 A change is one of these; all are made or none, and only the result counts:
@@ -374,7 +408,7 @@ The secret in the address is made with the account and checked before the body i
 |---|---|---|---|
 | `GET /api/v1/audit` | `audit.read` | scope, `from`, `to`, `actor`, `action` (or its beginning up to a dot), `resource` | list of AuditEntry, newest first |
 | `GET /api/v1/audit/export` | `audit.read` and `export.create` | the same | one JSON list as a file. The export is an entry itself |
-| `GET /api/v1/audit/chain` | `audit.read` on the instance | | AuditChainCheck: the last result; 404 before the first |
+| `GET /api/v1/audit/chain` | `audit.read` on the instance | | AuditChainCheck: the last result, and `removed_until` when retention has removed the beginning; 404 before the first |
 | `POST /api/v1/audit/chain` | `audit.read` on the instance | | AuditChainCheck, checked now. It is also done every six hours |
 | `GET /api/v1/logs` | `settings.manage` on the instance | `level`, `event` (or its beginning up to a dot) | RecentLogs: the latest 5000 events of this process, and how many were dropped |
 
@@ -400,12 +434,67 @@ The secret in the address is made with the account and checked before the body i
 - `any` means a session or a service account. An incident is visible to whoever may read its subject: `provider.read` for an account, `message.read` for a queue, `quota.read` for a limit, `route.read` for an environment, `metrics.read` for the rest. Trouble with an account that the instance shares is visible in the workspaces that use it, without its name.
 - A contact's address is shown to those who manage the rule, since they enter it. Addresses of members are always masked.
 
+## Outcomes
+
+A target tells an application what became of its mail after it was accepted. There is none at first. A project environment can have one webhook and one mail target.
+
+| Method and path | Permission | Request | Response |
+|---|---|---|---|
+| `GET /api/v1/outcome-targets` | `credential.manage` | scope | list of OutcomeTarget with its state |
+| `POST /api/v1/outcome-targets` | `credential.manage` | `{ project_id, environment, destination, events, enabled, shows_addresses }` | 201 `{ target, secret }`; 409 when there is one of the kind |
+| `PUT /api/v1/outcome-targets/{id}` | `credential.manage` | `If-Match`, `{ destination, events, enabled, shows_addresses }` | `{ target, secret }` |
+| `DELETE /api/v1/outcome-targets/{id}` | `credential.manage` | `If-Match` | 204 |
+| `POST /api/v1/outcome-targets/{id}/test` | `credential.manage` | | `{ ok, problem }`. Calls the webhook once with `type` `test`; 409 for a mail target |
+| `POST /api/v1/outcome-targets/{id}/code` | `credential.manage` | | 202. Sends a code to the address of a mail target, at most once a minute |
+| `POST /api/v1/outcome-targets/{id}/confirm` | `credential.manage` | `{ code }` | OutcomeTarget; 422 for a wrong or old code |
+
+- `destination` is `{ kind: "webhook", url, secret, allow_internal_destination }` or `{ kind: "mail", from, to }`. An address in the internal network needs `settings.manage` on the instance and a recent verification.
+- `secret` in the answer is set only when the gateway made it, and is not shown again. Without a `secret` in a change, the stored one stays while the URL does.
+- `events` are `failed` (the gateway has given up, or did not send), `bounced` and `complained` (the provider reported it later), `provider_accepted` and `delivered`. A mail target takes only the first three. `delivered`, `bounced` and `complained` need an account whose webhook is set up.
+- Addresses of recipients are masked. `shows_addresses` needs `message.read_sensitive`, and they are masked again as soon as the person who last changed the target loses that right.
+- A target that is switched off forgets what waits.
+
+**The call** is a `POST` with JSON, signed as in [Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md): `webhook-id`, `webhook-timestamp`, and `webhook-signature` with `v1,` and the Base64 of the HMAC-SHA256 over `<id>.<timestamp>.<body>`. Up to 100 events come together:
+
+```json
+{ "version": 1, "type": "outcomes", "project_id": "prj_...", "environment": "production",
+  "events": [{ "id": "obx_...", "event": "failed", "state": "rejected", "reason": null,
+    "at": "2026-01-31T12:00:00.000000Z", "message_id": "msg_...", "replay_of": null,
+    "external_message_id": "<one@example.com>", "class": "transactional", "recipient_id": "rcp_...",
+    "recipient": "a***@example.net", "smtp_code": 550, "enhanced_code": "5.1.1" }] }
+```
+
+- Any 2xx confirms all of them. Otherwise the call is repeated after 30 seconds, then after twice as long each time, up to an hour, and never before the `Retry-After` of the application. Events that could not be delivered within a day are dropped and counted in `lost`.
+- An event can come more than once, and with others the second time. Its `id` stays the same, so remember those you have worked on. Events of different messages can come in any order.
+- It never contains a subject, a body, or text of a provider.
+
+**The mail** reports what failed: at most 50 lines, the rest as numbers. It waits a minute for more, and the next report comes 15 minutes later at the earliest. It goes to the one address that somebody has confirmed with the code, never to the sender of a message. It is class `notification` and uses the accounts and quotas of the project like any message. When no account can send, only the webhook tells of it.
+
 ## Submission
 
 `POST /v1/messages` takes structured JSON, or raw MIME as `message/rfc822` with the envelope in `X-Envelope-From` and `X-Envelope-To`. `POST /v1/messages/batch` takes up to 100 structured messages and reports a result for each. `GET /v1/messages/{id}` returns status to the project that submitted it. `Idempotency-Key` is accepted with or without the quotes of the draft standard. For a batch it covers each message by its position, so a repeated batch returns the first IDs of what was accepted. Raw MIME takes `class`, `send_at` and `expires_at` as query parameters, and follows the header and line rules of SMTP. The class defaults to the only one of the key, or to `transactional`. The delivery mode comes from the key. Durable mode returns 202; synchronous mode returns 200 only when the provider accepted every recipient, and 207 with a result for each recipient otherwise.
 
+**Attachments.** A structured message takes up to 50 in `attachments`, each `{ name, content_type, content, content_id }`:
+
+- `name` has 1 to 200 bytes, no path and none of `< > : " / \ | ? *`. `content_type` is a type such as `application/pdf`, without parameters.
+- `content` is Base64 (RFC 4648 section 4) in one line, with padding.
+- `content_id` is for a picture that `html` shows with `<img src="cid:logo">`. It has 1 to 127 letters, digits or characters of `.-_@+`, is written without `<` and `>`, and needs `html`.
+
+The size limit is that of the finished message, so files count as Base64 with its line ends, which is 37 percent more than the file. A wrong field is 422 `validation_failed` with its path, such as `attachments[0].name`. A provider that does not take a file, or cannot show a picture in the text, is not used: the simulator then names the reason `needs_attachments`. One that cannot keep a hidden recipient hidden has the reason `needs_hidden_recipients`.
+
+**Class and expiry in the message.** SMTP has no place for them beside the message. So a raw message, over SMTP or as `message/rfc822`, may have these two header fields:
+
+```text
+X-Mailculvert-Class: otp
+X-Mailculvert-Expires: 2026-01-31T12:00:00Z
+```
+
+The class must be one that the key or credential allows, otherwise the answer is `permission_denied`. A field that is there twice or cannot be read, and a time that has passed, are refused. Both fields are removed and never forwarded. A query parameter counts more than the field. Any other `X-Mailculvert-*` field is refused with `policy_denied`.
+
 **Who a message is from.** Every address in the `From` and `Sender` fields must be an allowed sender of the key, just like the envelope sender. The same holds for SMTP and for sources, and in structured messages for `from`. An address that is spelled out in the display name counts as well, so `"customer@example.org via Shop" <shop@example.com>` needs both. Otherwise the answer is 403 `from_not_authorized`, or SMTP `550 5.7.1`. A field that mail programs could read in different ways is 422 `message_malformed`, in a structured message 422 `validation_failed`.
 
 A service that sends with a bounce address of its own, such as `bounces@mail.example.com` for mail from `shop@example.com`, needs both addresses in two places: in `allowed_senders` of its key, credential or source, and in the senders of the account. `@example.com` does not cover `mail.example.com`. With the null sender `<>`, the `From` address is still needed in both.
+
+`Reply-To` and the `Resent-*` fields are not checked: an application may name any address there. Do not let your users choose them freely.
 
 SMTP and REST check the key again when the message is stored. If it was revoked or restricted since the sign-in, the answer is `permission_denied`, 403 or SMTP 550.

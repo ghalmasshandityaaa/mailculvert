@@ -1,4 +1,4 @@
-use super::{Field, FieldKind, ProviderManifest, TRANSPORT, required};
+use super::{Field, FieldKind, ProviderManifest, TRANSPORT, UsageApi, required};
 
 pub(super) const FORM: ProviderManifest = ProviderManifest {
     kind: "sendgrid",
@@ -8,6 +8,9 @@ pub(super) const FORM: ProviderManifest = ProviderManifest {
     capture_only: false,
     verification: "Authenticate the sending domain in SendGrid first. The API key needs the scope \
         mail.send.",
+    usage: Some(UsageApi {
+        permission: Some("a key with the scope user.credits.read"),
+    }),
     fixed: &[],
 };
 

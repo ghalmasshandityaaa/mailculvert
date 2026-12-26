@@ -1,4 +1,4 @@
-use super::{Field, FieldKind, ProviderManifest, TRANSPORT, required};
+use super::{Field, FieldKind, ProviderManifest, TRANSPORT, UsageApi, required};
 
 pub(super) const FORM: ProviderManifest = ProviderManifest {
     kind: "smtp2go",
@@ -7,6 +7,9 @@ pub(super) const FORM: ProviderManifest = ProviderManifest {
     fields: &[TRANSPORT, API_KEY, USERNAME, PASSWORD, WEBHOOK_SECRET],
     capture_only: false,
     verification: "Verify the sender domain or address in SMTP2GO first. Set webhooks to JSON.",
+    usage: Some(UsageApi {
+        permission: Some("a key that may call /stats/email_cycle"),
+    }),
     fixed: &[],
 };
 

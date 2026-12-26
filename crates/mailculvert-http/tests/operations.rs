@@ -174,6 +174,18 @@ async fn a_draft_is_simulated_without_an_identity_of_its_own() {
         json!(fixture::account_id(1))
     );
     assert!(site.providers.delivered().is_empty());
+
+    // The account speaks SMTP, which takes any file but not every size.
+    let mut with_files = body.clone();
+    with_files["message"]["hidden"] = json!(["bob@example.net"]);
+    with_files["message"]["attachments"] = json!(["bill.pdf"]);
+    let path = "/api/v1/routing/simulate";
+    let result = admin.post(path, &with_files).await.is(200).json();
+    assert_eq!(result["routes"][0]["route"], "send");
+    with_files["message"]["attachments"] = json!(["../bill.pdf"]);
+    let refused = admin.post(path, &with_files).await;
+    let refused = fields(&refused.problem(422, "validation_failed"));
+    assert_eq!(refused[0].0, "attachments[0]");
 }
 
 #[tokio::test]

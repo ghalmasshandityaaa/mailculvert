@@ -77,6 +77,7 @@ impl Parts {
                 Text::Html(html) => Body::Html(html),
                 Text::Both { text, html } => Body::TextAndHtml { text, html },
             },
+            attachments: Vec::new(),
         }
     }
 }

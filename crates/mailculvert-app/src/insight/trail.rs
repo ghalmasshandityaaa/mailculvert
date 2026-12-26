@@ -89,6 +89,8 @@ pub struct ChainCheck {
     pub duration: Duration,
     /// The number of entries, or the first place at which the chain does not hold.
     pub result: Result<u64, i64>,
+    /// Retention has removed the entries up to this time.
+    pub removed_until: Option<Timestamp>,
 }
 
 impl Insights {

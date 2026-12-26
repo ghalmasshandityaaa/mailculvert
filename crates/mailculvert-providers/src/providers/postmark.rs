@@ -28,7 +28,7 @@ use mailculvert_app::{
     runtime::Manifest,
 };
 use mailculvert_domain::{
-    routing::Feature,
+    routing::{Extensions, Feature, FileRules, HiddenRecipients},
     submission::{EmailAddress, HeaderMailbox},
 };
 use mailculvert_smtp::client::Security;
@@ -42,7 +42,7 @@ use super::{
         Stored, Unsuitable, Verdict,
     },
     brevo, cautious,
-    content::mailbox_text,
+    content::{file_mark, mailbox_text},
     invalid,
     vendor::{self, Vendor, VendorLogin},
     webhook::{
@@ -63,13 +63,26 @@ const BASE: &str = "https://api.postmarkapp.com/";
 /// The limit of each of `TextBody` and `HtmlBody`.
 const MAX_PART: usize = 5_000_000;
 
+/// <https://postmarkapp.com/developer/user-guide/send-email-with-api>
+const FILES: FileRules = FileRules {
+    extensions: Extensions::Except(&[
+        "vbs", "exe", "bin", "bat", "chm", "com", "cpl", "crt", "hlp", "hta", "inf", "ins", "isp",
+        "jse", "lnk", "mdb", "pcd", "pif", "reg", "scr", "sct", "shs", "vbe", "vba", "wsf", "wsh",
+        "wsl", "msc", "msi", "msp", "mst",
+    ]),
+    ..FileRules::ANY
+};
+
 fn manifest(transport: TransportKind) -> Option<Manifest> {
     let mut manifest = Manifest {
         max_size: Some(10_000_000),
         max_recipients: NonZeroU32::new(50),
+        hidden: HiddenRecipients::Refused,
+        files: FILES,
         ..cautious()
     };
     if transport == TransportKind::Http {
+        manifest.hidden = HiddenRecipients::NotAlone;
         manifest.features.remove(&Feature::RawMime);
         manifest.features.remove(&Feature::NullSender);
     }
@@ -225,11 +238,27 @@ impl Api for Postmark {
         if !custom.is_empty() {
             body.insert("Headers".to_owned(), custom.into());
         }
+        let files = content.attachments.as_slice().iter().enumerate();
+        let files = files.map(|(index, file)| {
+            let mut value = json!({
+                "Name": file.name.as_str(),
+                "Content": file_mark(message, index),
+                "ContentType": file.media_type.as_str(),
+            });
+            if let Some(id) = &file.content_id {
+                value["ContentID"] = format!("cid:{}", id.as_str()).into();
+            }
+            value
+        });
+        let files: Vec<Value> = files.collect();
+        if !files.is_empty() {
+            body.insert("Attachments".to_owned(), files.into());
+        }
         body.insert("MessageStream".to_owned(), self.stream.as_str().into());
         Ok(Draft {
             url: url("email")?,
             headers: headers(),
-            body: DraftBody::Whole(Value::Object(body).to_string().into_bytes()),
+            body: DraftBody::Json(Value::Object(body).to_string()),
         })
     }
 

@@ -11,6 +11,7 @@ mod support;
 use std::time::Duration;
 
 use mailculvert_domain::{
+    settings::Settings,
     state::RecipientOutcome,
     submission::{DeliveryMode, MessageClass},
 };
@@ -53,6 +54,12 @@ fn ids(reply: &Reply) -> (Value, Value) {
         result["submission_id"].clone(),
         result["message_id"].clone(),
     )
+}
+
+fn small() -> Settings {
+    let mut settings = Settings::default();
+    settings.delivery.max_message_bytes = 2000;
+    settings
 }
 
 fn synchronous(site: &Site) -> Browser {
@@ -186,7 +193,7 @@ async fn a_batch_reports_each_message() {
 
 #[tokio::test]
 async fn raw_mail_follows_the_same_rules_as_smtp() {
-    let site = site_with(|config| config.max_message_size = 2000, None).await;
+    let site = site_with(|config| config.settings.set(small()), None).await;
     let app = site.application(site.api_key(1, 1, |c| {
         c.allowed_classes = vec![MessageClass::Transactional];
     }));
@@ -284,6 +291,105 @@ async fn structured_mail_names_every_wrong_field() {
     late["expires_at"] = json!("2020-01-01T00:00:00Z");
     let reply = app.post("/v1/messages", &late).await;
     reply.problem(422, "validation_failed");
+}
+
+/// For whoever cannot set a query parameter. SMTP has the same two fields.
+#[tokio::test]
+async fn raw_mail_names_its_class_in_the_header_unless_the_query_does() {
+    let site = site().await;
+    let app = synchronous(&site);
+    let own = |field: &str| RAW.replace("Subject: Hi", &format!("{field}\r\nSubject: Hi"));
+    let otp = own("X-Mailculvert-Class: otp");
+    for (path, class) in [
+        ("/v1/messages", MessageClass::Otp),
+        ("/v1/messages?class=reset", MessageClass::Reset),
+    ] {
+        let reply = raw(&app, path, &ENVELOPE, otp.clone()).await.is(200);
+        let id = reply.json()["message_id"].clone();
+        let jobs = site.mail.jobs();
+        let job = jobs.iter().find(|job| json!(job.message) == id).unwrap();
+        assert_eq!(job.class, class, "{path}");
+        let body = site.providers.delivered().pop().unwrap().body;
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!body.contains("Mailculvert"), "{body}");
+    }
+    let count = site.mail.jobs().len();
+    let twice = "X-Mailculvert-Class: otp\r\nX-Mailculvert-Class: otp";
+    for (field, status) in [
+        ("X-Mailculvert-Class: urgent", 422),
+        ("X-Mailculvert-Expires: soon", 422),
+        ("X-Mailculvert-Expires: 2020-01-01T00:00:00Z", 422),
+        (twice, 422),
+        ("X-Mailculvert-Mode: x", 403),
+    ] {
+        let reply = raw(&app, "/v1/messages", &ENVELOPE, own(field)).await;
+        assert_eq!(reply.status.as_u16(), status, "{field}: {}", reply.text);
+    }
+    let narrow = site.application(site.api_key(21, 1, |c| {
+        c.allowed_classes = vec![MessageClass::Transactional];
+    }));
+    let reply = raw(&narrow, "/v1/messages", &ENVELOPE, otp).await;
+    reply.problem(403, "permission_denied");
+    assert_eq!(site.mail.jobs().len(), count);
+}
+
+fn attached(files: &Value) -> Value {
+    let mut message = mail("ann@example.net");
+    message["attachments"] = files.clone();
+    message
+}
+
+#[tokio::test]
+async fn attachments_arrive_and_each_wrong_field_is_named() {
+    let site = site_with(|config| config.settings.set(small()), None).await;
+    let app = synchronous(&site);
+    let picture = json!({ "name": "logo.png", "content_type": "image/png", "content": "iVBO",
+        "content_id": "logo" });
+    let bill = json!({ "name": "Rechnung März.pdf", "content_type": "application/pdf", "content": "JVBERi0=" });
+    let good = attached(&json!([bill, picture]));
+    app.post("/v1/messages", &good).await.is(200);
+    let body = site.providers.delivered().pop().unwrap().body;
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    for part in [
+        "Content-ID: <logo>",
+        "filename*=UTF-8''Rechnung%20M%C3%A4rz.pdf",
+        "\r\nJVBERi0=\r\n",
+        "\r\niVBO\r\n",
+    ] {
+        assert!(body.contains(part), "{part}: {body}");
+    }
+
+    let wrong = json!([
+        { "name": "../canary", "content_type": "text", "content": "canary" },
+        picture,
+        { "name": "a", "content_type": "image/png", "content": "AAEC", "content_id": "<canary>" },
+        picture,
+    ]);
+    let reply = app.post("/v1/messages", &attached(&wrong)).await;
+    let reply = reply.problem(422, "validation_failed");
+    let expected = [
+        "attachments[0].name",
+        "attachments[0].content_type",
+        "attachments[0].content",
+        "attachments[2].content_id",
+        "attachments[3].content_id",
+    ];
+    assert_eq!(reply.paths(), expected);
+    assert!(!reply.text.contains("canary"));
+
+    let many = vec![bill.clone(); 51];
+    let reply = app.post("/v1/messages", &attached(&json!(many))).await;
+    let reply = reply.problem(422, "validation_failed");
+    assert_eq!(reply.paths(), ["attachments"]);
+
+    // The limit is 2000 bytes for the finished message.
+    let large = json!([{ "name": "a.bin", "content_type": "application/octet-stream",
+        "content": "AAAA".repeat(500) }]);
+    let batch = json!({ "messages": [good, attached(&large)] });
+    let reply = app.post("/v1/messages/batch", &batch).await.is(207).json();
+    let statuses: Vec<_> = reply["items"].as_array().unwrap().iter().collect();
+    assert_eq!(statuses[0]["status"], 200);
+    assert_eq!(statuses[1]["error"]["code"], "message_too_large");
 }
 
 #[tokio::test]

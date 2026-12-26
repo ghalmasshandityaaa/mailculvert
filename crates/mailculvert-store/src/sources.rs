@@ -7,8 +7,8 @@ use mailculvert_app::{
     admin::{Changing, Reading, SecretSettings},
     identity::AuditEntry,
     sources::{
-        InputSet, InputSetChange, QUARANTINE_RETENTION, QuarantineStore, Quarantined,
-        QuarantinedMessage, SourceJournal, SourceRecord, SourceStore, StoredSecrets,
+        InputSet, InputSetChange, QuarantineStore, Quarantined, QuarantinedMessage, SourceJournal,
+        SourceRecord, SourceStore, StoredSecrets,
     },
 };
 use mailculvert_crypto::{FieldContext, Secret, Tenant};
@@ -16,6 +16,7 @@ use mailculvert_domain::{
     id::{EventId, SourceId},
     permission::Scope,
     rules::Name,
+    settings::cutoff,
     submission::{SourcePosition, TenantScope},
     time::Timestamp,
 };
@@ -32,7 +33,7 @@ use crate::{
     error::Fault,
     hex,
     scope::Place,
-    sha256, signed,
+    settings, sha256, signed,
     tenancy::{CLOSED, takes_mail},
 };
 
@@ -326,10 +327,13 @@ impl Store {
     /// Old quarantine entries, and receipts of removed sources. The receipts of a source that exists all stay:
     /// it may have been paused for a year with a message that was accepted but not acknowledged.
     pub(crate) async fn purge_sources(&self, now: Timestamp, limit: i64) -> Result<u64, Fault> {
+        let mut tx = self.db.read().await?;
+        let kept = settings::current(&mut tx).await?.settings.retention;
+        drop(tx);
         transact!(self.db, |tx| {
             let old = "SELECT id FROM source_quarantine WHERE at <= ? ORDER BY at LIMIT ?";
             let old = tx
-                .rows(old, &args![before(now, QUARANTINE_RETENTION), limit])
+                .rows(old, &args![cutoff(now, kept.quarantine_days), limit])
                 .await?;
             let mut purged = 0;
             for chunk in old.chunks(500) {

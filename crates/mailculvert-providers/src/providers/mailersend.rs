@@ -19,18 +19,22 @@
 //! - Webhooks are signed, without a time: nothing detects a replayed call but the event ID. The
 //!   test call of the registration is signed with a public secret and reports nothing.
 
-use std::{num::NonZeroU32, sync::Arc};
+use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use hyper::header::{CONTENT_TYPE, HeaderValue};
 use mailculvert_app::{
     ports::{
         BoxFuture, CommitPoint, OutboundMessage, PayloadSource, Reply, SendReport, StoreError,
-        TestStep, Transport, TransportKind,
+        TestStep, Transport, TransportKind, Unread,
     },
     runtime::Manifest,
 };
 use mailculvert_domain::{
-    routing::Feature, state::RecipientOutcome, submission::EmailAddress, time::Timestamp,
+    quota::{Counted, Figure, Span},
+    routing::{Extensions, Feature, FileRules, HiddenRecipients},
+    state::RecipientOutcome,
+    submission::EmailAddress,
+    time::Timestamp,
 };
 use mailculvert_smtp::client::Security;
 use serde_json::{Map, Value, json};
@@ -40,9 +44,10 @@ use super::{
     Connected, Context, Fields, Kind,
     api::{
         Answer, Api, Class, Draft, DraftBody, HttpTransport, NOT_STRUCTURED, Refusal, SignIn,
-        Stored, Unsuitable, Verdict,
+        Stored, Unsuitable, Verdict, epoch,
     },
     brevo, cautious,
+    content::file_mark,
     vendor::{self, Vendor, VendorLogin},
     webhook::{
         BounceClass, EventKind, Events, Webhook, WebhookCall, WebhookEvent, WebhookRefusal,
@@ -60,13 +65,29 @@ pub(super) const KIND: Kind = Kind {
 
 const BASE: &str = "https://api.mailersend.com/v1/";
 
+/// <https://developers.mailersend.com/api/v1/email#supported-file-types>
+const FILES: FileRules = FileRules {
+    extensions: Extensions::Only(&[
+        "txt", "csv", "log", "css", "ics", "xml", "jpg", "jpe", "jpeg", "gif", "png", "bmp", "psd",
+        "tif", "tiff", "svg", "indd", "ai", "eps", "doc", "docx", "rtf", "odt", "ott", "pdf",
+        "pub", "pages", "mobi", "epub", "mp3", "m4a", "m4v", "wma", "ogg", "flac", "wav", "aif",
+        "aifc", "aiff", "mp4", "mov", "avi", "mkv", "mpeg", "mpg", "wmv", "xls", "xlsx", "ods",
+        "numbers", "odp", "ppt", "pptx", "pps", "key", "zip", "vcf", "eml", "p7c", "p7m", "p7s",
+        "pgp", "asc", "sig",
+    ]),
+    ..FileRules::ANY
+};
+
 fn manifest(transport: TransportKind) -> Option<Manifest> {
     let mut manifest = Manifest {
         max_size: Some(25_000_000),
         max_recipients: NonZeroU32::new(10),
+        hidden: HiddenRecipients::Refused,
+        files: FILES,
         ..cautious()
     };
     if transport == TransportKind::Http {
+        manifest.hidden = HiddenRecipients::NotAlone;
         manifest.features.remove(&Feature::RawMime);
         manifest.features.remove(&Feature::NullSender);
     }
@@ -225,6 +246,23 @@ impl Api for MailerSend {
                 body.insert(name.to_owned(), text.into());
             }
         }
+        let files = content.attachments.as_slice().iter().enumerate();
+        let files = files.map(|(index, file)| {
+            let mut value = json!({
+                "filename": file.name.as_str(),
+                "content": file_mark(message, index),
+                "disposition": "attachment",
+            });
+            if let Some(id) = &file.content_id {
+                value["disposition"] = "inline".into();
+                value["id"] = id.as_str().into();
+            }
+            value
+        });
+        let files: Vec<Value> = files.collect();
+        if !files.is_empty() {
+            body.insert("attachments".to_owned(), files.into());
+        }
         let custom = content.headers.as_slice().iter();
         let custom: Vec<Value> = custom
             .map(|h| json!({ "name": h.name(), "value": h.value().as_str() }))
@@ -235,7 +273,7 @@ impl Api for MailerSend {
         Ok(Draft {
             url: url("email")?,
             headers: headers(),
-            body: DraftBody::Whole(Value::Object(body).to_string().into_bytes()),
+            body: DraftBody::Json(Value::Object(body).to_string()),
         })
     }
 
@@ -289,6 +327,36 @@ impl Api for MailerSend {
             ),
             (status, ..) => Err(format!("HTTP {status}: {message}")),
         }
+    }
+
+    /// <https://developers.mailersend.com/general#rate-limits>
+    fn figures(&self, answer: &Answer, _: Timestamp) -> Vec<Figure> {
+        let until = epoch(answer.number("x-ratelimit-reset"), Duration::from_secs(1));
+        let rate = answer.calls_left("x-ratelimit-remaining", until);
+        let until = answer.header("x-apiquota-reset").and_then(time);
+        let quota = answer.calls_left("x-apiquota-remaining", until);
+        rate.into_iter().chain(quota).collect()
+    }
+
+    fn ask_usage(&self) -> Option<Result<HttpRequest, Unsuitable>> {
+        Some(self.probe())
+    }
+
+    /// <https://developers.mailersend.com/guides/checking-api-quota>. It counts the calls of a UTC day. The
+    /// mail of a month is not in it.
+    fn usage(&self, answer: &Answer) -> Result<Vec<Figure>, Unread> {
+        let body = answer.json();
+        if answer.status != 200 {
+            return Err(answer.unread(body["message"].as_str().unwrap_or_default()));
+        }
+        let left = body["remaining"].as_u64().ok_or(Unread::Unreadable)?;
+        let until = body["reset"].as_str().and_then(time);
+        Ok(vec![Figure {
+            span: Span::Between { since: None, until },
+            counted: Counted::Requests,
+            used: None,
+            left: Some(left),
+        }])
     }
 }
 
@@ -416,6 +484,7 @@ impl Transport for KeepsHeaders {
                 upstream_id: None,
                 reply: None,
                 retry_after: None,
+                figures: Vec::new(),
             }
         })
     }

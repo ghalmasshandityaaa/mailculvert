@@ -5,6 +5,7 @@ use std::sync::{Mutex, atomic::AtomicUsize};
 
 use mailculvert_app::ports::{LeaseError, SendReport, TestStatus};
 use mailculvert_domain::{
+    routing::HiddenRecipients,
     state::RecipientOutcome as Outcome,
     submission::{Content, EmailAddress},
     time::Timestamp,
@@ -231,6 +232,13 @@ impl Subject {
         registry.connect(account_id(), 1).await.unwrap()
     }
 
+    /// What routing is told about recipients whom the header does not name.
+    fn hidden(&self, transport: TransportKind) -> HiddenRecipients {
+        let mut kinds = KINDS.iter().filter(|kind| kind.code == self.kind);
+        let manifest = kinds.next().and_then(|kind| (kind.manifest)(transport));
+        manifest.unwrap().hidden
+    }
+
     /// Nothing that a person can read may hold a secret, an address, or content.
     fn assert_clean(&self, text: &str, context: &str) {
         let content = [
@@ -335,6 +343,7 @@ impl HttpKit {
     async fn run_all(self, documents_quota: bool) {
         let logs = Logs::capture();
         self.accepts().await;
+        self.hides_what_the_manifest_says().await;
         self.explains_refusals(documents_quota).await;
         self.survives_nonsense().await;
         self.keeps_the_commit_point().await;
@@ -374,6 +383,33 @@ impl HttpKit {
             "a repetition must be byte for byte the same"
         );
         (self.check)(&requests[0]);
+    }
+
+    /// The manifest promises exactly what the adapter does, or routing would pick an account that then
+    /// refuses the message, or pass over one that could send it.
+    async fn hides_what_the_manifest_says(&self) {
+        let (status, headers, body, _) = self.accepted;
+        let world = self.subject.world();
+        let server = world
+            .serve("8.8.8.8", move |_| answer(status, headers, body))
+            .await;
+        let transport = self.subject.connect(&world).await;
+        let hidden = self.subject.hidden(TransportKind::Http);
+        for (recipients, goes_out) in [
+            (&[TO[0], HIDDEN][..], hidden != HiddenRecipients::Refused),
+            (&[HIDDEN], hidden != HiddenRecipients::Refused),
+            (
+                &[HIDDEN, "other@example.net"],
+                hidden == HiddenRecipients::Taken,
+            ),
+        ] {
+            let before = server.requests().len();
+            let to = addresses(recipients);
+            let mut commit = Commit::new();
+            let report = transport.send(self.message.message(&to), &mut commit).await;
+            let count = server.requests().len() - before;
+            assert_eq!(count, usize::from(goes_out), "{recipients:?}: {report:?}");
+        }
     }
 
     async fn explains_refusals(&self, documents_quota: bool) {
@@ -742,6 +778,8 @@ impl SmtpKit {
 
     async fn run_all(self, starttls: bool) {
         let logs = Logs::capture();
+        let refuses = self.subject.hidden(TransportKind::Smtp) == HiddenRecipients::Refused;
+        assert_eq!(refuses, self.recipients_from_header);
         let count = self.recipients().len();
         let (accepted, id) = self.accepted;
         let to = |command: &str, stage: &str| command.split([' ', ':']).next() == Some(stage);

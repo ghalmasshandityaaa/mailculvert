@@ -38,7 +38,7 @@ test('a path in the request leads to its control', () => {
 
 test('a stored secret is asked for again when the account goes to another server, and only then', () => {
   const own = (name: string, transport: string | null, secret = false): ProviderManifest['fields'][number] => ({ name, label: name, kind: 'text', required: false, secret, transport, options: [] })
-  const manifest: ProviderManifest = { kind: 'x', name: 'X', transports: ['http', 'smtp'], capture_only: false, verification: '', fields: [own('transport', null), own('region', null), own('tag', null), own('api_key', 'http', true), own('smtp_key', 'smtp', true), own('webhook_secret', null, true)] }
+  const manifest: ProviderManifest = { kind: 'x', name: 'X', transports: ['http', 'smtp'], capture_only: false, usage: null, verification: '', fields: [own('transport', null), own('region', null), own('tag', null), own('api_key', 'http', true), own('smtp_key', 'smtp', true), own('webhook_secret', null, true)] }
   const account = { settings: { transport: 'http', region: 'eu', allow_internal_destination: true }, secrets_set: ['api_key', 'webhook_secret'] } as unknown as Account
   const read = (values: Record<string, string>) => {
     try {

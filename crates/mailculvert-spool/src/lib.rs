@@ -14,7 +14,10 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use mailculvert_app::ports::{BoxFuture, PayloadSource, PayloadStore, SealedPayload, StoreError};
+use mailculvert_app::{
+    ports::{BoxFuture, PayloadSource, PayloadStore, SealedPayload, StoreError},
+    settings::LiveSettings,
+};
 use mailculvert_crypto::{BodyContext, CryptoError, Keyring};
 use mailculvert_domain::{id::PayloadId, submission::TenantScope, time::Timestamp};
 use sysinfo::{Disk, DiskRefreshKind, Disks};
@@ -62,8 +65,9 @@ pub struct SpoolConfig {
     /// Also needed with [`Placement::Database`]: bodies stored before a change of the setting stay in files.
     pub directory: PathBuf,
     pub placement: Placement,
-    /// New bodies are refused while the file system has less free space than this. Zero turns the check off.
-    pub reserve_bytes: u64,
+    /// New bodies are refused while the file system has less free space than the reserve in it. Followed while
+    /// the spool is open.
+    pub settings: LiveSettings,
 }
 
 /// Returns those of the given IDs that a payload row still refers to. An error deletes nothing.
@@ -88,7 +92,7 @@ pub struct Spool {
 struct Inner {
     directories: Directories,
     placement: Placement,
-    reserve: Option<Reserve>,
+    reserve: Reserve,
     keyring: Arc<Keyring>,
     find_referenced: FindReferenced,
 }
@@ -110,10 +114,7 @@ impl Spool {
         find_referenced: FindReferenced,
     ) -> Result<Self, StoreError> {
         let directories = Directories::open(&config.directory).map_err(io_error)?;
-        let reserve = match config.reserve_bytes {
-            0 => None,
-            floor => Some(Reserve::new(&config.directory, floor).map_err(io_error)?),
-        };
+        let reserve = Reserve::new(&config.directory, config.settings).map_err(io_error)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 directories,
@@ -149,26 +150,22 @@ pub async fn read_ciphertext(
 }
 
 /// The free space below which a spool in this directory takes nothing. For a process that does not open it.
-pub struct FreeSpace(Option<Reserve>);
+pub struct FreeSpace(Reserve);
 
 impl FreeSpace {
-    /// Zero turns the check off.
-    pub fn new(directory: &Path, reserve_bytes: u64) -> Result<Self, StoreError> {
-        Ok(Self(match reserve_bytes {
-            0 => None,
-            floor => Some(Reserve::new(directory, floor).map_err(io_error)?),
-        }))
+    pub fn new(directory: &Path, settings: LiveSettings) -> Result<Self, StoreError> {
+        let reserve = Reserve::new(directory, settings).map_err(io_error)?;
+        Ok(Self(reserve))
     }
 
     /// Bytes that are free, and the reserve. `None` when the check is off.
     pub fn read(&self) -> Option<(u64, u64)> {
-        let reserve = self.0.as_ref()?;
-        Some((reserve.available(), reserve.floor))
+        let floor = self.0.floor()?;
+        Some((self.0.available()?, floor))
     }
 
     pub fn has_room(&self) -> bool {
-        let reserve = self.0.as_ref();
-        reserve.is_none_or(|reserve| reserve.available() >= reserve.floor)
+        self.0.has_room_for(0)
     }
 }
 
@@ -176,7 +173,7 @@ impl PayloadStore for Spool {
     type Writer = SpoolWriter;
 
     async fn begin(&self, id: PayloadId, tenant: TenantScope) -> Result<SpoolWriter, StoreError> {
-        if self.inner.reserve.is_some() {
+        if self.inner.reserve.floor().is_some() {
             let inner = self.inner.clone();
             blocking(move || inner.check_reserve(0)).await?;
         }
@@ -227,22 +224,22 @@ impl PayloadStore for Spool {
 impl Inner {
     /// Refuses when writing `upcoming` more bytes would use up the reserve.
     fn check_reserve(&self, upcoming: u64) -> Result<(), StoreError> {
-        match &self.reserve {
-            Some(reserve) if reserve.available() < reserve.floor.saturating_add(upcoming) => {
-                Err(StoreError::Full)
-            }
-            _ => Ok(()),
+        if self.reserve.has_room_for(upcoming) {
+            Ok(())
+        } else {
+            Err(StoreError::Full)
         }
     }
 }
 
 struct Reserve {
-    disk: Mutex<Disk>,
-    floor: u64,
+    /// `None` when the system does not tell. Then only a reserve of zero is possible at the start.
+    disk: Option<Mutex<Disk>>,
+    settings: LiveSettings,
 }
 
 impl Reserve {
-    fn new(directory: &std::path::Path, floor: u64) -> io::Result<Self> {
+    fn new(directory: &std::path::Path, settings: LiveSettings) -> io::Result<Self> {
         use std::os::unix::fs::MetadataExt;
         let directory = directory.canonicalize()?;
         let device = directory.metadata()?.dev();
@@ -259,22 +256,36 @@ impl Reserve {
                     .starts_with(mount)
                     .then(|| mount.components().count())
             })
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "the free space of the spool file system is not known",
-                )
-            })?;
-        Ok(Self {
-            disk: Mutex::new(disk),
-            floor,
-        })
+            .map(Mutex::new);
+        let reserve = Self { disk, settings };
+        if reserve.disk.is_none() && reserve.floor().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the free space of the spool file system is not known",
+            ));
+        }
+        Ok(reserve)
     }
 
-    fn available(&self) -> u64 {
-        let mut disk = self.disk.lock().unwrap_or_else(PoisonError::into_inner);
+    /// In bytes. `None` when the check is off.
+    fn floor(&self) -> Option<u64> {
+        let reserve = u64::from(self.settings.get().delivery.disk_reserve_mb);
+        (reserve > 0).then_some(reserve * 1024 * 1024)
+    }
+
+    fn available(&self) -> Option<u64> {
+        let disk = self.disk.as_ref()?.lock();
+        let mut disk = disk.unwrap_or_else(PoisonError::into_inner);
         disk.refresh_specifics(DiskRefreshKind::nothing().with_storage());
-        disk.available_space()
+        Some(disk.available_space())
+    }
+
+    fn has_room_for(&self, upcoming: u64) -> bool {
+        let Some(floor) = self.floor() else {
+            return true;
+        };
+        let free = self.available();
+        free.is_none_or(|free| free >= floor.saturating_add(upcoming))
     }
 }
 

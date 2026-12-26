@@ -160,7 +160,7 @@ async fn clock(tx: &mut Tx, now: Timestamp) -> Checked {
     }
 }
 
-async fn largest_value(tx: &mut Tx, needed: u64) -> Checked {
+pub(crate) async fn largest_value(tx: &mut Tx, needed: u64) -> Checked {
     let sql = "SELECT CAST(@@max_allowed_packet AS SIGNED) AS bytes";
     let row = tx.row(sql, &[]).await.map_err(failed)?;
     let row = row.ok_or("The database does not tell max_allowed_packet.")?;

@@ -12,20 +12,27 @@ use mailculvert_alerts::{Alerts, Outbound};
 use mailculvert_app::{
     admin::{Administration, Changes, CredentialAccess, Subject},
     backup::Backups,
+    certificate::Certificates,
+    configuration::ConfigurationControl,
     dispatch::{self, Dispatcher},
     insight::{self as insight_parts, Insights, watch_chain},
     keys::{KeyStore as _, Keys},
     operate::{Engine, Operations},
+    outcomes::Outcomes,
+    personal_data::PersonalData,
     ports::{BoxFuture, Clock, Entropy, StoreError},
+    settings::{LiveSettings, SettingsControl},
     sources::Sources,
     storage::{Address, StorageControl},
     tenancy::Tenancy,
+    usage::UsageReader,
 };
 use mailculvert_connectors::Connectors;
 use mailculvert_crypto::{Keyring, Secret};
 use mailculvert_domain::{
     id::{AccountId, EventId, InstanceId},
     permission::Scope,
+    settings::Delivery,
     time::Timestamp,
 };
 use mailculvert_http::{Services, SmtpEndpoint};
@@ -39,6 +46,7 @@ use mailculvert_spool::{FindReferenced, FreeSpace, Placement, Spool, SpoolConfig
 use mailculvert_store::{Instance, Keeper, Mover, MoverConfig, Rotation, Store, sql::Dialect};
 use tokio::{
     signal::unix::{Signal, SignalKind, signal},
+    sync::Notify,
     task::{Id, JoinError, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
@@ -46,12 +54,14 @@ use zeroize::Zeroizing;
 
 use crate::{
     Fatal,
+    acme::Acme,
     alerts::{self, AlertMail, Watcher},
     config::Config,
     custody,
     inputs::{Inputs, Listeners, Smtp, SmtpInput},
     insight::{self, MetricsHome, ProcessGauges},
     logging::Logs,
+    settings::{self, Followed},
     smtp::{Dispatch, SignIn, Sink},
     storage::Storage,
     system::{SystemClock, SystemEntropy},
@@ -81,9 +91,6 @@ const FEED_PAGE: u32 = 500;
 /// shortcut: a commit that takes longer stays unseen until the next event of the message, add a commit
 /// sequence to the store when a dashboard must never miss one.
 const FEED_OVERLAP: Duration = Duration::from_secs(5);
-
-/// Room for the header fields that the gateway puts in front of a body.
-const TRACE_ROOM: u64 = 64 * 1024;
 
 // All below the 45 seconds that compose.yaml waits before it kills the process.
 const SESSION_GRACE: Duration = Duration::from_secs(20);
@@ -205,6 +212,7 @@ impl Tasks {
 
 struct Gateway {
     storage: Storage,
+    settings: Followed,
     instance: Arc<Instance>,
     dispatcher: Arc<Dispatch>,
     changes: Changes,
@@ -215,6 +223,7 @@ struct Gateway {
     logs: Logs,
     egress: Egress,
     certificate: Arc<Certificate>,
+    acme: Option<Acme>,
     clock: Arc<dyn Clock>,
     entropy: Arc<dyn Entropy>,
     mover: Mover,
@@ -222,6 +231,7 @@ struct Gateway {
     rotation: Rotation,
     connectors: Arc<Connectors>,
     alerts: Arc<Alerts>,
+    outcomes: Arc<Outcomes>,
     space: Arc<FreeSpace>,
     /// The installation has moved to another database.
     replaced: CancellationToken,
@@ -324,13 +334,35 @@ impl Gateway {
         let instance = registered
             .map_err(|error| Fatal::caused("the instance cannot be registered", error))?;
 
-        let http = http_config(config);
-        let spool = open_spool(config, &storage, http.max_message_size)?;
+        let settings = settings::load(&storage.store, &config.startup, &logs).await?;
+        let live = || settings.live.clone();
+        let spool = open_spool(config, &storage, live())?;
         let certificate = Certificate::open(config)?;
 
         let accounts = Accounts(storage.store.clone());
         let egress = Egress::from_system()
-            .map_err(|error| Fatal::caused("the name resolver cannot be set up", error))?;
+            .map_err(|error| Fatal::caused("the name resolver cannot be set up", error))?
+            .following(live());
+        let acme = match config.authority.clone() {
+            Some(authority) => {
+                let host = config.smtp_host();
+                if !authority.names.iter().any(|name| name.as_str() == host) {
+                    tracing::warn!(event = "tls.public_host_not_in_acme_names", host);
+                }
+                let acme = Acme::new(
+                    storage.store.clone(),
+                    id,
+                    Arc::clone(&certificate),
+                    authority,
+                    &egress,
+                    Arc::clone(&clock),
+                    Arc::clone(&entropy),
+                )?;
+                acme.begin().await;
+                Some(acme)
+            }
+            None => None,
+        };
         let host = config.public_host.clone();
         // The only one: two would each renew the access tokens of an account.
         let providers =
@@ -346,7 +378,7 @@ impl Gateway {
                 instance: id,
                 hostname: config.public_host.clone(),
                 lease: LEASE,
-                workers: config.workers,
+                settings: live(),
                 poll: POLL,
             },
         )
@@ -367,10 +399,10 @@ impl Gateway {
                 lease: MOVE_LEASE,
                 refresh: MOVE_REFRESH,
                 drain: MOVE_DRAIN,
-                largest_body: http.max_message_size + TRACE_ROOM,
+                settings: live(),
             },
         );
-        let place = custody::backup_place(config)?;
+        let place = custody::backup_place(config, live())?;
         let keeper = Keeper::new(store(), id, place, Arc::clone(&clock));
         let rotation = Rotation::new(store(), id, storage.is_configured, Arc::clone(&clock));
 
@@ -396,8 +428,8 @@ impl Gateway {
             Arc::clone(&entropy),
             mailculvert_connectors::Config {
                 hostname: config.public_host.clone(),
-                max_size: http.max_message_size,
-                max_recipients: http.max_recipients,
+                settings: live(),
+                max_recipients: http_config(config, live()).max_recipients,
                 source_directory: Some(config.data_dir.join("sources")),
                 poll: SOURCE_POLL,
                 first_retry: SOURCE_FIRST_RETRY,
@@ -409,23 +441,30 @@ impl Gateway {
             store: store(),
             clock: Arc::clone(&clock),
             entropy: Arc::clone(&entropy),
-            max_size: http.max_message_size,
+            settings: live(),
         };
         let host = config.public_host.clone();
         let outbound = Outbound::new(egress.clone(), host, Arc::new(mail))
             .map_err(|error| Fatal::caused("TLS for alert channels cannot be set up", error))?;
+        let outcomes = Outcomes::new(
+            Arc::new(store()),
+            Arc::new(outbound.clone()),
+            Arc::clone(&clock),
+            Arc::clone(&entropy),
+        );
         let alerts = Alerts::new(
             Arc::new(store()),
             outbound,
             Arc::clone(&clock),
             Arc::clone(&entropy),
         );
-        let space = FreeSpace::new(&config.data_dir, config.disk_reserve_bytes)
+        let space = FreeSpace::new(&config.data_dir, live())
             .map_err(|error| Fatal::caused("the free space is not known", error))?;
 
         let mut gateway = Self {
             connectors: Arc::new(connectors),
             alerts: Arc::new(alerts),
+            outcomes: Arc::new(outcomes),
             space: Arc::new(space),
             providers,
             metrics: Arc::new(metrics),
@@ -435,6 +474,7 @@ impl Gateway {
             keeper,
             rotation,
             replaced: CancellationToken::new(),
+            settings,
             storage,
             instance: Arc::new(instance),
             dispatcher,
@@ -442,6 +482,7 @@ impl Gateway {
             accounts,
             egress,
             certificate,
+            acme,
             clock,
             entropy,
             stopping: CancellationToken::new(),
@@ -479,13 +520,28 @@ impl Gateway {
             self.rotation.clone(),
             self.replaced.clone(),
         );
-        let purge = purge(self.storage.store.clone(), clock());
+        let changed = Arc::clone(&self.settings.changed);
+        let purge = purge(self.storage.store.clone(), clock(), changed);
         let feed = feed(self.storage.store.clone(), self.changes.clone(), clock());
-        let certificate = Arc::clone(&self.certificate).watch();
         self.until_stopping("heartbeat", beat);
         self.until_stopping("cleanup", purge);
         self.until_stopping("event feed", feed);
-        self.until_stopping("certificate", certificate);
+        if self.acme.is_none() {
+            let certificate = Arc::clone(&self.certificate).watch();
+            self.until_stopping("certificate", certificate);
+        }
+        let reader = UsageReader {
+            store: Arc::new(self.storage.store.clone()),
+            providers: Arc::clone(&self.providers) as _,
+            engine: Arc::clone(&self.dispatcher) as _,
+            clock: Arc::clone(&self.clock),
+            entropy: Arc::clone(&self.entropy),
+            changes: self.changes.clone(),
+        };
+        self.until_stopping("provider usage", async move {
+            reader.run().await;
+            Ok(())
+        });
         self.until_stopping("log watch", report_dropped(Arc::clone(&self.logs.dropped)));
         let (mover, replaced) = (self.mover.clone(), self.replaced.clone());
         self.until_stopping("storage moves", async move {
@@ -495,6 +551,11 @@ impl Gateway {
         });
         self.work_on_insight();
         self.work_on_alerts();
+        let outcomes = Arc::clone(&self.outcomes);
+        self.until_stopping("outcomes", async move {
+            outcomes.run().await;
+            Ok(())
+        });
         let keeper = self.keeper.clone();
         self.until_stopping("backups", async move {
             keeper.run().await;
@@ -518,6 +579,7 @@ impl Gateway {
             keeper: self.keeper.clone(),
             metrics: Arc::clone(&self.metrics),
             space: Arc::clone(&self.space),
+            certificate: Arc::clone(&self.certificate),
             clock: Arc::clone(&self.clock),
         };
         let watch = watcher.run(Arc::clone(&self.alerts));
@@ -608,28 +670,33 @@ impl Gateway {
         );
         let inputs = Arc::new(inputs.await?);
         let http_listener = listeners.get("http_listen", config.http_listen).await?;
+        let https_listener = match config.https_listen {
+            Some(address) => Some(listeners.get("https_listen", address).await?),
+            None => None,
+        };
 
-        let http = http_config(config);
+        let http = http_config(config, self.settings.live.clone());
         let store = || Arc::new(self.storage.store.clone());
         let credentials = || {
             let keyring = Arc::clone(&self.storage.keyring);
             CredentialAccess::new(store(), keyring, Arc::clone(&self.clock))
         };
+        let mut smtp = ServerConfig {
+            max_recipients: http.max_recipients,
+            shutdown_grace: SESSION_GRACE,
+            ..ServerConfig::new(config.public_host.clone())
+        };
+        settings::configure(&mut smtp, &self.settings.live.get());
         let server = Server::new(
-            ServerConfig {
-                max_message_size: http.max_message_size,
-                max_recipients: http.max_recipients,
-                shutdown_grace: SESSION_GRACE,
-                ..ServerConfig::new(config.public_host.clone())
-            },
-            self.certificate.server_config()?,
+            smtp,
+            self.certificate.server_config(&[])?,
             SignIn(credentials()),
             Sink {
                 dispatcher: Arc::clone(&self.dispatcher),
                 changes: self.changes.clone(),
                 clock: Arc::clone(&self.clock),
                 entropy: Arc::clone(&self.entropy),
-                max_size: http.max_message_size,
+                settings: self.settings.live.clone(),
                 max_recipients: http.max_recipients,
                 synchronous_timeout: http.synchronous_timeout,
             },
@@ -657,7 +724,7 @@ impl Gateway {
         let identity = self
             .storage
             .identity(config, PASSWORD_HASHES_AT_ONCE, clock, entropy);
-        let identity = Arc::new(identity);
+        let identity = Arc::new(identity.following(self.settings.live.clone()));
         let services = Services {
             directory: self.storage.directory(
                 config,
@@ -688,11 +755,28 @@ impl Gateway {
             credentials: credentials(),
             storage: StorageControl::new(Arc::new(self.mover.clone()), Arc::clone(&self.entropy)),
             backups: Backups::new(Arc::new(self.keeper.clone()), Arc::clone(&self.entropy)),
+            certificates: Certificates::new(
+                store(),
+                Arc::clone(&self.certificate) as _,
+                Arc::clone(&self.entropy),
+                self.acme.is_some(),
+            ),
             keys: Keys::new(
                 Arc::clone(&self.storage.keyring),
                 Arc::new(self.rotation.clone()),
                 Arc::clone(&self.entropy),
             ),
+            settings: SettingsControl::new(
+                store(),
+                config.startup.clone(),
+                Arc::clone(&self.entropy),
+            ),
+            configuration: ConfigurationControl::new(
+                store(),
+                Arc::clone(&self.dispatcher) as Arc<dyn Engine>,
+                Arc::clone(&self.entropy),
+            ),
+            personal_data: PersonalData::new(store(), Arc::clone(&self.entropy)),
             insights: self.insights(),
             metrics,
             receiver: Arc::new(insight::Receiver {
@@ -707,6 +791,7 @@ impl Gateway {
             ),
             webhooks: Arc::clone(&self.connectors) as _,
             alerts: Arc::clone(&self.alerts),
+            outcomes: Arc::clone(&self.outcomes),
             rest: inputs.rest(),
             intake: Arc::new(Arc::clone(&self.dispatcher)),
             clock: Arc::clone(&self.clock),
@@ -718,6 +803,14 @@ impl Gateway {
         });
         let router = mailculvert_http::router(http.clone(), services, self.stopping.clone());
 
+        let follow = self.settings.clone().follow(
+            self.storage.store.clone(),
+            config.startup.clone(),
+            self.logs.clone(),
+            server,
+            Arc::clone(&self.dispatcher),
+        );
+        self.until_stopping("settings", follow);
         self.tasks
             .spawn("smtp", smtp.run(open, wanted, self.stopping.clone()));
         self.until_stopping("inputs", inputs.follow());
@@ -727,11 +820,22 @@ impl Gateway {
             // Only because the shutdown has begun.
             std::future::pending().await
         });
-        let stopping = self.stopping.clone();
-        self.tasks.spawn("http", async move {
-            mailculvert_http::serve(http_listener, router, http, stopping, SESSION_GRACE).await;
-            Ok(())
+        let https = https_listener.map(|listener| {
+            let tls = self.certificate.server_config(&[b"h2", b"http/1.1"]);
+            tls.map(|tls| ("https", listener, Some(tls)))
         });
+        let open = https.transpose()?.into_iter();
+        for (name, listener, tls) in open.chain([("http", http_listener, None)]) {
+            let (router, http, stopping) = (router.clone(), http.clone(), self.stopping.clone());
+            self.tasks.spawn(name, async move {
+                mailculvert_http::serve(listener, tls, router, http, stopping, SESSION_GRACE).await;
+                Ok(())
+            });
+        }
+        // The authority asks the HTTP listener.
+        if let Some(acme) = self.acme.take() {
+            self.until_stopping("managed certificate", acme.run());
+        }
         Ok(())
     }
 
@@ -771,8 +875,9 @@ impl Gateway {
     }
 }
 
-fn http_config(config: &Config) -> mailculvert_http::Config {
+fn http_config(config: &Config, settings: LiveSettings) -> mailculvert_http::Config {
     mailculvert_http::Config {
+        settings,
         public_url: config.public_url.to_string(),
         smtp_endpoint: SmtpEndpoint {
             host: config.smtp_host().to_owned(),
@@ -780,28 +885,34 @@ fn http_config(config: &Config) -> mailculvert_http::Config {
             tls_port: config.public_smtps_port,
         },
         trusted_proxies: config.trusted_proxies.clone(),
+        redirect_to_https: config.https_redirect,
         ..mailculvert_http::Config::new(config.public_host.clone())
     }
 }
 
-fn open_spool(config: &Config, storage: &Storage, max_message: u64) -> Result<Spool, Fatal> {
+fn open_spool(config: &Config, storage: &Storage, settings: LiveSettings) -> Result<Spool, Fatal> {
     let store = storage.store.clone();
     let find_referenced: FindReferenced = Box::new(move |ids| {
         let store = store.clone();
         Box::pin(async move { store.referenced_payloads(ids).await })
     });
-    let settings = SpoolConfig {
+    // What was once allowed has to stay readable, so the size that counts now is checked at acceptance only.
+    let largest = Delivery {
+        max_message_bytes: Delivery::LARGEST_MESSAGE,
+        ..Delivery::default()
+    };
+    let config = SpoolConfig {
         directory: config.data_dir.join("spool"),
         placement: match storage.db.dialect() {
             Dialect::Sqlite => Placement::default(),
             // Other instances cannot read this one's files.
             Dialect::Postgres | Dialect::MySql => Placement::Database {
-                max_bytes: max_message + TRACE_ROOM,
+                max_bytes: largest.largest_body(),
             },
         },
-        reserve_bytes: config.disk_reserve_bytes,
+        settings,
     };
-    Spool::open(settings, Arc::clone(&storage.keyring), find_referenced).map_err(|error| {
+    Spool::open(config, Arc::clone(&storage.keyring), find_referenced).map_err(|error| {
         let advice = "the directory for message bodies cannot be used; if the free space is not known, \
                       set disk_reserve_mb to 0";
         Fatal::caused(advice, error)
@@ -837,7 +948,7 @@ async fn heartbeat(
 }
 
 /// Removes expired idempotency records, sessions and setup codes, and bodies that are kept no longer.
-async fn purge(store: Store, clock: Arc<dyn Clock>) -> Result<(), Fatal> {
+async fn purge(store: Store, clock: Arc<dyn Clock>, changed: Arc<Notify>) -> Result<(), Fatal> {
     loop {
         loop {
             match store.purge_expired(clock.now(), PURGE_BATCH).await {
@@ -849,7 +960,8 @@ async fn purge(store: Store, clock: Arc<dyn Clock>) -> Result<(), Fatal> {
                 }
             }
         }
-        tokio::time::sleep(PURGE_INTERVAL).await;
+        // At once when the settings keep something for a shorter time.
+        let _ = tokio::time::timeout(PURGE_INTERVAL, changed.notified()).await;
     }
 }
 

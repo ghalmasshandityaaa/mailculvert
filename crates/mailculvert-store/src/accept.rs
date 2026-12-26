@@ -1,7 +1,7 @@
 //! Acceptance: everything one submission needs becomes durable in one transaction (architecture
 //! section 4).
 
-use std::fmt::Display;
+use std::{collections::BTreeSet, fmt::Display};
 
 use mailculvert_app::{
     admin::allows_source,
@@ -25,7 +25,7 @@ use crate::{
     dispatch::sender_allowed,
     error::Fault,
     hex,
-    journal::{Journal, Subject},
+    journal::{ALERT, Journal, Subject},
     recipients::{self, Change},
     role, sha256, signed,
     tenancy::takes_mail,
@@ -36,6 +36,8 @@ pub(crate) struct Sealed {
     envelope: Vec<u8>,
     /// Encrypted address and address hash of each recipient.
     addresses: Vec<(Vec<u8>, String)>,
+    /// Address hashes of the envelope sender and of the authors, each once.
+    authors: BTreeSet<String>,
 }
 
 pub(crate) enum Outcome {
@@ -84,7 +86,7 @@ pub(crate) fn origin_columns(origin: &Origin) -> OriginColumns {
             ..OriginColumns::default()
         },
         Origin::Alert { .. } => OriginColumns {
-            ingress: "alert",
+            ingress: ALERT,
             ..OriginColumns::default()
         },
     }
@@ -240,7 +242,15 @@ impl Store {
         let envelope = serde_json::to_vec(&request.submission)
             .map_err(|_| StoreError::Corrupt("submission"))?;
         let message = &request.message_id;
+        let sender = match &parts.sender {
+            EnvelopeSender::Null => None,
+            EnvelopeSender::Mailbox(address) => Some(address),
+        };
+        let authors = parts.authors().iter().chain(sender);
         Ok(Sealed {
+            authors: authors
+                .map(|address| address_mac(&self.keyring, workspace, address))
+                .collect(),
             envelope: encrypt("messages", "envelope_enc", message, &envelope)?,
             addresses: request
                 .recipient_ids
@@ -285,10 +295,10 @@ impl Store {
             && let Some(outcome) = earlier_submission(tx, request, origin.ingress, key).await?
         {
             // The key is forgotten after a day, and the source may deliver this position again after that.
-            if let (Outcome::Existing(submission, _), Some((source, position))) =
+            if let (Outcome::Existing(submission, message), Some((source, position))) =
                 (&outcome, &position)
             {
-                add_receipt(tx, *source, position, *submission, now).await?;
+                add_receipt(tx, *source, position, (*submission, *message), now).await?;
                 return Ok(End::Commit(outcome));
             }
             return Ok(End::Rollback(outcome));
@@ -333,7 +343,8 @@ impl Store {
             )?;
         }
         if let Some((source, position)) = &position {
-            add_receipt(tx, *source, position, request.submission_id, now).await?;
+            let made = (request.submission_id, request.message_id);
+            add_receipt(tx, *source, position, made, now).await?;
         }
 
         let payload = &request.payload;
@@ -457,6 +468,10 @@ impl Store {
             ],
         )
         .await?;
+        let authors = sealed.authors.iter();
+        let authors: Vec<_> = authors.map(|mac| args![request.message_id, mac]).collect();
+        tx.insert("message_authors (message_id, address_mac)", &authors)
+            .await?;
         let addresses = parts.recipients.as_slice().iter().zip(&sealed.addresses);
         let rows: Vec<_> = request
             .recipient_ids
@@ -552,13 +567,14 @@ async fn add_receipt(
     tx: &mut Tx,
     source: SourceId,
     position: &str,
-    submission: SubmissionId,
+    (submission, message): (SubmissionId, MessageId),
     now: Timestamp,
 ) -> Result<(), Fault> {
-    let sql = "INSERT INTO source_receipts (source_id, position_sha256, submission_id, outcome, received_at)
-               VALUES (?, ?, ?, 'accepted', ?)";
+    let sql = "INSERT INTO source_receipts
+                 (source_id, position_sha256, submission_id, message_id, outcome, received_at)
+               VALUES (?, ?, ?, ?, 'accepted', ?)";
     contended(
-        tx.execute(sql, &args![source, position, submission, now])
+        tx.execute(sql, &args![source, position, submission, message, now])
             .await,
     )?;
     Ok(())
@@ -620,9 +636,8 @@ async fn earlier_receipt(
 ) -> Result<Option<Outcome>, Fault> {
     let row = tx
         .row(
-            "SELECT m.submission_id, m.id AS message_id
-             FROM source_receipts r LEFT JOIN messages m ON m.submission_id = r.submission_id
-             WHERE r.source_id = ? AND r.position_sha256 = ?",
+            "SELECT submission_id, message_id FROM source_receipts
+             WHERE source_id = ? AND position_sha256 = ?",
             &args![source, position],
         )
         .await?;

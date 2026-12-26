@@ -238,7 +238,7 @@ pub async fn recover_admin(config: &Config, email: &str) -> Result<RecoveryCode,
         Refusal::Invalid(errors) => {
             let message = errors
                 .first()
-                .map_or("it is not valid", |error| error.message);
+                .map_or("it is not valid", |error| error.message.as_ref());
             Fatal::new(format!("no code was made: {message}"))
         }
         other => Fatal::caused("no code was made", other),

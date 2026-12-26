@@ -16,7 +16,7 @@ mod setup;
 mod single_sign_on;
 mod throttle;
 
-use std::{net::IpAddr, sync::Arc};
+use std::{borrow::Cow, net::IpAddr, sync::Arc};
 
 use mailculvert_crypto::{CryptoError, Keyring, PasswordError, PasswordHasher, Secret, Verdict};
 use mailculvert_domain::{
@@ -31,7 +31,10 @@ use mailculvert_domain::{
 use url::Url;
 use webauthn_rs::prelude::Webauthn;
 
-use crate::ports::{BoxFuture, Clock, Entropy, StoreError};
+use crate::{
+    ports::{BoxFuture, Clock, Entropy, StoreError},
+    settings::LiveSettings,
+};
 
 pub use access::{Caller, Proof, Reach, Right, right};
 pub use audit::{Actor, AuditEntry};
@@ -127,15 +130,19 @@ pub(crate) fn crypto(error: CryptoError) -> DomainError {
 pub struct FieldError {
     pub path: String,
     pub code: &'static str,
-    pub message: &'static str,
+    pub message: Cow<'static, str>,
 }
 
 impl FieldError {
-    pub fn new(path: impl Into<String>, code: &'static str, message: &'static str) -> Self {
+    pub fn new(
+        path: impl Into<String>,
+        code: &'static str,
+        message: impl Into<Cow<'static, str>>,
+    ) -> Self {
         Self {
             path: path.into(),
             code,
-            message,
+            message: message.into(),
         }
     }
 }
@@ -378,6 +385,8 @@ pub struct Identity {
     throttle: Throttle,
     /// `None` where passkeys cannot work.
     webauthn: Option<Webauthn>,
+    /// How long a session lasts.
+    settings: LiveSettings,
 }
 
 impl Identity {
@@ -396,7 +405,12 @@ impl Identity {
             entropy,
             throttle: Throttle::default(),
             webauthn: None,
+            settings: LiveSettings::default(),
         }
+    }
+
+    pub fn following(self, settings: LiveSettings) -> Self {
+        Self { settings, ..self }
     }
 
     /// Accepts passkeys that were made for this address. It needs a name: WebAuthn knows no IP addresses.

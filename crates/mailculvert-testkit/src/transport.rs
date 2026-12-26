@@ -9,16 +9,16 @@ use bytes::{Bytes, BytesMut};
 use mailculvert_app::{
     ports::{
         BoxFuture, CommitPoint, OutboundMessage, Reply, SendReport, TestStep, Transport,
-        TransportKind,
+        TransportKind, Unread,
     },
     runtime::{Manifest, Providers, Trial},
 };
 use mailculvert_domain::{
     error::DomainError,
     id::{AccountId, MessageId},
-    quota::{Charge, ChargeBasis, ChargingRule, Provider},
+    quota::{Charge, ChargeBasis, ChargingRule, Figure, Provider},
     retry::RejectionLevel,
-    routing::Feature,
+    routing::{Feature, FileRules, HiddenRecipients},
     state::RecipientOutcome,
     submission::{Content, EmailAddress},
 };
@@ -78,6 +78,8 @@ struct Upstream {
     seen_keys: BTreeSet<(AccountId, String)>,
     connects: Vec<(AccountId, i64)>,
     refuse_connect: BTreeSet<AccountId>,
+    counts: BTreeMap<AccountId, Result<Vec<Figure>, Unread>>,
+    mentions: BTreeMap<AccountId, Vec<Figure>>,
 }
 
 /// Provider accounts that follow a script and remember what they accepted.
@@ -99,6 +101,8 @@ impl ScriptedProviders {
     pub fn manifest() -> Manifest {
         Manifest {
             features: Feature::ALL.iter().copied().collect(),
+            hidden: HiddenRecipients::Taken,
+            files: FileRules::ANY,
             max_size: None,
             max_recipients: NonZeroU32::new(50),
             charging: ChargingRule {
@@ -126,6 +130,16 @@ impl ScriptedProviders {
     /// The settings of this account cannot be loaded.
     pub fn refuse_connect(&self, account: AccountId) {
         lock(&self.upstream).refuse_connect.insert(account);
+    }
+
+    /// What the account answers when it is asked for its own count.
+    pub fn counts(&self, account: AccountId, answer: Result<Vec<Figure>, Unread>) {
+        lock(&self.upstream).counts.insert(account, answer);
+    }
+
+    /// What the account says about its own count with every answer to a message.
+    pub fn mentions(&self, account: AccountId, figures: Vec<Figure>) {
+        lock(&self.upstream).mentions.insert(account, figures);
     }
 
     pub fn delivered(&self) -> Vec<Delivered> {
@@ -202,6 +216,7 @@ fn report(outcomes: Vec<RecipientOutcome>, level: RejectionLevel) -> SendReport 
         upstream_id: accepted.then(|| "upstream".to_owned()),
         reply: None,
         retry_after: None,
+        figures: Vec::new(),
     }
 }
 
@@ -306,7 +321,17 @@ impl Transport for ScriptedTransport {
         message: OutboundMessage<'a>,
         commit: &'a mut dyn CommitPoint,
     ) -> BoxFuture<'a, SendReport> {
-        Box::pin(self.run(message, commit))
+        Box::pin(async {
+            let mut report = self.run(message, commit).await;
+            let mentioned = lock(&self.upstream).mentions.get(&self.account).cloned();
+            report.figures = mentioned.unwrap_or_default();
+            report
+        })
+    }
+
+    fn usage(&self) -> BoxFuture<'_, Result<Vec<Figure>, Unread>> {
+        let answer = lock(&self.upstream).counts.get(&self.account).cloned();
+        Box::pin(async { answer.unwrap_or(Err(Unread::NotOffered)) })
     }
 
     fn test(&self) -> BoxFuture<'_, Vec<TestStep>> {

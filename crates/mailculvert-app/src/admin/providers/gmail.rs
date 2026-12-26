@@ -21,6 +21,7 @@ pub(super) const FORM: ProviderManifest = ProviderManifest {
         trial account 500 messages: set limits on this account that fit your plan. Google reports \
         no delivery events. The HTTP API refuses a message with hidden (Bcc) recipients: choose \
         SMTP to send those.",
+    usage: None,
     fixed: &[],
 };
 

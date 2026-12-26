@@ -12,9 +12,9 @@ use std::{
     },
 };
 
-use mailculvert_app::ports::StoreError;
+use mailculvert_app::{ports::StoreError, settings::LiveSettings};
 use mailculvert_crypto::{Keyring, NoEncryptedData, RequiredVersions};
-use mailculvert_domain::id::PayloadId;
+use mailculvert_domain::{id::PayloadId, settings::Settings};
 
 use crate::{FindReferenced, Placement, Spool, SpoolConfig};
 
@@ -66,11 +66,18 @@ pub fn keyring(base: &Path) -> Arc<Keyring> {
     })
 }
 
+/// Settings with this disk reserve.
+pub fn reserve(megabytes: u32) -> LiveSettings {
+    let mut settings = Settings::default();
+    settings.delivery.disk_reserve_mb = megabytes;
+    settings.into()
+}
+
 pub fn config(base: &Path, placement: Placement) -> SpoolConfig {
     SpoolConfig {
         directory: base.join("spool"),
         placement,
-        reserve_bytes: 0,
+        settings: reserve(0),
     }
 }
 

@@ -20,8 +20,6 @@ use super::{
     Visit, crypto, members::without_second_factor, random, storage,
 };
 
-pub(super) const IDLE: Duration = Duration::from_secs(3600);
-const ABSOLUTE: Duration = Duration::from_secs(12 * 3600);
 /// `last_seen_at` is written at most this often.
 pub(super) const TOUCH_INTERVAL: Duration = Duration::from_secs(60);
 /// How old the last check of password or second factor may be for a sensitive action.
@@ -312,7 +310,7 @@ impl Identity {
             verifier: issued.verifier,
             csrf_verifier: sha256(&[csrf_token(token).expose()]),
             created_at: now,
-            expires_at: now.plus(ABSOLUTE),
+            expires_at: now.plus(self.settings.get().dashboard.session()),
             source: visit.source,
             user_agent: user_agent.take(MAX_USER_AGENT).collect(),
             second_factor,
@@ -366,12 +364,13 @@ impl Identity {
         visit: &Visit,
     ) -> Result<(Session, Timestamp), DomainError> {
         let now = self.clock.now();
+        let idle = self.settings.get().dashboard.idle();
         let stored = self.stored(cookie).await?;
         let (record, csrf_token) = stored
             .filter(|(record, _)| {
                 record.revoked_at.is_none()
                     && now < record.expires_at
-                    && now.since(record.last_seen_at) < IDLE
+                    && now.since(record.last_seen_at) < idle
                     && !record.user.disabled
             })
             .ok_or(ErrorCode::AuthenticationRequired)?;

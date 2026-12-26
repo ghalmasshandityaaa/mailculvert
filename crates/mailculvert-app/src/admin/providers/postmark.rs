@@ -14,6 +14,7 @@ pub(super) const FORM: ProviderManifest = ProviderManifest {
     capture_only: false,
     verification: "Verify a sender signature or domain in Postmark first. Use an account of its \
         own, on a broadcast stream, for marketing mail.",
+    usage: None,
     fixed: &[],
 };
 

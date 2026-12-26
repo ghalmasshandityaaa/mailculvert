@@ -5,6 +5,7 @@ use std::{error::Error, num::NonZeroU32};
 use mailculvert_app::{
     header::{HeaderScanner, Scan},
     ports::{AccountRecord, TransportKind},
+    settings::LiveSettings,
     submit::{Envelope, Submitter},
 };
 use mailculvert_domain::{
@@ -15,6 +16,7 @@ use mailculvert_domain::{
         Sampling, Strategy, Target,
     },
     rules::{Action, Name},
+    settings::Settings,
     state::{AccountState, AttemptOutcome},
     submission::{EmailAddress, EnvelopeSender, Environment, MessageClass, Origin, TenantScope},
     time::Timestamp,
@@ -34,6 +36,13 @@ pub fn tenant(n: u8) -> TenantScope {
         project: ProjectId::new(START, [n; 10]),
         environment: Environment::Production,
     }
+}
+
+/// The default ones, with so many workers.
+pub fn settings(workers: u32) -> LiveSettings {
+    let mut settings = Settings::default();
+    settings.delivery.workers = workers;
+    settings.into()
 }
 
 pub fn account_id(n: u8) -> AccountId {
@@ -112,8 +121,8 @@ pub fn draft(n: u8, pools: Vec<Pool>) -> PolicyDraft {
             .map_or(Action::Deny, |pool| Action::UsePool(pool.id)),
         pools,
         limits: AttemptLimits {
-            max_attempts: NonZeroU32::MIN.saturating_add(4),
-            max_elapsed_seconds: NonZeroU32::MIN.saturating_add(86_399),
+            max_attempts: Some(NonZeroU32::MIN.saturating_add(4)),
+            max_elapsed_seconds: Some(NonZeroU32::MIN.saturating_add(86_399)),
             cooldown_seconds: 60,
         },
         sampling: Sampling::default(),
@@ -156,7 +165,8 @@ pub fn envelope(class: MessageClass, recipients: &[&str]) -> Fallible<Envelope> 
         client: None,
         sender: EnvelopeSender::Mailbox("app@example.com".parse()?),
         recipients: recipients?,
-        class,
+        class: Some(class),
+        usual_class: MessageClass::Transactional,
         send_at: None,
         expires_at: None,
         idempotency_key: None,

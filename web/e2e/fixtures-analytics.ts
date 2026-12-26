@@ -18,8 +18,8 @@ export const overview = (): Overview => ({
     { id: id('acc', 3), name: 'Resend', provider: 'resend', state: 'draft', blocked_reasons: ['account_not_enabled'] },
   ],
   low_limits: [
-    { id: id('lim', 1), owner: { kind: 'account', id: id('acc', 1) }, purpose: 'cap', unit: 'recipients', cap: 50_000, period: { kind: 'day', zone: 'UTC', at: '00:00:00' }, version: 1, is_shared: false, consumed: 40_800, reserved: 0, remaining: 9200, next_reset_at: at(-20_000), exhausted_at: at(-9000) },
-    { id: id('lim', 3), owner: { kind: 'account', id: id('acc', 2) }, purpose: 'cap', unit: 'recipients', cap: 300, period: { kind: 'day', zone: 'UTC', at: '00:00:00' }, version: 1, is_shared: true, consumed: null, reserved: null, remaining: 12, next_reset_at: at(-20_000), exhausted_at: null },
+    { id: id('lim', 1), owner: { kind: 'account', id: id('acc', 1) }, purpose: 'cap', unit: 'recipients', cap: 50_000, period: { kind: 'day', zone: 'UTC', at: '00:00:00' }, version: 1, is_shared: false, consumed: 40_800, reserved: 0, elsewhere: 0, kept_free: 0, provider_reading: null, remaining: 9200, next_reset_at: at(-20_000), exhausted_at: at(-9000) },
+    { id: id('lim', 3), owner: { kind: 'account', id: id('acc', 2) }, purpose: 'cap', unit: 'recipients', cap: 300, period: { kind: 'day', zone: 'UTC', at: '00:00:00' }, version: 1, is_shared: true, consumed: null, reserved: null, elsewhere: null, kept_free: null, provider_reading: null, remaining: 12, next_reset_at: at(-20_000), exhausted_at: null },
   ],
   account_troubles: [
     { account_id: id('acc', 2), account_name: 'Brevo backup', outcome: 'throttled', attempts: 312, messages: 118, last_at: at(240) },

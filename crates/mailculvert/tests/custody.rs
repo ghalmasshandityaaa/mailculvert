@@ -538,22 +538,6 @@ async fn a_target_that_cannot_be_used_is_refused() {
     installation.assert_no_secret_was_logged();
 }
 
-/// An authority that nobody knows, and a certificate of it for `localhost` with its key.
-fn authority() -> [String; 3] {
-    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
-    let mut params = CertificateParams::new(Vec::new()).unwrap();
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let name = rcgen::DnType::CommonName;
-    params
-        .distinguished_name
-        .push(name, "Authority of the test");
-    let issuer = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
-    let key = KeyPair::generate().unwrap();
-    let server = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
-    let server = server.signed_by(&key, &issuer).unwrap();
-    [issuer.pem(), server.pem(), key.serialize_pem()]
-}
-
 /// Verified by name and authority, as a target that somebody enters and as the configured URL.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_data_moves_over_verified_tls() {

@@ -9,7 +9,7 @@ use mailculvert_domain::{
         AccountId, AttemptId, InstanceId, JobId, MessageId, PayloadId, PolicyId, RecipientId,
         RequestId, SmtpSessionId, SubmissionId,
     },
-    quota::{Limit, Load, Settlement},
+    quota::{Figure, Limit, Load, Settlement},
     retry::RejectionLevel,
     routing::{AccountIdentity, AccountKind, Cursors, Decision, Policy},
     state::{AccountState, AttemptOutcome, JobState, RecipientOutcome, RecipientState},
@@ -412,6 +412,15 @@ pub trait DispatchStore: Send + Sync + 'static {
         request: SettleAttempt,
     ) -> impl Future<Output = Result<(), LeaseError>> + Send;
     fn release(&self, request: ReleaseJob) -> impl Future<Output = Result<(), LeaseError>> + Send;
+    /// The provider's own count, from its answer to an attempt that began at `read_at` and is settled. It only
+    /// takes away from what is left: an answer that says less than another one may be the older of the two.
+    fn note_usage(
+        &self,
+        account: AccountId,
+        figures: &[Figure],
+        read_at: Timestamp,
+        now: Timestamp,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
     /// Applies `recover_expired_lease` to jobs whose worker disappeared. Returns how many it recovered.
     fn recover_expired(
         &self,
@@ -455,6 +464,20 @@ pub struct SendReport {
     pub upstream_id: Option<String>,
     pub reply: Option<Reply>,
     pub retry_after: Option<Duration>,
+    /// What the answer says about the provider's own count.
+    pub figures: Vec<Figure>,
+}
+
+/// Why a provider did not say what is used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unread {
+    /// Nothing is documented to ask for.
+    NotOffered,
+    /// The credentials may not ask. Only a person can change that.
+    Forbidden(String),
+    Unreachable(String),
+    /// Not what the provider documents.
+    Unreadable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -481,4 +504,8 @@ pub trait Transport: Send + Sync {
     ) -> BoxFuture<'a, SendReport>;
     /// Checks destination, TLS and sign-in. Sends no mail.
     fn test(&self) -> BoxFuture<'_, Vec<TestStep>>;
+    /// Asks the provider how much it counts as used. Sends no mail.
+    fn usage(&self) -> BoxFuture<'_, Result<Vec<Figure>, Unread>> {
+        Box::pin(std::future::ready(Err(Unread::NotOffered)))
+    }
 }

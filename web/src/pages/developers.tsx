@@ -20,9 +20,17 @@ const examples = (origin: string, host: string) => ({
     "from": { "address": "shop@example.com", "name": "Shop" },
     "to": [{ "address": "customer@example.net" }],
     "subject": "Your receipt",
-    "text": "Thank you for your order."
+    "text": "Thank you for your order.",
+    "attachments": [{
+      "name": "receipt.pdf",
+      "content_type": "application/pdf",
+      "content": "'"$(base64 < receipt.pdf | tr -d '\\n')"'"
+    }]
   }'`,
-  Node: `const response = await fetch('${origin}/v1/messages', {
+  Node: `import { readFile } from 'node:fs/promises'
+
+const receipt = await readFile('receipt.pdf', 'base64')
+const response = await fetch('${origin}/v1/messages', {
   method: 'POST',
   headers: {
     Authorization: \`Bearer \${process.env.MAILCULVERT_KEY}\`,
@@ -34,6 +42,7 @@ const examples = (origin: string, host: string) => ({
     to: [{ address: 'customer@example.net' }],
     subject: 'Your receipt',
     text: 'Thank you for your order.',
+    attachments: [{ name: 'receipt.pdf', content_type: 'application/pdf', content: receipt }],
   }),
 })
 if (!response.ok) throw new Error((await response.json()).detail)
@@ -45,6 +54,9 @@ message = EmailMessage()
 message["From"] = "Shop <shop@example.com>"
 message["To"] = "customer@example.net"
 message["Subject"] = "Your receipt"
+# For the gateway only, and removed there. Both may be left out.
+message["X-Mailculvert-Class"] = "transactional"
+message["X-Mailculvert-Expires"] = "2099-01-31T12:00:00Z"
 message.set_content("Thank you for your order.")
 
 # Host and port are shown when you create a credential.
@@ -101,7 +113,7 @@ export function Developers() {
         <CopyValue label="REST address" value={`${origin}/v1/messages`} />
         <div role="group" aria-label="Example" className="mt-3 flex flex-wrap gap-1">{(Object.keys(code) as (keyof typeof code)[]).map((name) => <Button key={name} size="sm" variant={name === language ? 'secondary' : 'ghost'} aria-pressed={name === language} onClick={() => setLanguage(name)}>{name}</Button>)}</div>
         <pre className="mt-2 overflow-x-auto rounded border bg-muted p-3 text-xs" tabIndex={0} aria-label={`${language} example`}>{code[language]}</pre>
-        <p className="mt-2 text-sm text-muted-foreground">Repeat a request with the same Idempotency-Key when you got no answer: the message is not sent twice. Attachments need raw MIME, sent as message/rfc822.</p>
+        <p className="mt-2 text-sm text-muted-foreground">Repeat a request with the same Idempotency-Key when you got no answer: the message is not sent twice. Attachments count towards the size limit as Base64, about 37 percent more than the file.</p>
       </SettingsSection>
       <SettingsSection title="API description" text="Every endpoint, request and answer in OpenAPI 3.1 format, for your client generator." action={<Button variant="outline" nativeButton={false} render={<a href="/api/v1/openapi.json" download="mailculvert-openapi.json" />}>Download</Button>} />
       <SettingsSection title="Try it" text="This sends a real message. To see it without sending it to anybody, use a key of an environment whose only sending account is Mailpit."><Playground /></SettingsSection>

@@ -191,7 +191,7 @@ async fn messages_stay_at_the_source_while_the_disk_reserve_is_reached() {
     let (source, installation) = sqlite_source().await;
     source.publish(&messages("m", 3)).await;
     let connection = source.connection();
-    let world = installation.start_with(&connection, Mood::Normal, connection.record(), u64::MAX);
+    let world = installation.start_with(&connection, Mood::Normal, connection.record(), u32::MAX);
     let world = world.await;
     until("the source waits", async || {
         world.state() == Some(SourceState::Waiting)

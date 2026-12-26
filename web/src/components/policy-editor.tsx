@@ -157,7 +157,8 @@ export function PolicyEditor({ document, accounts, onChange }: Shared & { accoun
   const [raw, setRaw] = useState(false)
   const limit = (key: keyof PolicyDocument['limits'], label: string, factor: number) => (
     <label className="text-sm">{label}
-      <Input type="number" min={key === 'cooldown_seconds' ? 0 : 1} className="mt-1" value={document.limits[key] / factor} onChange={(e) => onChange({ ...document, limits: { ...document.limits, [key]: Math.round(Number(e.target.value) * factor) } })} />
+      <Input type="number" min={key === 'cooldown_seconds' ? 0 : 1} className="mt-1" placeholder="As in the settings" required={key === 'cooldown_seconds'} value={document.limits[key] == null ? '' : document.limits[key] / factor}
+        onChange={(e) => onChange({ ...document, limits: { ...document.limits, [key]: e.target.value === '' && key !== 'cooldown_seconds' ? null : Math.round(Number(e.target.value) * factor) } })} />
     </label>
   )
   return (

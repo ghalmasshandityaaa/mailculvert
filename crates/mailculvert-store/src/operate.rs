@@ -10,8 +10,8 @@ use mailculvert_app::{
     identity::AuditEntry,
     operate::{
         DeadLetter, DeadLetterCursor, DeadLetterFilter, HeldMessage, JobFilter, MessageControl,
-        MessagePlace, NewQueuePause, OrderOutcome, PAYLOAD_RETENTION, QueueDepth, QueuePart,
-        QueuePause, QueueViews, QueuedJob, ReplayOrder, Replayed, ResolveUnknown, StoredMessage,
+        MessagePlace, NewQueuePause, OrderOutcome, QueueDepth, QueuePart, QueuePause, QueueViews,
+        QueuedJob, ReplayOrder, Replayed, ResolveUnknown, StoredMessage,
     },
     ports::{AcceptRequest, JobRecipient, PastAttemptRow},
 };
@@ -42,6 +42,7 @@ use crate::{
     read::{MESSAGE, attempts_of},
     recipients::{self, Acceptance, Change},
     scope::Place,
+    settings,
     tenancy::took_mail,
 };
 
@@ -532,6 +533,7 @@ impl Store {
             conditions.join(" AND ")
         );
         let mut tx = self.db.read().await?;
+        let kept = settings::current(&mut tx).await?.settings.retention;
         let rows = tx.rows(sql, &arguments).await?;
         let ids = rows.iter().map(|row| row.parse("id"));
         let ids: Vec<MessageId> = ids.collect::<Result<_, _>>()?;
@@ -554,7 +556,7 @@ impl Store {
                     failed_recipients: row.number("failed_recipients")?,
                     recipient_count: row.number("recipient_count")?,
                     policy: attempts.last().map(|a| (a.policy_id, a.policy_version)),
-                    payload_kept_until: last_use.map(|at| at.plus(PAYLOAD_RETENTION)),
+                    payload_kept_until: last_use.map(|at| at.plus(kept.bodies())),
                     payload_deleted,
                     replayed_by: row.opt_parse("replayed_by")?,
                     attempts,
