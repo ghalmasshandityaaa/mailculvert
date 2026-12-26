@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
@@ -14,11 +14,11 @@ type Shared = { document: PolicyDocument; onChange: (next: PolicyDocument) => vo
 
 function ActionSelect({ value, document, label, onChange }: { value: RuleAction; document: PolicyDocument; label: string; onChange: (action: RuleAction) => void }) {
   return (
-    <NativeSelect aria-label={label} value={typeof value === 'string' ? value : value.use_pool} onChange={(e) => onChange(e.target.value === 'deny' || e.target.value === 'capture' ? e.target.value : { use_pool: e.target.value })}>
+    <ChoiceField aria-label={label} value={typeof value === 'string' ? value : value.use_pool} onValueChange={(selected) => onChange(selected === 'deny' || selected === 'capture' ? selected : { use_pool: selected })}>
       {document.pools.map((p) => <option key={p.id} value={p.id}>Send through {p.name}</option>)}
       <option value="deny">Refuse the message</option>
       <option value="capture">Keep it without sending</option>
-    </NativeSelect>
+    </ChoiceField>
   )
 }
 
@@ -46,11 +46,11 @@ function RuleEditor({ rule, index, document, onChange }: Shared & { rule: Rule; 
         <>
           {parts.map((part, i) => (
             <div key={i} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-1.5">
-              <NativeSelect aria-label="Condition" value={part.field} onChange={(e) => setPart(i, e.target.value as SimpleField, e.target.value === 'class' ? 'otp' : '')}>
+              <ChoiceField aria-label="Condition" value={part.field} onValueChange={(selected) => setPart(i, selected as SimpleField, selected === 'class' ? 'otp' : '')}>
                 {simpleFields.map((f) => <option key={f.value} value={f.value}>{f.label}</option>)}
-              </NativeSelect>
+              </ChoiceField>
               {part.field === 'class' ? (
-                <NativeSelect aria-label="Value" value={part.value} onChange={(e) => setPart(i, part.field, e.target.value)}>{classes.map((c) => <option key={c} value={c}>{humanize(c)}</option>)}</NativeSelect>
+                <ChoiceField aria-label="Value" value={part.value} onValueChange={(selected) => setPart(i, part.field, selected)}>{classes.map((c) => <option key={c} value={c}>{humanize(c)}</option>)}</ChoiceField>
               ) : (
                 <Input aria-label="Value" value={part.value} type={part.field.endsWith('_above') ? 'number' : 'text'} onChange={(e) => setPart(i, part.field, e.target.value)} />
               )}
@@ -83,9 +83,9 @@ function PoolEditor({ pool, accounts, document, onChange }: Shared & { pool: Poo
         <Button type="button" variant="ghost" size="icon" aria-label={`Delete pool ${pool.name}`} onClick={() => onChange(removePool(document, pool.id))}><Trash2 aria-hidden /></Button>
       </div>
       <div>
-        <NativeSelect aria-label={`Strategy of ${pool.name}`} value={pool.strategy} onChange={(e) => update({ strategy: e.target.value as Pool['strategy'] })}>
+        <ChoiceField aria-label={`Strategy of ${pool.name}`} value={pool.strategy} onValueChange={(selected) => update({ strategy: selected as Pool['strategy'] })}>
           {strategies.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
-        </NativeSelect>
+        </ChoiceField>
         <p className="mt-1 text-xs text-muted-foreground">{strategy?.hint}</p>
       </div>
       <ul className="space-y-1.5">
@@ -103,17 +103,17 @@ function PoolEditor({ pool, accounts, document, onChange }: Shared & { pool: Poo
       </ul>
       <p className="text-xs text-muted-foreground">{weighted ? 'The number is the weight. 0 means only when nothing else can send.' : 'The number is the priority. Lower goes first, and it decides between equals.'}</p>
       {free.length > 0 && (
-        <NativeSelect aria-label={`Add to ${pool.name}`} value="" onChange={(e) => update({ members: [...pool.members, { target: e.target.value, priority: pool.members.length, weight: 1 }] })}>
+        <ChoiceField aria-label={`Add to ${pool.name}`} value="" onValueChange={(selected) => update({ members: [...pool.members, { target: selected, priority: pool.members.length, weight: 1 }] })}>
           <option value="" disabled>Add an account or pool</option>
           {free.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
-        </NativeSelect>
+        </ChoiceField>
       )}
       {others.length > 0 && (
         <div className="space-y-2">
-          <NativeSelect aria-label={`Fallback of ${pool.name}`} value={fallback[0]?.pool ?? ''} onChange={(e) => update({ fallback: e.target.value ? [{ pool: e.target.value, on: fallback[0]?.on ?? fallbackOutcomes }] : [] })}>
+          <ChoiceField aria-label={`Fallback of ${pool.name}`} value={fallback[0]?.pool ?? ''} onValueChange={(selected) => update({ fallback: selected ? [{ pool: selected, on: fallback[0]?.on ?? fallbackOutcomes }] : [] })}>
             <option value="">No fallback pool</option>
             {others.map((p) => <option key={p.id} value={p.id}>Then use {p.name}</option>)}
-          </NativeSelect>
+          </ChoiceField>
           {fallback[0] && (
             <fieldset className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
               <legend className="mb-1 text-xs text-muted-foreground">Move to it after</legend>

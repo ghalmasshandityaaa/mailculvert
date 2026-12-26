@@ -41,13 +41,15 @@ function Numbers({ view }: { view: 'mail' | 'cost' }) {
   }
   const filter = { project_id: projectId, environment, time_zone: zone, class: search.class, ingress: search.ingress, provider: search.provider, account_id: search.account }
   return (
-    <>
+    <div className="analysis-layout">
       <AnalyticsFilters search={search} change={change} view={view} />
+      <div className="min-w-0">
       {view === 'mail' ? (
         <Trend measure={search.measure ?? 'accepted_messages'} step={step} filter={{ ...filter, outcome: search.outcome }} range={range} group={search.group} compare={search.compare} lowest={search.order === 'lowest'}
           finish={range.isRelative && !isFinished ? () => change({ finished: 'yes' }) : undefined} />
       ) : <Cost filter={filter} range={range} reference={search.reference} setReference={(reference) => change({ reference })} />}
-    </>
+      </div>
+    </div>
   )
 }
 
@@ -60,12 +62,13 @@ export function Analytics() {
   const tabs = [['mail', 'Mail'], ['cost', 'Cost'], ...(seesInstance ? [['gateway', 'Gateway load']] : [])] as const
   return (
     <>
-      <PageHeader title="Analytics" />
-      <nav aria-label="Analytics views" className="flex gap-1 border-b px-3 md:px-5">
-        {tabs.map(([value, label]) => (
-          <Link key={value} to="/analytics" search={(old) => ({ ...old, view: value })} aria-current={view === value ? 'page' : undefined} className="border-b-2 border-transparent px-2 py-2 text-sm text-muted-foreground hover:text-foreground aria-[current=page]:border-primary aria-[current=page]:font-medium aria-[current=page]:text-foreground">{label}</Link>
-        ))}
-      </nav>
+      <PageHeader title="Analytics" actions={
+        <nav aria-label="Analytics views" className="segments">
+          {tabs.map(([value, label]) => (
+            <Link key={value} to="/analytics" search={(old) => ({ ...old, view: value })} aria-current={view === value ? 'page' : undefined}>{label}</Link>
+          ))}
+        </nav>
+      } />
       {view === 'gateway' ? <Runtime /> : <Numbers view={view} />}
     </>
   )

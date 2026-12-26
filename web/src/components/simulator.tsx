@@ -1,6 +1,6 @@
 import type { FormEvent } from 'react'
 import { useMutation } from '@tanstack/react-query'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
 import { Field, FormError } from '@/components/page'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -41,14 +41,14 @@ export function Simulator({ projectId, environment, draft, policyId, nameOf }: P
     })
   }
   return (
-    <section aria-labelledby="simulator" className="space-y-4">
+    <section aria-labelledby="simulator" className="panel space-y-5 p-5">
       <div><h2 id="simulator" className="text-sm font-semibold">Try a message</h2><p className="text-sm text-muted-foreground">Uses {draft ? 'your unsaved changes' : 'the active policy'} with the current state of every account. Nothing is sent or counted.</p></div>
       <form onSubmit={submit} className="space-y-3">
         <Field id="from" label="From"><Input id="from" name="from" required placeholder="billing@example.com" autoComplete="off" /></Field>
         <Field id="sender" label="Bounce address, if it is another one"><Input id="sender" name="sender" autoComplete="off" /></Field>
         <Field id="recipients" label="To"><Input id="recipients" name="recipients" required defaultValue="someone@example.net" autoComplete="off" /></Field>
         <div className="grid grid-cols-2 gap-3">
-          <Field id="sim-class" label="Class"><NativeSelect id="sim-class" name="class" defaultValue="transactional">{['otp', 'authentication', 'reset', 'transactional', 'notification', 'marketing'].map((c) => <option key={c} value={c}>{humanize(c)}</option>)}</NativeSelect></Field>
+          <Field id="sim-class" label="Class"><ChoiceField id="sim-class" name="class" defaultValue="transactional">{['otp', 'authentication', 'reset', 'transactional', 'notification', 'marketing'].map((c) => <option key={c} value={c}>{humanize(c)}</option>)}</ChoiceField></Field>
           <Field id="size" label="Size in KiB"><Input id="size" name="size" type="number" min={1} defaultValue={20} required /></Field>
         </div>
         <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="raw" defaultChecked className="accent-primary" /> Submitted over SMTP or as MIME</label>

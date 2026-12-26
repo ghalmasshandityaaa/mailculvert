@@ -4,6 +4,7 @@ import { ActionDialog } from '@/components/action-dialog'
 import { PagedList, type Column } from '@/components/data-list'
 import { PageHeader } from '@/components/page'
 import { Button } from '@/components/ui/button'
+import { DateField } from '@/components/date-field'
 import { Input } from '@/components/ui/input'
 import { api, query } from '@/lib/api'
 import { formatDateTime, formatDuration, humanize, startOfDay } from '@/lib/format'
@@ -72,12 +73,12 @@ export function Audit() {
         <Input name="action" defaultValue={action} data-page-search aria-label="Action" placeholder="Action, such as account." className="w-full sm:w-52" />
         <Input name="actor" defaultValue={actor} aria-label="Who" placeholder="Person or key ID" className="w-full sm:w-52" />
         <Input name="resource" defaultValue={resource} aria-label="What" placeholder="Resource ID" className="w-full sm:w-52" />
-        <label className="flex items-center gap-2 text-sm">From <Input name="from" type="date" defaultValue={from} className="w-36" /></label>
-        <label className="flex items-center gap-2 text-sm">To <Input name="to" type="date" defaultValue={to} className="w-36" /></label>
+        <div className="flex items-center gap-2 text-sm"><label htmlFor="audit-from">From</label><DateField id="audit-from" name="from" type="date" defaultValue={from} className="w-36" /></div>
+        <div className="flex items-center gap-2 text-sm"><label htmlFor="audit-to">To</label><DateField id="audit-to" name="to" type="date" defaultValue={to} className="w-36" /></div>
         <Button type="submit" variant="outline">Search</Button>
         {isFiltered && <Button type="button" variant="ghost" onClick={() => void navigate({ search: {} })}>Clear filters</Button>}
       </form>
-      <PagedList query={entries} label="Audit trail" columns={columns(new Map(members.data?.items.map((m) => [m.id, m.display_name])))} rowKey={(e) => e.id} empty={isFiltered ? { title: 'No entries match', text: 'Change or clear the filters to see more.' } : { title: 'No entries', text: 'Changes to this installation appear here.' }} />
+      <PagedList layout="stream" query={entries} label="Audit trail" columns={columns(new Map(members.data?.items.map((m) => [m.id, m.display_name])))} rowKey={(e) => e.id} empty={isFiltered ? { title: 'No entries match', text: 'Change or clear the filters to see more.' } : { title: 'No entries', text: 'Changes to this installation appear here.' }} />
     </>
   )
 }

@@ -1,3 +1,4 @@
+import { choose } from './choose'
 import { expect, test, type Page } from '@playwright/test'
 import type { MetricAnswer, Overview } from '../src/lib/types'
 import { id, mockApi } from './fixtures'
@@ -25,6 +26,82 @@ checkViews([
   { name: 'cost', path: `/analytics?view=cost&reference=${id('acc', 1)}`, ready: (p) => expect(p.getByText(/less through Primary SES/)).toBeVisible() },
   { name: 'gateway-load', path: '/analytics?view=gateway', ready: (p) => expect(p.getByText('CPU limit').or(p.getByText('Running for'))).toBeVisible() },
 ])
+
+test('the gateway trace starts with the first real update and keeps zero', async ({ page }) => {
+  await page.clock.install()
+  let depth = 12
+  await mockApi(page, { first: (call) => call === 'GET /metrics/runtime'
+    ? { ...none, items: [{ gauge: 'queue_depth', origin: 'process', value: depth, reason: null }] }
+    : undefined })
+  await page.goto('/analytics?view=gateway')
+  const queue = table(page, 'Readings').getByRole('row').filter({ hasText: 'Messages in the queue' }).getByRole('cell')
+  await expect(queue).toHaveText('12')
+  await expect(queue.locator('svg')).toHaveCount(0)
+  depth = 0
+  await page.clock.fastForward(10_100)
+  await expect(queue).toHaveText('0')
+  await expect(queue.locator('svg')).toBeVisible()
+})
+
+test('changing chart type keeps the selected measure, gaps, and keyboard values', async ({ page }) => {
+  await mockApi(page)
+  await page.goto('/analytics')
+  const figure = page.getByRole('figure')
+  await figure.getByRole('button', { name: 'Bar chart' }).click()
+  await expect(figure.locator('.recharts-bar-rectangle').first()).toBeVisible()
+  await expect(figure.locator('.recharts-reference-area')).toHaveCount(2)
+  await page.screenshot({ path: 'node_modules/.tmp/shots/analytics-bars.png' })
+  await page.getByRole('application').focus()
+  await page.keyboard.press('ArrowRight')
+  const answer = metrics(new URLSearchParams('measure=accepted_messages'))
+  await expect(page.locator('[data-chart-tooltip]')).toContainText(answer.series[0]!.points[1]!.value!.toLocaleString('en-US'))
+  await figure.getByRole('button', { name: 'Line chart' }).click()
+  await expect(figure.locator('.recharts-line-curve')).toBeVisible()
+  await expect(page.getByLabel('Measure', { exact: true })).toHaveText('Accepted messages')
+})
+
+test('mobile filters retain the period and the menu opens another section', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await mockApi(page)
+  await page.goto('/analytics')
+  const filters = page.getByRole('button', { name: /^Filters/ })
+  await filters.press('Enter')
+  await choose(page.getByLabel('Period', { exact: true }), 'Last 7 days')
+  await filters.press('Enter')
+  await expect(filters).toContainText('Last 7 days')
+  await expect(page.getByRole('figure')).toBeInViewport()
+  await page.getByRole('button', { name: 'Open navigation' }).press('Enter')
+  await page.getByRole('link', { name: 'Settings', exact: true }).press('Enter')
+  await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible()
+})
+
+test('load only uses capacity from the same origin and keeps a real zero', async ({ page }) => {
+  await mockApi(page)
+  await page.goto('/analytics?view=gateway')
+  await instead(page, '/metrics/runtime', { json: { ...none, items: [
+    { gauge: 'workers_busy', origin: 'process', value: 0, reason: null },
+    { gauge: 'workers', origin: 'process', value: 16, reason: null },
+    { gauge: 'memory_bytes', origin: 'process', value: 256, reason: null },
+    { gauge: 'memory_limit_bytes', origin: 'host', value: 1024, reason: null },
+  ] } })
+  const meters = table(page, 'Readings').getByRole('meter')
+  await expect(meters).toHaveCount(1)
+  await expect(meters).toHaveAttribute('aria-valuetext', '0 / 16')
+})
+
+test('the custom calendar rejects a nonexistent day and keeps local time', async ({ page }) => {
+  await mockApi(page)
+  await page.goto('/analytics?from=2026-12-01T00:00:00.000Z&to=2026-12-08T00:00:00.000Z&zone=Asia/Jakarta')
+  const from = page.getByLabel('From', { exact: true })
+  await from.fill('2026-02-30T07:00')
+  await expect(from).toHaveAttribute('aria-invalid', 'true')
+  await from.fill('2026-12-01T07:00')
+  await page.getByRole('button', { name: 'Choose date' }).first().click()
+  await page.getByRole('button', { name: '2026-12-02' }).click()
+  await page.getByRole('button', { name: 'Apply', exact: true }).click()
+  await page.getByRole('button', { name: 'Show this time' }).click()
+  await expect.poll(() => new URL(page.url()).searchParams.get('from')).toBe('2026-12-02T00:00:00.000Z')
+})
 
 test('a value that is not known says why and is never zero', async ({ page }) => {
   await mockApi(page)
@@ -71,18 +148,18 @@ test('the measure is in the address, and going back restores it', async ({ page 
   await mockApi(page)
   await page.goto('/analytics?group=account&measure=attempts')
   await expect(page).toHaveURL(/zone=.*project=|project=.*zone=/)
-  await page.getByLabel('Measure').selectOption('Delivery rate')
+  await choose(page.getByLabel('Measure'), 'Delivery rate')
   await expect(page).toHaveURL(/measure=delivery_rate/)
   await expect(page).toHaveURL(/group=account/)
   await expect(page.getByRole('heading', { name: 'Delivery rate' })).toBeVisible()
   // Messages have no account yet when they are accepted, and the server refuses to group them by it.
   const request = page.waitForRequest((r) => r.url().includes('measure=accepted_messages'))
-  await page.getByLabel('Measure').selectOption('Accepted messages')
+  await choose(page.getByLabel('Measure'), 'Accepted messages')
   expect(new URL((await request).url()).searchParams.has('group_by')).toBe(false)
   await page.goBack()
   await page.goBack()
-  await expect(page.getByLabel('Measure')).toHaveValue('attempts')
-  await expect(page.getByLabel('Group by')).toHaveValue('account')
+  await expect(page.getByLabel('Measure')).toHaveText('Attempts')
+  await expect(page.getByLabel('Group by')).toHaveText('Account')
   await expect(page.getByRole('heading', { name: 'Attempts' })).toBeVisible()
 })
 
@@ -140,7 +217,10 @@ test('someone without provider.read sees the overview without the hidden parts',
   await expect(page.getByText('Your role does not include accounts and quotas')).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Accounts that cannot send' })).toHaveCount(0)
   await expect(page.getByRole('heading', { name: 'Quotas nearly used up' })).toHaveCount(0)
-  await expect(table(page, 'Messages accepted in this period')).toContainText('18,422')
+  const accepted = table(page, 'Messages accepted in this period')
+  await expect(accepted).toContainText('18,422')
+  const delivered = accepted.getByRole('row').filter({ hasText: 'Delivered' })
+  await expect(delivered.getByRole('cell')).toHaveText(['Delivered', '18,032', '17,515'])
   expect(asked).toBe(false)
   await page.goto('/analytics')
   await expect(table(page, 'Every point')).toBeVisible()
@@ -153,7 +233,7 @@ test('trouble with an account leads to its messages, and the period is in the ad
   await page.goto('/overview')
   await expect(page.getByRole('link', { name: 'Show messages of Brevo backup: Throttled' })).toHaveAttribute('href', new RegExp(`/messages\\?.*account_id=${id('acc', 2)}&outcome=throttled&attempt_from=.+&attempt_to=.+`))
   const request = page.waitForRequest((r) => r.url().includes('/overview?') && Date.now() - Date.parse(new URL(r.url()).searchParams.get('from') ?? '') > 6 * 86_400_000)
-  await page.getByLabel('Period', { exact: true }).selectOption('Last 7 days')
+  await choose(page.getByLabel('Period', { exact: true }), 'Last 7 days')
   await request
   await expect(page).toHaveURL(/period=7d/)
 })

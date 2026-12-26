@@ -21,7 +21,7 @@ function Records({ record }: { record: DnsRecord }) {
 function Domain({ domain: d }: { domain: SendingDomain }) {
   const { report } = d
   return (
-    <section className="border-b px-4 py-4 md:px-6">
+    <section className="panel mb-4 p-5 md:p-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <h2 className="text-sm font-semibold break-all">{d.domain}</h2>
@@ -33,7 +33,7 @@ function Domain({ domain: d }: { domain: SendingDomain }) {
         </ActionDialog>
       </div>
       {report && (
-        <ul className="mt-3 max-w-3xl divide-y text-sm">
+        <ul className="mt-5 grid gap-3 text-[13px] sm:grid-cols-2 [&>li]:min-w-0 [&>li]:space-y-2 [&>li]:rounded-lg [&>li]:bg-muted [&>li]:p-4">
           {report.findings.map((f) => (
             <li key={`${f.code}-${f.name}`} className="py-2">
               <div className="flex flex-wrap items-center gap-x-3"><span className="font-medium">{f.check.toUpperCase().replace('_', ' ')}</span><StateLabel state={`dns_${f.status}`} /></div>

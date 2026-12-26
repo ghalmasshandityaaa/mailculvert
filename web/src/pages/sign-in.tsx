@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'rea
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useParams } from '@tanstack/react-router'
 import { KeyRound } from 'lucide-react'
+import { Brand } from '@/components/brand'
 import { ErrorState, Field, FormError, RowsSkeleton } from '@/components/page'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -12,10 +13,26 @@ import type { SignInOptions } from '@/lib/types'
 
 export function Entry({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <main className="mx-auto flex min-h-dvh w-full max-w-sm flex-col justify-center px-5 py-10">
-      <p className="text-sm font-semibold text-primary">Mailculvert</p>
-      <h1 className="mt-1 mb-6 text-xl font-semibold">{title}</h1>
-      {children}
+    <main className="entry">
+      <div className="stationery">
+        <Brand />
+        <svg className="postmark" aria-hidden viewBox="0 0 144 94" fill="none">
+          <g transform="rotate(9 97 47)">
+            <path d="M62 11h70v72H62z" stroke="var(--post)" strokeDasharray="3 3" strokeWidth="4" />
+            <path fill="var(--post)" d="M62 11h70v72H62z" />
+            <path stroke="white" d="M67 16h60v62H67z" />
+            <path stroke="white" strokeWidth="2" strokeLinejoin="round" d="m76 46 41-17-12 36-10-9-7 6v-11L117 29M95 56l-7-5" />
+          </g>
+          <g stroke="currentColor" strokeWidth="1.5" opacity=".7">
+            <circle cx="55" cy="58" r="26" /><circle cx="55" cy="58" r="21" />
+            <path d="M2 46c16-8 29 8 46 0s31 8 46 0M2 54c16-8 29 8 46 0s31 8 46 0M2 62c16-8 29 8 46 0s31 8 46 0M2 70c16-8 29 8 46 0s31 8 46 0" />
+          </g>
+        </svg>
+        <section>
+          <h1>{title}</h1>
+          {children}
+        </section>
+      </div>
     </main>
   )
 }

@@ -99,8 +99,8 @@ function WorkspaceSection({ workspace: w, projects }: { workspace: Workspace; pr
       </span>) },
   ]
   return (
-    <section aria-labelledby={w.id} className="pt-5">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 pb-2 md:px-6">
+    <section aria-labelledby={w.id} className="panel mb-5 pt-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 pb-4 md:px-5">
         <div className="min-w-0"><h2 id={w.id} className="text-sm font-semibold break-words">{w.name}</h2>{w.archived_at && <div className="text-sm"><State archivedAt={w.archived_at} /></div>}{canSecure && <SecondFactor workspace={w} />}</div>
         <div className="flex flex-wrap gap-1">
           {canRename({ workspace_id: w.id }) && <WorkspaceDialog workspace={w} />}

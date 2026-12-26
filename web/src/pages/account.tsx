@@ -16,10 +16,9 @@ import type { Enrolled, Factors, IdentityLink, OpenSession, Page, SignInEvent, S
 
 function Section({ title, text, children }: { title: string; text?: ReactNode; children: ReactNode }) {
   return (
-    <section className="border-b px-4 py-5 last:border-0 md:px-6">
-      <h2 className="text-sm font-semibold">{title}</h2>
-      {text && <p className="mt-0.5 max-w-2xl text-sm text-muted-foreground">{text}</p>}
-      <div className="mt-3 max-w-2xl">{children}</div>
+    <section className="setting">
+      <div><h2>{title}</h2>{text && <p>{text}</p>}</div>
+      <div className="panel p-5">{children}</div>
     </section>
   )
 }

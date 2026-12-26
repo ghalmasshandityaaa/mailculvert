@@ -3,14 +3,14 @@ import { useQuery } from '@tanstack/react-query'
 import { getRouteApi, Link } from '@tanstack/react-router'
 import { ActionDialog } from '@/components/action-dialog'
 import { DataList, PagedList, type Column } from '@/components/data-list'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
 import { EmptyState, ErrorState, Field, PageHeader, RowsSkeleton } from '@/components/page'
 import { ReplayDialog } from '@/components/replay-dialog'
 import { ResolveDialog } from '@/components/resolve-dialog'
 import { StateLabel } from '@/components/state'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
-import { Input } from '@/components/ui/input'
+import { DateField } from '@/components/date-field'
 import { all, api, query } from '@/lib/api'
 import { formatAge, formatDateTime, formatDuration, humanize, readLocalTime } from '@/lib/format'
 import { useCan, usePaged } from '@/lib/queries'
@@ -31,6 +31,8 @@ function Overview() {
   if (depth.isPending) return <RowsSkeleton rows={3} />
   if (depth.isError) return <ErrorState error={depth.error} retry={() => void depth.refetch()} />
   const open = depth.data.items.filter((d) => d.jobs > 0)
+  const largest = open.reduce((max, d) => Math.max(max, d.jobs), 0)
+  const longest = open.reduce((max, d) => Math.max(max, d.oldest_age_seconds), 0)
   return (
     <section aria-label="Queue by class">
       {pauses.data?.items.map((pause) => (
@@ -48,10 +50,10 @@ function Overview() {
         <EmptyState title="Nothing is waiting">Every accepted message in this project and environment has been handled.</EmptyState>
       ) : (
         <DataList label="Queue by class" rows={open} rowKey={(d) => d.class + d.state + d.paused} columns={[
-          { name: 'Class', width: '10rem', cell: (d) => <span className="font-medium">{humanize(d.class)}</span> },
-          { name: 'State', width: '12rem', cell: (d) => <StateLabel state={d.paused ? 'paused' : d.state} /> },
-          { name: 'Messages', width: '7rem', align: 'end', cell: (d) => <span className="tabular-nums">{d.jobs.toLocaleString()}</span> },
-          { name: 'Oldest has waited', width: 'minmax(0,1fr)', cell: (d) => <span className="tabular-nums">{formatDuration(d.oldest_age_seconds * 1000)}</span> },
+          { name: 'Class', width: 'minmax(8rem,0.7fr)', cell: (d) => <span className="font-medium">{humanize(d.class)}</span> },
+          { name: 'State', width: 'minmax(9rem,0.8fr)', cell: (d) => <StateLabel state={d.paused ? 'paused' : d.state} /> },
+          { name: 'Messages', width: 'minmax(0,1fr)', cell: (d) => <div className="queue-scale"><span aria-hidden><span className="meter bg-chart-1" style={{ width: d.jobs / largest * 100 + '%' }} /></span>{d.jobs.toLocaleString()}</div> },
+          { name: 'Oldest has waited', width: 'minmax(0,1fr)', cell: (d) => <div className="queue-scale"><span aria-hidden><span className="meter bg-chart-3" style={{ width: d.oldest_age_seconds / (longest || 1) * 100 + '%' }} /></span>{formatDuration(d.oldest_age_seconds * 1000)}</div> },
         ]} />
       )}
     </section>
@@ -72,7 +74,7 @@ function Waiting() {
   return (
     <>
       <Overview />
-      {(jobs.data?.pages[0]?.items.length ?? 0) > 0 && <h2 className="px-4 pt-6 pb-1 text-sm font-semibold md:px-6">Messages</h2>}
+      {(jobs.data?.pages[0]?.items.length ?? 0) > 0 && <h2 className="mt-6 mb-3 text-[15px]">Messages</h2>}
       {jobs.data?.pages[0]?.items.length === 0 ? null : <PagedList query={jobs} label="Waiting messages" columns={columns} rowKey={(j) => j.id} empty={{ title: '', text: '' }} />}
     </>
   )
@@ -125,7 +127,7 @@ function Dead() {
   const reasons = [...new Set([...usualReasons, ...rows.map((d) => d.reason), ...(reason ? [reason] : [])])]
   const change = (next: DeadFilters) => { setSelected(new Set()); void navigate({ search: { view, reason, class: cls, from, to, ...next } }) }
   const time = (name: 'from' | 'to', label: string, value: string | undefined) => (
-    <label className="flex items-center gap-2 text-sm">{label} <Input key={value} type="datetime-local" className="w-auto" defaultValue={value} onBlur={(e) => { if (e.target.value !== (value ?? '')) change({ [name]: e.target.value || undefined }) }} onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }} /></label>
+    <div className="flex items-center gap-2 text-sm"><label htmlFor={name}>{label}</label><DateField id={name} key={value} type="datetime-local" defaultValue={value} onCommit={(v) => change({ [name]: v || undefined })} /></div>
   )
   const toggle = (id: string, on: boolean) => setSelected((old) => { const next = new Set(old); if (on) next.add(id); else next.delete(id); return next })
   const columns: Column<DeadLetter>[] = [
@@ -139,8 +141,8 @@ function Dead() {
   return (
     <>
       <div className="flex flex-wrap items-center gap-2 border-b px-4 py-2 md:px-6">
-        <div className="w-full sm:w-52"><NativeSelect aria-label="Why it failed" value={reason ?? ''} onChange={(e) => change({ reason: e.target.value || undefined })}><option value="">Any reason</option>{reasons.map((r) => <option key={r} value={r}>{humanize(r)}</option>)}</NativeSelect></div>
-        <div className="w-full sm:w-40"><NativeSelect aria-label="Class" value={cls ?? ''} onChange={(e) => change({ class: e.target.value || undefined })}><option value="">Any class</option>{classes.map((c) => <option key={c} value={c}>{humanize(c)}</option>)}</NativeSelect></div>
+        <div className="w-full sm:w-52"><ChoiceField aria-label="Why it failed" value={reason ?? ''} onValueChange={(selected) => change({ reason: selected || undefined })}><option value="">Any reason</option>{reasons.map((r) => <option key={r} value={r}>{humanize(r)}</option>)}</ChoiceField></div>
+        <div className="w-full sm:w-40"><ChoiceField aria-label="Class" value={cls ?? ''} onValueChange={(selected) => change({ class: selected || undefined })}><option value="">Any class</option>{classes.map((c) => <option key={c} value={c}>{humanize(c)}</option>)}</ChoiceField></div>
         {time('from', 'Failed from', from)}
         {time('to', 'until', to)}
         {isFiltered && <Button variant="ghost" onClick={() => change({ reason: undefined, class: undefined, from: undefined, to: undefined })}>Clear filters</Button>}
@@ -162,12 +164,12 @@ export function Queue() {
         <ActionDialog size="default" trigger="Pause sending" title="Pause sending" confirm="Pause" reason description="New messages are still accepted and stored. Attempts that are running now will finish."
           run={(form) => api<{ in_progress: number }>('/queue/pause', { method: 'POST', body: { project_id: projectId, environment, class: form.get('class') || null, reason: form.get('reason') } })}
           done={({ in_progress }) => (in_progress ? `Paused. ${in_progress} running attempts will finish.` : 'Paused')}>
-          <Field id="class" label="Which mail"><NativeSelect id="class" name="class"><option value="">All classes</option>{classes.map((c) => <option key={c} value={c}>{humanize(c)}</option>)}</NativeSelect></Field>
+          <Field id="class" label="Which mail"><ChoiceField id="class" name="class"><option value="">All classes</option>{classes.map((c) => <option key={c} value={c}>{humanize(c)}</option>)}</ChoiceField></Field>
         </ActionDialog>
       )} />
-      <nav aria-label="Queue views" className="flex gap-1 border-b px-3 md:px-5">
+      <nav aria-label="Queue views" className="flex gap-1">
         {([['waiting', 'Waiting'], ['unknown', 'Unknown outcomes'], ['dead', 'Dead letters']] as const).map(([value, label]) => (
-          <Link key={value} to="/queue" search={{ view: value }} aria-current={view === value ? 'page' : undefined} className="border-b-2 border-transparent px-2 py-2 text-sm text-muted-foreground hover:text-foreground aria-[current=page]:border-primary aria-[current=page]:font-medium aria-[current=page]:text-foreground">{label}</Link>
+          <Link key={value} to="/queue" search={{ view: value }} aria-current={view === value ? 'page' : undefined}>{label}</Link>
         ))}
       </nav>
       {view === 'waiting' ? <Waiting /> : view === 'unknown' ? <Unknown /> : <Dead />}

@@ -17,22 +17,32 @@ import type { Page, PolicyDifference, PolicyDocument, PolicyVersion, RoutingPoli
 
 function Summary({ document, nameOf }: { document: PolicyDocument; nameOf: (id: string) => string }) {
   return (
-    <div className="max-w-2xl text-sm">
-      <h2 className="font-semibold">Rules</h2>
-      <ol className="mt-1 divide-y">
-        {document.rules.map((rule, i) => <li key={i} className="py-2"><span className="font-medium">{i + 1}. {rule.name}</span><p className="text-muted-foreground">{describeAction(rule.action, document)} when {describeCondition(rule.when)}</p></li>)}
-        <li className="py-2"><span className="font-medium">All other messages</span><p className="text-muted-foreground">{describeAction(document.default, document)}</p></li>
-      </ol>
-      <h2 className="mt-6 font-semibold">Pools</h2>
-      <ul className="mt-1 divide-y">
-        {document.pools.map((pool) => (
-          <li key={pool.id} className="py-2">
-            <span className="font-medium">{pool.name}</span> <span className="text-muted-foreground">{strategies.find((s) => s.value === pool.strategy)?.label}</span>
-            <p className="text-muted-foreground">{pool.members.map((m) => `${nameOf(m.target)}${pool.strategy.startsWith('weighted') ? ` (${m.weight ?? 1})` : ''}`).join(', ') || 'No members'}</p>
-            {pool.fallback?.map((f) => <p key={f.pool} className="text-muted-foreground">Then {nameOf(f.pool)}</p>)}
-          </li>
-        ))}
-      </ul>
+    <div className="grid gap-5 text-[13px]">
+      <section className="panel p-5">
+        <h2 className="text-[15px]">Rules</h2>
+        <ol className="rules">
+          {document.rules.map((rule, i) => <li key={i}>
+            <span className="font-medium">{i + 1}. {rule.name}</span>
+            <p className="mt-1 text-muted-foreground">{describeAction(rule.action, document)} when {describeCondition(rule.when)}</p>
+          </li>)}
+          <li><span className="font-medium">All other messages</span><p className="mt-1 text-muted-foreground">{describeAction(document.default, document)}</p></li>
+        </ol>
+      </section>
+      <section>
+        <h2 className="mb-3 text-[15px]">Pools</h2>
+        <ul className="account-grid">
+          {document.pools.map((pool) => (
+            <li key={pool.id} className="panel p-5">
+              <div className="font-medium">{pool.name}</div>
+              <div className="text-muted-foreground">{strategies.find((s) => s.value === pool.strategy)?.label}</div>
+              <div className="mt-4 flex flex-wrap gap-2">
+                {pool.members.length ? pool.members.map((m, i) => <span key={i} className="rounded-md border bg-muted px-2 py-1">{nameOf(m.target)}{pool.strategy.startsWith('weighted') && ` (${m.weight ?? 1})`}</span>) : 'No members'}
+              </div>
+              {pool.fallback?.map((f) => <p key={f.pool} className="mt-2 text-muted-foreground">Then {nameOf(f.pool)}</p>)}
+            </li>
+          ))}
+        </ul>
+      </section>
     </div>
   )
 }
@@ -114,7 +124,7 @@ export function Routing() {
           <ul className="mt-1">{problem.errors.map((e) => <li key={e.path + e.code}><code className="text-xs">{e.path}</code>: {e.message}</li>)}</ul>
         </div>
       )}
-      <div className="grid gap-8 px-4 py-5 md:px-6 lg:grid-cols-[minmax(0,1fr)_22rem]">
+      <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(20rem,32%)]">
         <div className="min-w-0">
           {editing ? <PolicyEditor document={editing} accounts={accounts.data?.items ?? []} onChange={(next) => setDraft({ policy: policy.id, document: next })} /> : <><Summary document={document} nameOf={nameOf} /><Versions policy={policy} /></>}
         </div>

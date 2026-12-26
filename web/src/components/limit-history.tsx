@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { FormDialog, FormField, ReasonField } from '@/components/change-dialog'
 import { PagedList } from '@/components/data-list'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
@@ -18,7 +18,7 @@ export function CorrectLimit({ limit: l, about }: Props) {
     <FormDialog<QuotaLimit> trigger="Correct" about={about} title="Correct what is used" confirm="Correct" description="For the current period, when the count here is wrong. Giving back lets more mail out at once, so check first that the provider agrees."
       run={(form) => api<QuotaLimit>(`/limits/${l.id}/adjustments`, { method: 'POST', body: { delta: Number(form.get('delta')) * (form.get('direction') === 'back' ? -1 : 1), reason: form.get('reason') } })}
       done={(saved) => `Corrected. ${amount(saved, saved.remaining)} left.`}>
-      <FormField name="direction" label="Change">{(c) => <NativeSelect {...c}><option value="add">Add to what is used</option><option value="back">Give back</option></NativeSelect>}</FormField>
+      <FormField name="direction" label="Change">{(c) => <ChoiceField {...c}><option value="add">Add to what is used</option><option value="back">Give back</option></ChoiceField>}</FormField>
       <FormField name="delta" label={`Number (${l.unit})`}>{(c) => <Input {...c} type="number" min={1} required />}</FormField>
       <ReasonField />
     </FormDialog>

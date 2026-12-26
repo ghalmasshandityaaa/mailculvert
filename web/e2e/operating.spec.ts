@@ -1,3 +1,4 @@
+import { choose } from './choose'
 import { expect, test } from '@playwright/test'
 import { id, mockApi, unknownMessage } from './fixtures'
 import { checkViews } from './views'
@@ -31,9 +32,9 @@ test('a complete address is searched for without entering the address bar', asyn
 test('a saved search is applied, and the address of the view can be shared', async ({ page }) => {
   await mockApi(page)
   await page.goto('/messages')
-  await page.getByLabel('Saved search').selectOption('Throttled today')
+  await choose(page.getByLabel('Saved search'), 'Throttled today')
   await expect(page).toHaveURL(/outcome=throttled/)
-  await expect(page.getByLabel('Attempt outcome')).toHaveValue('throttled')
+  await expect(page.getByLabel('Attempt outcome')).toHaveText('Throttled')
 })
 
 test('message content cannot run scripts or reach the dashboard', async ({ page }) => {

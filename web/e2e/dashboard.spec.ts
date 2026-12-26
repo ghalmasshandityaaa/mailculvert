@@ -1,3 +1,4 @@
+import { choose } from './choose'
 import AxeBuilder from '@axe-core/playwright'
 import { expect, test } from '@playwright/test'
 import { mockApi, unknownMessage } from './fixtures'
@@ -28,6 +29,41 @@ checkViews([
   { name: 'suppressions', path: '/suppressions', ready: (p) => expect(p.getByText('j***@example.net').first()).toBeVisible() },
   { name: 'credentials', path: '/credentials', ready: (p) => expect(p.getByText('Shop backend').first()).toBeVisible() },
 ])
+
+test('the command menu works with the sidebar collapsed and returns keyboard focus', async ({ page }) => {
+  await mockApi(page)
+  await page.goto('/overview')
+  await page.getByRole('button', { name: 'Toggle navigation' }).click()
+  const search = page.getByRole('button', { name: 'Command menu' })
+  await search.press('Enter')
+  await expect(page.getByRole('dialog')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(search).toBeFocused()
+  await page.keyboard.press('Control+k')
+  await page.getByRole('dialog').getByRole('combobox').fill('Routing')
+  await page.keyboard.press('Enter')
+  await expect(page.getByRole('heading', { name: 'Routing', exact: true })).toBeVisible()
+})
+
+test('dismiss a dropdown without changing scope, then choose with the keyboard', async ({ page }) => {
+  await mockApi(page)
+  await page.goto('/messages')
+  const field = page.getByRole('combobox', { name: 'Environment' })
+  await expect(field).toHaveText('Production')
+  await field.press('Enter')
+  await expect(page.getByRole('option', { name: 'Production' })).toBeFocused()
+  await page.keyboard.press('Home')
+  await expect(page.getByRole('option', { name: 'Development' })).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(field).toBeFocused()
+  await expect(field).toHaveText('Production')
+  await field.press('Enter')
+  await expect(page.getByRole('option', { name: 'Production' })).toBeFocused()
+  await page.keyboard.press('Home')
+  await expect(page.getByRole('option', { name: 'Development' })).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page).toHaveURL(/env=development/)
+})
 
 test('messages can be opened, filtered and searched with the keyboard alone', async ({ page }) => {
   await mockApi(page)
@@ -142,7 +178,7 @@ test('a policy is edited, tried unsaved, and shows what the server refuses', asy
   await mockApi(page)
   await page.goto('/routing')
   await page.getByRole('button', { name: 'Edit' }).click()
-  await page.getByLabel('Strategy of Urgent').selectOption('round_robin')
+  await choose(page.getByLabel('Strategy of Urgent'), 'Round robin')
   await expect(page.getByText('Edit this condition in the document view.')).toBeVisible()
   await page.getByLabel('From').fill('billing@example.com')
   const request = page.waitForRequest((r) => r.url().endsWith('/simulate'))
@@ -187,7 +223,7 @@ test('an invitation shows its link once', async ({ page }) => {
   await page.goto('/members')
   await page.getByRole('button', { name: 'Invite' }).click()
   await page.getByLabel('Email').fill('new@example.com')
-  await page.getByLabel('Applies to').selectOption('environment')
+  await choose(page.getByLabel('Applies to'), 'Storefront, production only')
   const request = page.waitForRequest((r) => r.method() === 'POST' && r.url().endsWith('/invitations'))
   await page.getByRole('button', { name: 'Create invitation' }).click()
   expect((await request).postDataJSON()).toMatchObject({ email: 'new@example.com', role: 'viewer', environment: 'production', grant_expires_at: null })

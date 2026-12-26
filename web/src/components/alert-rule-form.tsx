@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { X } from 'lucide-react'
 import { AlertsDialog, CheckField, FormField, FormGroup } from '@/components/change-dialog'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { conditions, putRule, readCondition, roleName, sameScope, type Role } from '@/lib/alerting'
@@ -17,7 +17,7 @@ export function ScopeField({ scopes, value, onChange }: { scopes: AlertScope[]; 
   const place = usePlaceName()
   return (
     <FormField name="scope" label="Applies to" hint="This cannot change later. A rule can use only channels of exactly the same place.">
-      {(c) => <NativeSelect {...c} value={JSON.stringify(value)} onChange={(e) => onChange(JSON.parse(e.target.value) as AlertScope)}>{scopes.map((s) => <option key={JSON.stringify(s)} value={JSON.stringify(s)}>{place(s)}</option>)}</NativeSelect>}
+      {(c) => <ChoiceField {...c} value={JSON.stringify(value)} onValueChange={(selected) => onChange(JSON.parse(selected) as AlertScope)}>{scopes.map((s) => <option key={JSON.stringify(s)} value={JSON.stringify(s)}>{place(s)}</option>)}</ChoiceField>}
     </FormField>
   )
 }
@@ -50,16 +50,16 @@ function Targets({ name, label, initial, channels, kinds, workspaceId }: { name:
       {others.map((target, i) => (
         <div key={i} role="group" aria-label={`${label}, channel ${i + 1}`} className="flex items-start gap-2 border-t pt-2">
           <div className="grid min-w-0 flex-1 gap-2 sm:grid-cols-2">
-            <NativeSelect aria-label="Channel" value={target.channel} onChange={(e) => change(i, fresh(e.target.value))}>{channels.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</NativeSelect>
+            <ChoiceField aria-label="Channel" value={target.channel} onValueChange={(selected) => change(i, fresh(selected))}>{channels.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</ChoiceField>
             {target.kind !== 'channel' && (
               <>
-                <NativeSelect aria-label="Send to" value={target.kind} onChange={(e) => change(i, e.target.value === 'contact' ? { kind: 'contact', channel: target.channel, address: '' } : { kind: 'members', channel: target.channel, role: { builtin: 'operator' } })}>
+                <ChoiceField aria-label="Send to" value={target.kind} onValueChange={(selected) => change(i, selected === 'contact' ? { kind: 'contact', channel: target.channel, address: '' } : { kind: 'members', channel: target.channel, role: { builtin: 'operator' } })}>
                   <option value="contact">One address</option>
                   <option value="members">Everybody with a role</option>
-                </NativeSelect>
+                </ChoiceField>
                 {target.kind === 'contact'
                   ? <Input aria-label="Address" type="email" required autoComplete="off" placeholder="oncall@example.com" className="sm:col-span-2" value={target.address} onChange={(e) => change(i, { ...target, address: e.target.value })} />
-                  : <NativeSelect aria-label="Role" className="sm:col-span-2" value={JSON.stringify(target.role)} onChange={(e) => change(i, { ...target, role: JSON.parse(e.target.value) as Role })}>{roles.map((r) => <option key={JSON.stringify(r)} value={JSON.stringify(r)}>{roleName(r)}</option>)}</NativeSelect>}
+                  : <ChoiceField aria-label="Role" className="sm:col-span-2" value={JSON.stringify(target.role)} onValueChange={(selected) => change(i, { ...target, role: JSON.parse(selected) as Role })}>{roles.map((r) => <option key={JSON.stringify(r)} value={JSON.stringify(r)}>{roleName(r)}</option>)}</ChoiceField>}
               </>
             )}
           </div>
@@ -80,7 +80,7 @@ function ConditionFields({ initial }: { initial?: AlertCondition }) {
   return (
     <>
       <FormField name="condition" label="Opens when" hint={meaning.note}>
-        {(c) => <NativeSelect {...c} value={kind} onChange={(e) => setKind(e.target.value as typeof kind)}>{Object.entries(conditions).map(([value, { label }]) => <option key={value} value={value}>{label}</option>)}</NativeSelect>}
+        {(c) => <ChoiceField {...c} value={kind} onValueChange={(selected) => setKind(selected as typeof kind)}>{Object.entries(conditions).map(([value, { label }]) => <option key={value} value={value}>{label}</option>)}</ChoiceField>}
       </FormField>
       {meaning.fields.map((field) => {
         const scale = field.scale ?? 1
@@ -89,7 +89,7 @@ function ConditionFields({ initial }: { initial?: AlertCondition }) {
         return (
           <FormField key={`${kind}.${field.name}`} name={`condition.${field.name}`} label={field.label}>
             {(c) => field.options
-              ? <NativeSelect {...c} defaultValue={value}>{field.options.map(([code, text]) => <option key={code} value={code}>{text}</option>)}</NativeSelect>
+              ? <ChoiceField {...c} defaultValue={value}>{field.options.map(([code, text]) => <option key={code} value={code}>{text}</option>)}</ChoiceField>
               : <Input {...c} type="number" required={!field.optional} step={1 / scale} min={(field.min ?? 1) / scale} max={field.max === undefined ? undefined : field.max / scale} defaultValue={value} />}
           </FormField>
         )
@@ -116,7 +116,7 @@ function RuleFields({ rule, alerting, kinds, scopes }: { rule?: AlertRule; alert
       {!rule && <ScopeField scopes={scopes} value={scope} onChange={setScope} />}
       <ConditionFields initial={rule?.condition} />
       <div className="grid gap-3 sm:grid-cols-2">
-        <FormField name="severity" label="Severity" hint="Critical notices also go out while the database is down.">{(c) => <NativeSelect {...c} defaultValue={rule?.severity ?? 'warning'}><option value="warning">Warning</option><option value="critical">Critical</option></NativeSelect>}</FormField>
+        <FormField name="severity" label="Severity" hint="Critical notices also go out while the database is down.">{(c) => <ChoiceField {...c} defaultValue={rule?.severity ?? 'warning'}><option value="warning">Warning</option><option value="critical">Critical</option></ChoiceField>}</FormField>
         <FormField name="remind_every_seconds" label="Remind every (minutes, optional)" hint="Until somebody acknowledges it. At least 5.">{(c) => <Input {...c} type="number" step="any" min={5} max={WEEK} defaultValue={minutes(rule?.remind_every_seconds)} />}</FormField>
         <FormField name="hold_seconds" label="Holds for (minutes)" hint="A shorter trouble opens nothing.">{(c) => <Input {...c} type="number" step="any" min={0} max={WEEK} required defaultValue={minutes(rule?.hold_seconds) ?? 1} />}</FormField>
         <FormField name="clear_seconds" label="Clear for (minutes)" hint="Then the incident is resolved.">{(c) => <Input {...c} type="number" step="any" min={0} max={WEEK} required defaultValue={minutes(rule?.clear_seconds) ?? 10} />}</FormField>

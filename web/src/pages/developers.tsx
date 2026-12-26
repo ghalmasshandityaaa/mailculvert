@@ -4,7 +4,7 @@ import { Link } from '@tanstack/react-router'
 import { CopyValue } from '@/components/copy'
 import { OutcomeTargets } from '@/components/outcome-targets'
 import { Field, PageHeader } from '@/components/page'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
@@ -125,7 +125,7 @@ function Playground() {
         <Field id="play-from" label="From"><Input id="play-from" name="from" type="email" required /></Field>
         <Field id="play-to" label="To"><Input id="play-to" name="to" type="email" required /></Field>
         <Field id="play-subject" label="Subject"><Input id="play-subject" name="subject" required defaultValue="Test from Mailculvert" /></Field>
-        <Field id="play-class" label="Class"><NativeSelect id="play-class" name="class" defaultValue="transactional">{['otp', 'authentication', 'reset', 'transactional', 'notification', 'marketing'].map((c) => <option key={c} value={c}>{humanize(c)}</option>)}</NativeSelect></Field>
+        <Field id="play-class" label="Class"><ChoiceField id="play-class" name="class" defaultValue="transactional">{['otp', 'authentication', 'reset', 'transactional', 'notification', 'marketing'].map((c) => <option key={c} value={c}>{humanize(c)}</option>)}</ChoiceField></Field>
       </div>
       <Field id="play-text" label="Text"><Textarea id="play-text" name="text" required rows={3} defaultValue="This is a test." /></Field>
       <div><Button type="submit" disabled={send.isPending}>{send.isPending ? 'Sending' : 'Send this message'}</Button></div>

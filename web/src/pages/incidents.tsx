@@ -7,7 +7,7 @@ import { AlertsDialog } from '@/components/change-dialog'
 import { DataList, PagedList, type Column } from '@/components/data-list'
 import { Facts } from '@/components/facts'
 import { WindowDialog } from '@/components/maintenance-form'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
 import { EmptyState, ErrorState, Field, PageHeader, RowsSkeleton, StaleNotice } from '@/components/page'
 import { StateLabel } from '@/components/state'
 import { Input } from '@/components/ui/input'
@@ -92,16 +92,16 @@ function IncidentList() {
   return (
     <>
       <div className="flex flex-wrap gap-2 border-b px-4 py-2 md:px-6">
-        <NativeSelect aria-label="State" className="w-full sm:w-44" value={state ?? ''} onChange={(e) => void navigate({ search: { severity, state: e.target.value || undefined } })}>
+        <ChoiceField aria-label="State" className="w-full sm:w-44" value={state ?? ''} onValueChange={(selected) => void navigate({ search: { severity, state: selected || undefined } })}>
           <option value="">Any state</option>
           {states.map((s) => <option key={s} value={s}>{humanize(s)}</option>)}
-        </NativeSelect>
-        <NativeSelect aria-label="Severity" className="w-full sm:w-44" value={severity ?? ''} onChange={(e) => void navigate({ search: { state, severity: e.target.value || undefined } })}>
+        </ChoiceField>
+        <ChoiceField aria-label="Severity" className="w-full sm:w-44" value={severity ?? ''} onValueChange={(selected) => void navigate({ search: { state, severity: selected || undefined } })}>
           <option value="">Any severity</option>
           {severities.map((s) => <option key={s} value={s}>{humanize(s)}</option>)}
-        </NativeSelect>
+        </ChoiceField>
       </div>
-      <PagedList query={list} label="Incidents" columns={columns} rowKey={(i) => i.id} empty={state || severity ? { title: `No ${[state, severity].filter(Boolean).join(' ')} incidents`, text: 'Choose another state or severity to see more.' } : { title: 'No incidents', text: 'When an alert rule finds something wrong, it appears here.' }} />
+      <PagedList layout="stream" query={list} label="Incidents" columns={columns} rowKey={(i) => i.id} empty={state || severity ? { title: `No ${[state, severity].filter(Boolean).join(' ')} incidents`, text: 'Choose another state or severity to see more.' } : { title: 'No incidents', text: 'When an alert rule finds something wrong, it appears here.' }} />
     </>
   )
 }
@@ -174,7 +174,7 @@ function Notices() {
     { name: 'Severity', width: '7rem', cell: (n) => <StateLabel state={n.incident.severity} /> },
     { name: 'When', width: '8rem', cell: (n) => <When at={n.at} /> },
   ]
-  return <PagedList query={list} label="Notices" columns={columns} rowKey={(n) => n.id} empty={{ title: 'No notices', text: 'Rules that tell people in the dashboard list their notices here.' }} />
+  return <PagedList layout="stream" query={list} label="Notices" columns={columns} rowKey={(n) => n.id} empty={{ title: 'No notices', text: 'Rules that tell people in the dashboard list their notices here.' }} />
 }
 
 type Configured = { alerting: Alerting; kinds: AlertChannelKind[]; scopes: Record<string, string>[]; place: (scope: Record<string, string>) => string }
@@ -211,7 +211,7 @@ function Rules({ alerting, kinds, scopes, place }: Configured) {
   return (
     <>
       <div className="flex justify-end border-b px-4 py-2 md:px-6">{add}</div>
-      {rules.length === 0 ? <EmptyState title="No alert rules" action={add}>Without a rule no incident opens, whatever happens.</EmptyState> : <DataList label="Alert rules" columns={columns} rows={rules} rowKey={(r) => r.id} />}
+      {rules.length === 0 ? <EmptyState title="No alert rules" action={add}>Without a rule no incident opens, whatever happens.</EmptyState> : <DataList layout="cards" label="Alert rules" columns={columns} rows={rules} rowKey={(r) => r.id} />}
     </>
   )
 }
@@ -234,7 +234,7 @@ function Channels({ alerting, kinds, scopes, place }: Configured) {
   return (
     <>
       <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 md:px-6"><p className="text-sm text-muted-foreground">A channel can be removed when no rule uses it.</p>{add}</div>
-      {channels.length === 0 ? <EmptyState title="No channels" action={add}>Without a channel, incidents show only in this dashboard and nobody is told who is not looking.</EmptyState> : <DataList label="Channels" columns={columns} rows={channels} rowKey={(c) => c.id} />}
+      {channels.length === 0 ? <EmptyState title="No channels" action={add}>Without a channel, incidents show only in this dashboard and nobody is told who is not looking.</EmptyState> : <DataList layout="cards" label="Channels" columns={columns} rows={channels} rowKey={(c) => c.id} />}
     </>
   )
 }
@@ -253,7 +253,7 @@ function Windows({ alerting: { version, windows }, scopes, place }: Configured) 
   return (
     <>
       <div className="flex justify-end border-b px-4 py-2 md:px-6">{add}</div>
-      {windows.length === 0 ? <EmptyState title="No maintenance windows" action={add}>Add one for planned work, so that nobody is woken for it.</EmptyState> : <DataList label="Maintenance windows" columns={columns} rows={windows} rowKey={(w) => w.id} />}
+      {windows.length === 0 ? <EmptyState title="No maintenance windows" action={add}>Add one for planned work, so that nobody is woken for it.</EmptyState> : <DataList layout="cards" label="Maintenance windows" columns={columns} rows={windows} rowKey={(w) => w.id} />}
     </>
   )
 }

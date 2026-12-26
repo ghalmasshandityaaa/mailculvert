@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { ActionDialog } from '@/components/action-dialog'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
 import { ErrorState, Field, FormError, PageHeader, RowsSkeleton } from '@/components/page'
 import { StateLabel } from '@/components/state'
 import { TestSteps } from '@/components/test-steps'
@@ -59,11 +59,11 @@ function TargetFields({ sqlite, database, check: ask }: { sqlite?: string; datab
   }
   return (
     <>
-      {sqlite && <Field id="kind" label="Move to"><NativeSelect id="kind" name="kind" value={kind} onChange={(e) => { setKind(e.target.value); setCheck(undefined) }}><option value="server">A database server</option><option value="sqlite">{sqlite}</option></NativeSelect></Field>}
+      {sqlite && <Field id="kind" label="Move to"><ChoiceField id="kind" name="kind" value={kind} onValueChange={(selected) => { setKind(selected); setCheck(undefined) }}><option value="server">A database server</option><option value="sqlite">{sqlite}</option></ChoiceField></Field>}
       {kind === 'server' && (
         <>
           <div className="grid grid-cols-2 gap-3">
-            <Field id="engine" label="Database"><NativeSelect id="engine" name="engine" value={engine} onChange={(e) => setEngine(e.target.value)}><option value="postgres">PostgreSQL</option><option value="mysql">MySQL</option></NativeSelect></Field>
+            <Field id="engine" label="Database"><ChoiceField id="engine" name="engine" value={engine} onValueChange={(selected) => setEngine(selected)}><option value="postgres">PostgreSQL</option><option value="mysql">MySQL</option></ChoiceField></Field>
             <Field id="port" label="Port"><Input key={engine} id="port" name="port" type="number" min={1} max={65535} required defaultValue={engine === 'mysql' ? 3306 : 5432} /></Field>
           </div>
           <Field id="host" label="Host"><Input id="host" name="host" required autoComplete="off" /></Field>
@@ -171,7 +171,7 @@ function BackupSettings() {
     <SettingsSection title="Backups" text={<>{b.every_hours ? `Every ${b.every_hours} hours, the last ${b.keep} are kept` : 'No schedule'}, in {b.directory}. Copy them to another machine. They are encrypted, and <strong>they do not contain the master keys</strong>: keep a copy of the key volume elsewhere, or no backup can be opened.</>}
       action={<span className="flex gap-2">
         <ActionDialog trigger="Schedule" title="Schedule backups" confirm="Save" description="Older files are deleted once a newer backup is complete." run={(form) => api('/backups/settings', { method: 'PUT', ifMatch: b.version, body: { every_hours: Number(form.get('every')) || null, keep: Number(form.get('keep')) } })} done={() => 'Schedule saved'}>
-          <Field id="every" label="How often"><NativeSelect id="every" name="every" defaultValue={String(b.every_hours ?? 0)}><option value="0">Never</option>{[...new Set([1, 6, 12, 24, 168, ...(b.every_hours ? [b.every_hours] : [])])].sort((x, y) => x - y).map((h) => <option key={h} value={h}>Every {h === 168 ? 'week' : h === 24 ? 'day' : h === 1 ? 'hour' : `${h} hours`}</option>)}</NativeSelect></Field>
+          <Field id="every" label="How often"><ChoiceField id="every" name="every" defaultValue={String(b.every_hours ?? 0)}><option value="0">Never</option>{[...new Set([1, 6, 12, 24, 168, ...(b.every_hours ? [b.every_hours] : [])])].sort((x, y) => x - y).map((h) => <option key={h} value={h}>Every {h === 168 ? 'week' : h === 24 ? 'day' : h === 1 ? 'hour' : `${h} hours`}</option>)}</ChoiceField></Field>
           <Field id="keep" label="How many to keep"><Input id="keep" name="keep" type="number" min={1} max={1000} required defaultValue={b.keep} /></Field>
         </ActionDialog>
         <ActionDialog trigger="Back up now" title="Back up now" confirm="Back up" description="The gateway keeps running." run={() => api('/backups', { method: 'POST' })} done={() => 'The backup has started'} />

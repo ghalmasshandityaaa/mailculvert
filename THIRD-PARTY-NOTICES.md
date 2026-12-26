@@ -512,7 +512,7 @@ Some of them only take part in the build.
 | [@floating-ui/dom](https://www.npmjs.com/package/@floating-ui/dom/v/1.8.1) | 1.8.1 | MIT | yes |
 | [@floating-ui/react-dom](https://www.npmjs.com/package/@floating-ui/react-dom/v/2.1.10) | 2.1.10 | MIT | yes |
 | [@floating-ui/utils](https://www.npmjs.com/package/@floating-ui/utils/v/0.2.13) | 0.2.13 | MIT | yes |
-| [@fontsource-variable/inter](https://www.npmjs.com/package/@fontsource-variable/inter/v/5.3.2) | 5.3.2 | OFL-1.1 | yes |
+| [@fontsource-variable/public-sans](https://www.npmjs.com/package/@fontsource-variable/public-sans/v/5.3.1) | 5.3.1 | OFL-1.1 | yes |
 | [@fontsource/ibm-plex-mono](https://www.npmjs.com/package/@fontsource/ibm-plex-mono/v/5.3.2) | 5.3.2 | OFL-1.1 | yes |
 | [@isaacs/nonrecursive-glob-match](https://www.npmjs.com/package/@isaacs/nonrecursive-glob-match/v/1.1.10) | 1.1.10 | BlueOak-1.0.0 | yes |
 | [@jridgewell/gen-mapping](https://www.npmjs.com/package/@jridgewell/gen-mapping/v/0.3.13) | 0.3.13 | MIT | yes |
@@ -17620,10 +17620,10 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### @fontsource-variable/inter 5.3.2 (`LICENSE`)
+### @fontsource-variable/public-sans 5.3.1 (`LICENSE`)
 
 ```text
-Copyright 2016 The Inter Project Authors (https://github.com/rsms/inter) Inter-Italic[opsz,wght].ttf: Copyright 2016 The Inter Project Authors (https://github.com/rsms/inter)
+Copyright 2015 The Public Sans Project Authors (https://github.com/uswds/public-sans) PublicSans-Italic[wght].ttf: Copyright 2015 The Public Sans Project Authors (https://github.com/uswds/public-sans)
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

@@ -13,8 +13,8 @@ const route = getRouteApi('/messages/$messageId')
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <section className="border-b px-4 py-4 last:border-0 md:px-6">
-      <h2 className="mb-2 text-sm font-semibold">{title}</h2>
+    <section className="panel mb-4 p-5">
+      <h2 className="mb-4 text-[15px]">{title}</h2>
       {children}
     </section>
   )
@@ -75,23 +75,20 @@ export function MessageDetail() {
         description={<span className="flex flex-wrap items-center gap-x-3"><StateLabel state={m.state} /><span>from {m.sender || 'the null sender'}</span></span>}
         actions={<MessageActions message={m} account={attempts.data?.items.findLast((a) => a.outcome === 'unknown')?.account_name} />}
       />
-      <div className="lg:grid lg:grid-cols-[minmax(0,1fr)_22rem]">
-        <div className="lg:border-r">
+      <div className="grid grid-cols-1 gap-x-5 lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
+        <div className="min-w-0">
           {m.state === 'unknown' && (
-            <p className="border-b bg-warning/10 px-4 py-3 text-sm md:px-6">
+            <p className="mb-4 rounded-lg border border-warning/20 bg-warning/5 p-4 text-sm">
               The connection failed after the message was handed over, so the provider may have accepted it. It is held because sending it again could create a duplicate.
             </p>
           )}
           <Section title="Timeline">
             {timeline.isPending ? <RowsSkeleton rows={4} /> : timeline.isError ? <ErrorState error={timeline.error} retry={() => void timeline.refetch()} /> : (
-              <ol className="text-sm">
+              <ol className="events">
                 {timeline.data.items.map((event) => (
-                  <li key={event.id} className="relative ml-1 border-l pb-3 pl-4 last:border-transparent last:pb-0">
-                    <span aria-hidden className="absolute top-1.5 -left-[3.5px] size-1.5 rounded-full bg-muted-foreground" />
-                    <div className="flex items-baseline justify-between gap-3">
-                      <span className="min-w-0 break-words">{event.summary}</span>
-                      <time dateTime={event.at} title={formatDateTime(event.at)} className="shrink-0 text-xs text-muted-foreground tabular-nums">{formatClock(event.at)}</time>
-                    </div>
+                  <li key={event.id}>
+                    <time dateTime={event.at} title={formatDateTime(event.at)}>{formatClock(event.at)}</time>
+                    <span>{event.summary}</span>
                   </li>
                 ))}
               </ol>

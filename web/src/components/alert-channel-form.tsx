@@ -4,7 +4,7 @@ import { ActionDialog } from '@/components/action-dialog'
 import { ScopeField } from '@/components/alert-rule-form'
 import { AlertsDialog, CheckField, FormField } from '@/components/change-dialog'
 import { KindFields } from '@/components/kind-fields'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
 import { Input } from '@/components/ui/input'
 import { api, ApiError } from '@/lib/api'
 import { readFields } from '@/lib/forms'
@@ -25,7 +25,7 @@ function ChannelFields({ channel, kinds, scopes }: { channel?: AlertChannel; kin
   const inside = projects.data?.items.filter((p) => (!scope.workspace_id || p.workspace_id === scope.workspace_id) && (!scope.project_id || p.id === scope.project_id)) ?? []
   return (
     <>
-      {!channel && <FormField name="kind" label="Kind">{(c) => <NativeSelect {...c} value={code} onChange={(e) => setCode(e.target.value as typeof code)}>{kinds.map((k) => <option key={k.kind} value={k.kind}>{k.name}</option>)}</NativeSelect>}</FormField>}
+      {!channel && <FormField name="kind" label="Kind">{(c) => <ChoiceField {...c} value={code} onValueChange={(selected) => setCode(selected as typeof code)}>{kinds.map((k) => <option key={k.kind} value={k.kind}>{k.name}</option>)}</ChoiceField>}</FormField>}
       <p className="text-sm text-muted-foreground">{kind.advice}</p>
       <FormField name="name" label="Name">{(c) => <Input {...c} required maxLength={100} autoComplete="off" defaultValue={channel?.name} />}</FormField>
       {!channel && <ScopeField scopes={scopes} value={scope} onChange={setScope} />}
@@ -33,10 +33,10 @@ function ChannelFields({ channel, kinds, scopes }: { channel?: AlertChannel; kin
       {kind.fields.some((f) => f.name === 'project_id') && (
         <FormField name="settings.project_id" label="Project">
           {(c) => (
-            <NativeSelect {...c} required defaultValue={typeof old === 'string' ? old : undefined}>
+            <ChoiceField {...c} required defaultValue={typeof old === 'string' ? old : undefined}>
               {inside.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
               {typeof old === 'string' && !inside.some((p) => p.id === old) && <option value={old}>The project that is set now</option>}
-            </NativeSelect>
+            </ChoiceField>
           )}
         </FormField>
       )}

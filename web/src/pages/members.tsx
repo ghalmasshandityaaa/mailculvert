@@ -5,11 +5,12 @@ import { ActionDialog } from '@/components/action-dialog'
 import { ShownOnce } from '@/components/copy'
 import { PagedList, type Column } from '@/components/data-list'
 import { Expiring } from '@/components/expiring'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
 import { Field, PageHeader } from '@/components/page'
 import { StateLabel } from '@/components/state'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { DateField } from '@/components/date-field'
 import { Input } from '@/components/ui/input'
 import { api, query } from '@/lib/api'
 import { formatAge, formatDateTime } from '@/lib/format'
@@ -33,20 +34,20 @@ function RoleAndPlace({ roles, project, environment }: { roles: CustomRole[]; pr
   return (
     <>
       <Field id="role" label="Role" hint={builtinRoles.find((r) => r.value === role)?.hint ?? 'Your own role.'}>
-        <NativeSelect id="role" name="role" value={role} onChange={(e) => setRole(e.target.value)} aria-describedby="role-hint">
+        <ChoiceField id="role" name="role" value={role} onValueChange={setRole} aria-describedby="role-hint">
           {builtinRoles.map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}
           {roles.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
-        </NativeSelect>
+        </ChoiceField>
       </Field>
       <Field id="place" label="Applies to">
-        <NativeSelect id="place" name="place" defaultValue="project">
+        <ChoiceField id="place" name="place" defaultValue="project">
           <option value="environment">{project.name}, {environment} only</option>
           <option value="project">{project.name}</option>
           <option value="workspace">Every project in this workspace</option>
           <option value="instance">The whole installation</option>
-        </NativeSelect>
+        </ChoiceField>
       </Field>
-      <Field id="until" label="Until (optional)" hint="The access ends by itself at this time."><Input id="until" name="until" type="datetime-local" aria-describedby="until-hint" /></Field>
+      <Field id="until" label="Until (optional)" hint="The access ends by itself at this time."><DateField id="until" name="until" type="datetime-local" aria-describedby="until-hint" /></Field>
     </>
   )
 }
@@ -203,7 +204,7 @@ function ServiceAccounts() {
           run={(form) => api('/service-accounts/' + s.id + '/tokens', { method: 'POST', body: { name: form.get('name'), allowed_networks: String(form.get('networks')).split(/[\s,]+/).filter(Boolean), expires_at: new Date(Date.now() + Number(form.get('days')) * 86_400_000).toISOString() } })}
           done={(result) => { setSecret(result.secret); return 'Token created' }}>
           <Field id="name" label="Name"><Input id="name" name="name" required maxLength={80} /></Field>
-          <Field id="days" label="Works for"><NativeSelect id="days" name="days" defaultValue="90"><option value="30">30 days</option><option value="90">90 days</option><option value="365">1 year</option></NativeSelect></Field>
+          <Field id="days" label="Works for"><ChoiceField id="days" name="days" defaultValue="90"><option value="30">30 days</option><option value="90">90 days</option><option value="365">1 year</option></ChoiceField></Field>
           <Field id="networks" label="Only from these networks (optional)" hint="For example 203.0.113.0/24."><Input id="networks" name="networks" autoComplete="off" aria-describedby="networks-hint" /></Field>
         </ActionDialog>
         <ActionDialog trigger="Delete" about={s.name} title={`Delete ${s.name}`} confirm="Delete" destructive description="All its tokens stop working." run={() => api(`/service-accounts/${s.id}`, { method: 'DELETE' })} done={() => `${s.name} deleted`} />
@@ -212,7 +213,7 @@ function ServiceAccounts() {
   return (
     <>
       <div className="flex justify-end border-b px-4 py-2 md:px-6">{add}</div>
-      <PagedList query={list} label="Service accounts" columns={columns} rowKey={(s) => s.id} empty={{ title: 'No service accounts', text: 'To send mail, a program needs a credential of a project instead.' }} />
+      <PagedList layout="cards" query={list} label="Service accounts" columns={columns} rowKey={(s) => s.id} empty={{ title: 'No service accounts', text: 'To send mail, a program needs a credential of a project instead.' }} />
       <ShownOnce title="Copy the token now" text="It is stored only as a verifier and cannot be shown again." label="Token" value={secret} onClose={() => setSecret(undefined)} />
     </>
   )

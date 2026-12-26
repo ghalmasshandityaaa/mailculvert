@@ -1,3 +1,4 @@
+import { choose } from './choose'
 import { expect, test, type Page, type Request } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { id, mockApi, type Answer } from './fixtures'
@@ -16,7 +17,7 @@ async function open(page: Page, name: string | RegExp) {
 const view = (name: string, path: string, button?: string | RegExp, then?: (page: Page) => Promise<unknown>, options: Parameters<typeof mockApi>[1] = all) => ({
   name: `gaps-${name}`, path, options, ready: async (p: Page) => { if (button) await open(p, button); await then?.(p) },
 })
-const addLimit = async (p: Page) => { await p.getByLabel('Applies to').selectOption({ label: 'Account Primary SES' }); await p.getByLabel('When it is used up').selectOption('free_allowance'); await p.getByLabel('Period').selectOption('custom') }
+const addLimit = async (p: Page) => { await choose(p.getByLabel('Applies to'), 'Account Primary SES'); await choose(p.getByLabel('When it is used up'), 'It was free, and sending goes on'); await choose(p.getByLabel('Period'), 'Per custom period') }
 const check = async (p: Page) => { await p.getByRole('button', { name: 'Check first' }).click(); await expect(p.getByText('2 of 3 can be replayed.')).toBeVisible() }
 
 checkViews([
@@ -28,7 +29,7 @@ checkViews([
   view('routing', '/routing', undefined, (p) => p.getByRole('heading', { name: 'Which policy applies where' }).scrollIntoViewIfNeeded(), everything),
   view('routing-none', `/routing?project=${id('prj', 1)}&env=staging`, undefined, (p) => expect(p.getByText('No routing policy')).toBeVisible(), everything),
   view('policy-create', '/routing', 'Create policy'),
-  view('policy-choose', '/routing', 'Choose policy for Storefront, staging', (p) => p.getByLabel('Policy', { exact: true }).selectOption('Production mail')),
+  view('policy-choose', '/routing', 'Choose policy for Storefront, staging', (p) => choose(p.getByLabel('Policy', { exact: true }), 'Production mail')),
   view('metrics', '/data', undefined, (p) => p.getByText('40,000 of 91,000 rows').scrollIntoViewIfNeeded()),
   view('metrics-lost', '/data', undefined, (p) => p.getByText('The file metrics.db is gone.').scrollIntoViewIfNeeded(), { first: lost }),
   view('metrics-start-over', '/data', /^Start over/, undefined, { first: lost }),
@@ -84,7 +85,7 @@ test('a correction gives back with a reason, and shows in the history', async ({
   await mockApi(page, all)
   await page.goto('/quotas')
   await open(page, 'Correct limit of Primary SES')
-  await page.getByLabel('Change').selectOption('Give back')
+  await choose(page.getByLabel('Change'), 'Give back')
   await page.getByLabel('Number (recipients)').fill('500')
   await page.getByLabel('Reason').fill('Counted twice')
   expect(await sent(page, 'POST', `/limits/${id('lim', 1)}/adjustments`, () => page.getByRole('dialog').getByRole('button', { name: 'Correct' }).click(), { ...limits()[0], remaining: 12_500 })).toEqual({ delta: -500, reason: 'Counted twice' })
@@ -105,7 +106,7 @@ test('a second project gets a new policy, and the choice says who else uses one'
   expect(body).toMatchObject({ workspace_id: id('wsp', 1), name: 'Staging', document: { rules: [], pools: [{ members: [{ target: id('acc', 1), priority: 0 }] }] } })
   await expect(page.getByText('It routes nothing until you choose it')).toBeVisible()
   await open(page, 'Choose policy for Storefront, staging')
-  await page.getByLabel('Policy', { exact: true }).selectOption('Production mail')
+  await choose(page.getByLabel('Policy', { exact: true }), 'Production mail')
   await expect(page.getByRole('dialog')).toContainText('It is also used by Storefront, production.')
   expect(await sent(page, 'POST', `/policies/${id('rte', 1)}/bind`, () => page.getByRole('button', { name: 'Use this policy' }).click(), { name: 'Production mail' })).toEqual({ project_id: id('prj', 1), environment: 'staging' })
 })
@@ -117,7 +118,7 @@ test('the metrics are checked and moved without a word about mail stopping, and 
   await expect(page.getByText('Mail does not depend on it')).toBeVisible()
   await expect(page.getByRole('button', { name: 'Move the metrics' })).toHaveCount(0)
   await open(page, /^Start over/)
-  await page.getByLabel('Move to').selectOption('A new SQLite file in the data directory')
+  await choose(page.getByLabel('Move to'), 'A new SQLite file in the data directory')
   expect(await sent(page, 'POST', '/metrics/database/start-over', () => page.getByRole('button', { name: 'Give up the old numbers' }).click())).toEqual({ target: { kind: 'sqlite' } })
   state = { ...lostMetrics(), problem: null }
   await page.reload()
@@ -153,8 +154,8 @@ test.describe('dead letters', () => {
     const bodies: { filter: Record<string, string | null>; send_at: string; expires_at: string }[] = []
     page.on('request', (r) => { if (r.url().includes('/replays')) bodies.push(r.postDataJSON()) })
     await page.goto('/queue?view=dead')
-    await page.getByLabel('Why it failed').selectOption('Max attempts')
-    await page.getByLabel('Class').selectOption('Transactional')
+    await choose(page.getByLabel('Why it failed'), 'Max attempts')
+    await choose(page.getByLabel('Class'), 'Transactional')
     await page.getByLabel('Failed from').fill('2026-12-20T08:00')
     const listed = page.waitForRequest((r) => r.url().includes('/dead-letters') && r.url().includes('from='))
     await page.getByLabel('Failed from').press('Enter')

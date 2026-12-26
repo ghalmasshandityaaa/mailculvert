@@ -2,12 +2,14 @@ import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { getRouteApi, Link } from '@tanstack/react-router'
 import { useVirtualizer } from '@tanstack/react-virtual'
+import { Search, SlidersHorizontal } from 'lucide-react'
 import { FormDialog, FormField } from '@/components/change-dialog'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
 import { EmptyState, ErrorState, PageHeader, RowsSkeleton } from '@/components/page'
 import { SavedFilters } from '@/components/saved-filters'
 import { StateLabel } from '@/components/state'
 import { Button } from '@/components/ui/button'
+import { DateField } from '@/components/date-field'
 import { Input } from '@/components/ui/input'
 import { api, query } from '@/lib/api'
 import { saveFile } from '@/lib/download'
@@ -88,10 +90,10 @@ export function Messages() {
             saveFile(`messages.${format}`, file)
             return file
           }} done={() => 'The file is saved'}>
-          <FormField name="format" label="Format">{(c) => <NativeSelect {...c}><option value="csv">CSV, for a spreadsheet</option><option value="json">JSON</option></NativeSelect>}</FormField>
+          <FormField name="format" label="Format">{(c) => <ChoiceField {...c}><option value="csv">CSV, for a spreadsheet</option><option value="json">JSON</option></ChoiceField>}</FormField>
         </FormDialog>
       )} />
-      <div className="space-y-2 border-b px-4 py-2 md:px-6">
+      <div className="mb-4 space-y-3">
         <form role="search" className="flex flex-wrap gap-2" onSubmit={(event) => {
           event.preventDefault()
           const q = String(new FormData(event.currentTarget).get('q')).trim()
@@ -99,23 +101,27 @@ export function Messages() {
           setRecipient(isAddress ? q : undefined)
           change({ q: isAddress ? undefined : q || undefined })
         }}>
-          <Input name="q" type="search" key={recipient ?? search.q} defaultValue={recipient ?? search.q} data-page-search aria-label="Search messages" placeholder="ID, or a complete recipient address" className="w-full sm:w-72" />
-          <div className="w-40"><NativeSelect aria-label="State" value={search.state ?? ''} onChange={(event) => change({ state: event.target.value || undefined })}>
+          <div className="inbox-search">
+            <Search size={16} aria-hidden />
+            <Input name="q" type="search" key={recipient ?? search.q} defaultValue={recipient ?? search.q} data-page-search aria-label="Search messages" placeholder="ID, or a complete recipient address" className="w-full pr-10 pl-9" />
+            <kbd aria-hidden>/</kbd>
+          </div>
+          <div className="w-40"><ChoiceField aria-label="State" value={search.state ?? ''} onValueChange={(selected) => change({ state: selected || undefined })}>
             <option value="">Any state</option>
             {states.map((state) => <option key={state} value={state}>{humanize(state)}</option>)}
-          </NativeSelect></div>
-          <Button type="button" variant="outline" aria-expanded={more || extra > 0} onClick={() => setMore(!more)}>More filters{extra > 0 && ` (${extra})`}</Button>
+          </ChoiceField></div>
+          <Button type="button" variant="outline" aria-expanded={more || extra > 0} onClick={() => setMore(!more)}><SlidersHorizontal aria-hidden /> More filters{extra > 0 && ` (${extra})`}</Button>
           {filtered && <Button type="button" variant="ghost" onClick={clear}>Clear filters</Button>}
           <SavedFilters filter={{ ...search, recipient }} apply={({ recipient: address, ...saved }) => { setRecipient(address); void navigate({ search: saved }) }} />
         </form>
         {(more || extra > 0) && (
-          <div className="grid grid-cols-2 gap-2 md:flex md:flex-wrap">
-            <NativeSelect aria-label="Class" value={search.class ?? ''} onChange={(e) => change({ class: e.target.value || undefined })}><option value="">Any class</option>{classes.map((c) => <option key={c} value={c}>{humanize(c)}</option>)}</NativeSelect>
-            {accounts.data && <NativeSelect aria-label="Account" value={search.account_id ?? ''} onChange={(e) => change({ account_id: e.target.value || undefined })}><option value="">Any account</option>{accounts.data.items.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</NativeSelect>}
-            <NativeSelect aria-label="Attempt outcome" value={search.outcome ?? ''} onChange={(e) => change({ outcome: e.target.value || undefined })}><option value="">Any attempt</option>{outcomes.map((o) => <option key={o} value={o}>{humanize(o)}</option>)}</NativeSelect>
+          <div className="grid grid-cols-2 items-end gap-3 rounded-lg border bg-card p-4 sm:grid-cols-3 xl:grid-cols-6 [&>div]:min-w-0 [&>div]:max-sm:flex-col [&>div]:max-sm:items-start">
+            <ChoiceField aria-label="Class" value={search.class ?? ''} onValueChange={(selected) => change({ class: selected || undefined })}><option value="">Any class</option>{classes.map((c) => <option key={c} value={c}>{humanize(c)}</option>)}</ChoiceField>
+            {accounts.data && <ChoiceField aria-label="Account" value={search.account_id ?? ''} onValueChange={(selected) => change({ account_id: selected || undefined })}><option value="">Any account</option>{accounts.data.items.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</ChoiceField>}
+            <ChoiceField aria-label="Attempt outcome" value={search.outcome ?? ''} onValueChange={(selected) => change({ outcome: selected || undefined })}><option value="">Any attempt</option>{outcomes.map((o) => <option key={o} value={o}>{humanize(o)}</option>)}</ChoiceField>
             <Input key={search.domain} aria-label="Recipient domain" placeholder="Recipient domain" defaultValue={search.domain} className="md:w-44" onBlur={(e) => { if (e.target.value.trim() !== (search.domain ?? '')) change({ domain: e.target.value.trim() || undefined }) }} onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }} />
-            <label className="flex items-center gap-2 text-sm">From <Input type="date" value={search.from?.slice(0, 10) ?? ''} onChange={(e) => change({ from: e.target.value || undefined })} /></label>
-            <label className="flex items-center gap-2 text-sm">To <Input type="date" value={search.to?.slice(0, 10) ?? ''} onChange={(e) => change({ to: e.target.value || undefined })} /></label>
+            <div className="flex items-center gap-2 text-sm"><label htmlFor="messages-from">From</label><DateField id="messages-from" key={search.from} type="date" defaultValue={search.from?.slice(0, 10)} onCommit={(v) => change({ from: v || undefined })} /></div>
+            <div className="flex items-center gap-2 text-sm"><label htmlFor="messages-to">To</label><DateField id="messages-to" key={search.to} type="date" defaultValue={search.to?.slice(0, 10)} onCommit={(v) => change({ to: v || undefined })} /></div>
           </div>
         )}
         {attempts && <p className="text-sm text-muted-foreground">Attempts {attempts}</p>}
@@ -133,9 +139,9 @@ export function Messages() {
           </EmptyState>
         )
       ) : (
-        <div ref={scroller} role="table" aria-label="Messages" aria-rowcount={hasNextPage ? -1 : rows.length + 1} onKeyDown={moveFocus} className="min-h-0 flex-1 overflow-auto text-sm">
-          <div role="row" aria-rowindex={1} className={`${columns} sticky top-0 z-10 hidden border-b bg-background px-6 py-1.5 text-xs text-muted-foreground md:grid`}>
-            {['State', 'To', 'From', 'Class', 'Received'].map((name) => <span key={name} role="columnheader">{name}</span>)}
+        <div ref={scroller} role="table" aria-label="Messages" aria-rowcount={hasNextPage ? -1 : rows.length + 1} onKeyDown={moveFocus} className="min-h-52 flex-1 overflow-auto inbox rounded-xl border bg-card text-[13px]">
+          <div role="row" aria-rowindex={1} className={`${columns} sticky top-0 z-10 hidden border-b bg-muted px-5 py-3 text-xs text-muted-foreground md:grid`}>
+            {['State', 'To', 'From', 'Class', 'Received'].map((name) => <span key={name} role="columnheader" className="last:text-right">{name}</span>)}
           </div>
           <div role="rowgroup" className="relative" style={{ height: virtual.getTotalSize() }}>
             {virtual.getVirtualItems().map((item) => {
@@ -149,17 +155,17 @@ export function Messages() {
                   data-row={item.index}
                   to="/messages/$messageId"
                   params={{ messageId: row.id }}
-                  className={`${columns} absolute inset-x-0 items-center border-b px-4 hover:bg-muted focus-visible:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring md:px-6`}
+                  className={`${columns} absolute inset-x-0 items-center border-b px-4 hover:bg-muted focus-visible:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring md:px-5`}
                   style={{ height: item.size, transform: `translateY(${item.start}px)` }}
                 >
                   <span role="cell" className="order-2 md:order-none"><StateLabel state={row.state} /></span>
-                  <span role="cell" className="order-1 truncate md:order-none">
+                  <span role="cell" className="order-1 truncate font-medium md:order-none">
                     {row.recipients_preview[0]}
                     {row.recipient_count > 1 && <span className="text-muted-foreground"> and {row.recipient_count - 1} more</span>}
                   </span>
                   <span role="cell" className="hidden truncate text-muted-foreground md:block">{row.sender || 'Null sender'}</span>
                   <span role="cell" className="hidden truncate text-muted-foreground md:block">{humanize(row.class)}</span>
-                  <time role="cell" dateTime={row.created_at} title={formatDateTime(row.created_at)} className="hidden text-muted-foreground tabular-nums md:block">{formatAge(row.created_at)}</time>
+                  <time role="cell" dateTime={row.created_at} title={formatDateTime(row.created_at)} className="hidden text-right text-muted-foreground tabular-nums md:block">{formatAge(row.created_at)}</time>
                 </Link>
               )
             })}
