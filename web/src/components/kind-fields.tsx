@@ -9,8 +9,10 @@ export function KindFields({ fields, stored }: { fields: KindField[]; stored?: S
   return fields.map((field) => {
     const isSet = field.secret && (stored?.secrets_set.includes(field.name) ?? false)
     const value = field.secret ? undefined : shownText(stored?.settings[field.name] ?? field.default)
+    // The only number that a provider asks for.
+    const isPort = field.kind === 'port' || field.kind === 'number'
     const optional = !field.required && !field.default
-    const required = field.required && !(field.secret && stored)
+    const required = field.required && !isSet
     return (
       <div key={field.name} className="space-y-2">
         <FormField name={controlOf(field)} label={optional ? `${field.label} (optional)` : field.label}
@@ -24,7 +26,7 @@ export function KindFields({ fields, stored }: { fields: KindField[]; stored?: S
             <Textarea {...control} required={required} rows={4} defaultValue={value} spellCheck={false} className="max-h-48 font-mono text-xs md:text-xs" />
           ) : (
             <Input {...control} required={required} defaultValue={value} autoComplete={field.secret ? 'new-password' : 'off'} type={field.secret ? 'password' : field.kind === 'text' ? 'text' : 'number'}
-              min={field.kind === 'port' ? 1 : field.min ?? undefined} max={field.kind === 'port' ? 65535 : field.max ?? undefined} />
+              min={isPort ? 1 : field.min ?? undefined} max={isPort ? 65535 : field.max ?? undefined} />
           )}
         </FormField>
         {isSet && !field.required && <CheckField name={`remove.${field.name}`} label={`Remove the stored ${field.label.toLowerCase()}`} />}

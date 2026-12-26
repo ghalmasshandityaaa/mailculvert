@@ -164,9 +164,11 @@ export type AccountRemoval = { outcome: 'deleted' | 'archived' }
 export type ProviderField = {
   name: string
   label: string
-  kind: 'text' | 'number' | 'select' | 'boolean'
+  kind: 'text' | 'number' | 'select'
   required: boolean
   secret: boolean
+  // The choice of the field `transport` that this one exists for. Null for every choice.
+  transport: string | null
   options: { value: string; label: string }[]
 }
 export type ProviderManifest = {

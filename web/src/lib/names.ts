@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
+import { placeName } from './alerting'
 import { humanize } from './format'
-import { accountsQuery, providersQuery, useCan } from './queries'
+import { accountsQuery, projectsQuery, providersQuery, useCan, workspacesQuery } from './queries'
 
 /** How messages come in, as the metrics count it. */
 export const ingresses: Record<string, string> = { smtp: 'SMTP', rest: 'REST', connector: 'Email source', test: 'Test message', alert: 'Alert of the gateway' }
@@ -9,6 +10,12 @@ export const ingresses: Record<string, string> = { smtp: 'SMTP', rest: 'REST', c
 export function useAccounts() {
   const canRead = useCan('provider.read')
   return useQuery({ ...accountsQuery, enabled: canRead }).data?.items
+}
+
+export function usePlaceName(): (scope: Record<string, string>) => string {
+  const projects = useQuery(projectsQuery).data?.items ?? []
+  const workspaces = useQuery(workspacesQuery).data?.items ?? []
+  return (scope) => placeName(scope, projects, workspaces)
 }
 
 /** Names for the values of a dimension. */

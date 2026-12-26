@@ -5,18 +5,19 @@ import { AlertsDialog, CheckField, FormField, FormGroup } from '@/components/cha
 import { NativeSelect } from '@/components/native-select'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { conditions, placeName, putRule, readCondition, roleName, sameScope, type Role } from '@/lib/alerting'
+import { conditions, putRule, readCondition, roleName, sameScope, type Role } from '@/lib/alerting'
 import { api, query } from '@/lib/api'
-import { projectsQuery, useCan } from '@/lib/queries'
+import { usePlaceName } from '@/lib/names'
+import { useCan } from '@/lib/queries'
 import { builtinRoles } from '@/lib/roles'
 import type { AlertChannel, AlertChannelKind, AlertCondition, Alerting, AlertRule, AlertScope, AlertTarget, CustomRole, Page } from '@/lib/types'
 
 /** Where something applies. It is chosen once, because channels and rules find each other by it. */
 export function ScopeField({ scopes, value, onChange }: { scopes: AlertScope[]; value: AlertScope; onChange: (scope: AlertScope) => void }) {
-  const projects = useQuery(projectsQuery)
+  const place = usePlaceName()
   return (
     <FormField name="scope" label="Applies to" hint="This cannot change later. A rule can use only channels of exactly the same place.">
-      {(c) => <NativeSelect {...c} value={JSON.stringify(value)} onChange={(e) => onChange(JSON.parse(e.target.value) as AlertScope)}>{scopes.map((s) => <option key={JSON.stringify(s)} value={JSON.stringify(s)}>{placeName(s, projects.data?.items ?? [])}</option>)}</NativeSelect>}
+      {(c) => <NativeSelect {...c} value={JSON.stringify(value)} onChange={(e) => onChange(JSON.parse(e.target.value) as AlertScope)}>{scopes.map((s) => <option key={JSON.stringify(s)} value={JSON.stringify(s)}>{place(s)}</option>)}</NativeSelect>}
     </FormField>
   )
 }

@@ -12,9 +12,10 @@ import { EmptyState, ErrorState, Field, PageHeader, RowsSkeleton, StaleNotice } 
 import { StateLabel } from '@/components/state'
 import { Input } from '@/components/ui/input'
 import { ViewLinks } from '@/components/view-links'
-import { describeCondition, describeSchedule, describeTarget, placeName, scopesOf } from '@/lib/alerting'
+import { describeCondition, describeSchedule, describeTarget, scopesOf } from '@/lib/alerting'
 import { api, ApiError } from '@/lib/api'
 import { formatAge, formatDateTime, formatDuration, humanize } from '@/lib/format'
+import { usePlaceName } from '@/lib/names'
 import { projectsQuery, sessionQuery, useCan, useMay, usePaged } from '@/lib/queries'
 import { useScope } from '@/lib/scope'
 import { SettingsSection } from '@/pages/settings'
@@ -259,6 +260,7 @@ function Windows({ alerting: { version, windows }, scopes, place }: Configured) 
 function Configuration({ view }: { view: string }) {
   const { projectId, environment } = useScope()
   const projects = useQuery(projectsQuery)
+  const place = usePlaceName()
   const manages = useMay('alert.manage')
   const alerting = useQuery({ queryKey: ['alerts'], queryFn: () => api<Alerting>('/alerts') })
   const kinds = useQuery({ queryKey: ['alert-channel-kinds'], queryFn: () => api<Page<AlertChannelKind>>('/alert-channel-kinds'), staleTime: Infinity })
@@ -272,7 +274,7 @@ function Configuration({ view }: { view: string }) {
     <>
       <StaleNotice query={alerting} />
       <Concerns alerting={alerting.data} />
-      <Part alerting={alerting.data} kinds={kinds.data.items} scopes={scopes} place={(scope) => placeName(scope, projects.data?.items ?? [])} />
+      <Part alerting={alerting.data} kinds={kinds.data.items} scopes={scopes} place={place} />
     </>
   )
 }

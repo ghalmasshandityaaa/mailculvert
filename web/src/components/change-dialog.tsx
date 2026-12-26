@@ -50,11 +50,25 @@ export function CheckField({ name, label, hint, ...input }: { name: string; labe
   )
 }
 
+/** One choice that the person has to make. Nothing is chosen for them. */
+export function Choices({ name, label, options }: { name: string; label: string; options: { value: string; label: string; hint: string }[] }) {
+  return (
+    <FormGroup name={name} label={label}>
+      {options.map((o) => (
+        <label key={o.value} className="flex items-start gap-2 text-sm">
+          <input type="radio" name={name} value={o.value} required className="mt-1 accent-primary" />
+          <span className="min-w-0">{o.label}<span className="block text-xs text-muted-foreground">{o.hint}</span></span>
+        </label>
+      ))}
+    </FormGroup>
+  )
+}
+
 /** Keeps the version from when the dialog opened, although the page behind it goes on refreshing. */
-function Opened({ version, onOpen, children }: { version: number; onOpen: () => void; children: ReactNode }) {
+function Opened({ version, onOpen, children }: { version: number | undefined; onOpen: () => void; children: ReactNode }) {
   const [opened] = useState(version)
   useEffect(onOpen, [onOpen])
-  return <><input type="hidden" name="version" value={opened} />{children}</>
+  return <>{opened !== undefined && <input type="hidden" name="version" value={opened} />}{children}</>
 }
 
 function explain(error: unknown): unknown {
@@ -67,39 +81,52 @@ function explain(error: unknown): unknown {
   return say(['Nothing was saved.', ...(elsewhere.length < error.errors.length ? ['Correct the marked fields.'] : []), ...new Set(elsewhere.map((e) => e.message))].join(' '))
 }
 
-type Props<T> = Omit<ComponentProps<typeof ActionDialog<T>>, 'run' | 'reason'> & {
-  version: number
-  changes: (form: FormData) => Record<string, unknown>[]
+type FormProps<T> = Omit<ComponentProps<typeof ActionDialog<T>>, 'reason'> & {
+  /** For a change of something that has one. It is what `run` puts into If-Match. */
+  version?: number
 }
 
-/** A change of the inputs or of the alerts. Both are sets with one version, changed as a whole or not at all. */
-function ChangeDialog<T>({ set, version, changes, children, ...dialog }: Props<T> & { set: 'inputs' | 'alerts' }) {
+/** A form that marks the fields the server refuses, and never saves over what somebody else changed meanwhile. */
+export function FormDialog<T>({ version, run, children, ...dialog }: FormProps<T>) {
   const client = useQueryClient()
   const [problems, setProblems] = useState<FieldError[]>([])
   const [clear] = useState(() => () => setProblems([]))
   useEffect(() => {
     if (problems.length > 0) document.querySelector<HTMLElement>('[role="dialog"] [aria-invalid="true"]')?.focus()
   }, [problems])
-  async function run(form: FormData): Promise<T> {
+  async function attempt(form: FormData): Promise<T> {
     setProblems([])
-    const opened = Number(form.get('version'))
     try {
-      if (opened !== version) throw new ApiError(412, 'conflict', '', null)
-      const list = changes(form)
-      if (list.length === 0) throw new ApiError(422, 'validation_failed', 'Nothing is different yet. Change something first.', null)
-      return await api<T>(`/${set}`, { method: 'PATCH', ifMatch: opened, body: { changes: list } })
+      if (version !== undefined && Number(form.get('version')) !== version) throw new ApiError(412, 'conflict', '', null)
+      return await run(form)
     } catch (error) {
       if (error instanceof ApiError) {
         setProblems(error.errors)
-        if (error.status === 412) void client.invalidateQueries({ queryKey: [set] })
+        if (error.status === 412) void client.invalidateQueries()
       }
       throw explain(error)
     }
   }
   return (
-    <ActionDialog<T> {...dialog} run={run}>
+    <ActionDialog<T> {...dialog} run={attempt}>
       <Problems value={problems}><Opened version={version} onOpen={clear}>{children}</Opened></Problems>
     </ActionDialog>
+  )
+}
+
+type Props<T> = Omit<FormProps<T>, 'run' | 'version'> & {
+  version: number
+  changes: (form: FormData) => Record<string, unknown>[]
+}
+
+/** A change of the inputs or of the alerts. Both are sets with one version, changed as a whole or not at all. */
+function ChangeDialog<T>({ set, version, changes, ...dialog }: Props<T> & { set: 'inputs' | 'alerts' }) {
+  return (
+    <FormDialog<T> {...dialog} version={version} run={(form) => {
+      const list = changes(form)
+      if (list.length === 0) throw new ApiError(422, 'validation_failed', 'Nothing is different yet. Change something first.', null)
+      return api<T>(`/${set}`, { method: 'PATCH', ifMatch: version, body: { changes: list } })
+    }} />
   )
 }
 

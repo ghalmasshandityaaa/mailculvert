@@ -11,11 +11,11 @@ import { StateLabel } from '@/components/state'
 import { TestSteps } from '@/components/test-steps'
 import { Button } from '@/components/ui/button'
 import { ViewLinks } from '@/components/view-links'
-import { placeName } from '@/lib/alerting'
 import { api, ApiError } from '@/lib/api'
 import { formatAge, formatBytes, formatDateTime, humanize } from '@/lib/format'
+import { usePlaceName } from '@/lib/names'
 import { projectsQuery, useCan, useMay, usePaged } from '@/lib/queries'
-import { useScope } from '@/lib/scope'
+import { closedBecause, useScope } from '@/lib/scope'
 import { SettingsSection } from '@/pages/settings'
 import type { AccountTest, Inputs as InputSet, Page, QuarantinedMessage, Source, SourceKind } from '@/lib/types'
 
@@ -57,10 +57,10 @@ function Switches({ inputs }: { inputs: InputSet }) {
 type Row = { key: string; name: string; text: string; enabled: boolean; source?: Source }
 
 function SourceList({ inputs, kinds }: { inputs: InputSet; kinds: SourceKind[] }) {
-  const projects = useQuery(projectsQuery)
+  const place = usePlaceName()
   const rows: Row[] = [
     ...builtins.map((b) => ({ key: b.action, name: b.name, text: b.text, enabled: inputs[b.action] })),
-    ...inputs.sources.map((s) => ({ key: s.id, name: s.name, text: `${kinds.find((k) => k.kind === s.kind)?.name ?? humanize(s.kind)}, ${placeName(scopeOf(s), projects.data?.items ?? [])}`, enabled: s.enabled, source: s })),
+    ...inputs.sources.map((s) => ({ key: s.id, name: s.name, text: `${kinds.find((k) => k.kind === s.kind)?.name ?? humanize(s.kind)}, ${place(scopeOf(s))}`, enabled: s.enabled, source: s })),
   ]
   const none = (text: string) => <span className="text-muted-foreground">{text}</span>
   const columns: Column<Row>[] = [
@@ -88,7 +88,8 @@ function SourceList({ inputs, kinds }: { inputs: InputSet; kinds: SourceKind[] }
 
 function Detail({ inputs, source, kind }: { inputs: InputSet; source: Source; kind: SourceKind | undefined }) {
   const navigate = route.useNavigate()
-  const projects = useQuery(projectsQuery)
+  const place = usePlaceName()
+  const project = useQuery(projectsQuery).data?.items.find((p) => p.id === source.project_id)
   const canManage = useMay('source.manage')(scopeOf(source))
   const test = useMutation({ mutationFn: () => api<AccountTest>(`/sources/${source.id}/test`, { method: 'POST' }) })
   const { version } = inputs
@@ -98,7 +99,7 @@ function Detail({ inputs, source, kind }: { inputs: InputSet; source: Source; ki
     <>
       <Button variant="outline" disabled={test.isPending} onClick={() => test.mutate()}>{test.isPending ? 'Testing' : 'Test'}</Button>
       {kind && <EditSource source={source} kind={kind} version={version} />}
-      {source.enabled && (source.paused
+      {source.enabled && !project?.archived_at && (source.paused
         ? <InputsDialog {...own} trigger="Resume" title={`Resume ${source.name}`} confirm="Resume" description="It takes messages again within seconds." changes={() => [{ action: 'pause', id: source.id, paused: false }]} done={() => `${source.name} resumed`} />
         : <InputsDialog {...own} trigger="Pause" title={`Pause ${source.name}`} confirm="Pause" description={<>For maintenance. It takes no new messages until you resume it, and still counts as an enabled input. To stop using it, disable it instead.{source.loss_warning && <strong className="mt-2 block text-warning">{source.loss_warning}</strong>}</>} changes={() => [{ action: 'pause', id: source.id, paused: true }]} done={() => `${source.name} paused`} />)}
       {source.enabled
@@ -110,7 +111,8 @@ function Detail({ inputs, source, kind }: { inputs: InputSet; source: Source; ki
   )
   return (
     <>
-      <PageHeader title={source.name} description={<><Link to="/sources" search={{}} className="text-primary underline underline-offset-2">Email sources</Link>, {kind?.name ?? humanize(source.kind)}, {placeName(scopeOf(source), projects.data?.items ?? [])}</>} actions={actions} />
+      <PageHeader title={source.name} description={<><Link to="/sources" search={{}} className="text-primary underline underline-offset-2">Email sources</Link>, {kind?.name ?? humanize(source.kind)}, {place(scopeOf(source))}</>} actions={actions} />
+      {project?.archived_at && <p role="status" className="border-b bg-warning/10 px-4 py-1.5 text-sm md:px-6">Its project is archived, so it takes nothing until the project is brought back.</p>}
       {(test.data || test.error) && (
         <SettingsSection title={test.data ? (test.data.ok ? 'The test passed' : 'The test failed') : 'The test did not run'} text="It took no message.">
           {test.data ? <TestSteps steps={test.data.steps} /> : <FormError error={test.error} />}
@@ -195,6 +197,7 @@ export function Inputs() {
   const navigate = route.useNavigate()
   const { projectId, environment } = useScope()
   const projects = useQuery(projectsQuery)
+  const place = usePlaceName()
   const manages = useMay('source.manage')
   const canReadMessages = useCan('message.read')
   // The numbers of a source change without an event.
@@ -219,7 +222,7 @@ export function Inputs() {
     <>
       <PageHeader title="Email sources" description="The ways in which applications hand over mail to this gateway." actions={<>
         <Switches inputs={set} />
-        {scope && manages(scope) && forms.length > 0 && <AddSource inputs={set} kinds={forms} scope={scope} place={placeName(scope, projects.data?.items ?? [])} onAdded={(id) => void navigate({ search: { source: id } })} />}
+        {scope && manages(scope) && !closedBecause(project, environment) && forms.length > 0 && <AddSource inputs={set} kinds={forms} scope={scope} place={place(scope)} onAdded={(id) => void navigate({ search: { source: id } })} />}
       </>} />
       <ViewLinks label="Source views" to="/sources" current={view} views={[['sources', 'Sources'], ...(canReadMessages ? [['quarantine', 'Quarantine'] as const] : [])]} />
       <StaleNotice query={inputs} />

@@ -12,6 +12,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from '@/components/ui/input'
 import { api, query } from '@/lib/api'
 import { formatAge, formatDateTime } from '@/lib/format'
+import { usePlaceName } from '@/lib/names'
 import { projectsQuery, sessionQuery, useCan, usePaged } from '@/lib/queries'
 import { builtinRoles, permissionGroups, scopeBody } from '@/lib/roles'
 import { useScope } from '@/lib/scope'
@@ -23,14 +24,7 @@ function useHere() {
   const { projectId, environment } = useScope()
   const projects = useQuery(projectsQuery)
   const project = projects.data?.items.find((p) => p.id === projectId)
-  return { project, projects: projects.data?.items ?? [], here: project && { workspace_id: project.workspace_id, project_id: project.id, environment } }
-}
-
-function placeOf(scope: Record<string, string>, projects: Project[]): string {
-  const project = projects.find((p) => p.id === scope.project_id)?.name ?? 'one project'
-  if (scope.environment) return `${project}, ${scope.environment}`
-  if (scope.project_id) return project
-  return scope.workspace_id ? 'the workspace' : 'the whole installation'
+  return { project, here: project && { workspace_id: project.workspace_id, project_id: project.id, environment } }
 }
 
 function RoleAndPlace({ roles, project, environment }: { roles: CustomRole[]; project: Project; environment: string }) {
@@ -57,12 +51,13 @@ function RoleAndPlace({ roles, project, environment }: { roles: CustomRole[]; pr
 }
 const until = (form: FormData) => (form.get('until') ? new Date(String(form.get('until'))).toISOString() : null)
 
-function Grants({ grants, projects, owner }: { grants: Grant[]; projects: Project[]; owner: string }) {
+function Grants({ grants, owner }: { grants: Grant[]; owner: string }) {
+  const placeName = usePlaceName()
   return (
     <ul className="space-y-1">
       {grants.map((g) => (
         <li key={g.id} className="flex flex-wrap items-center gap-x-2">
-          <span>{builtinRoles.find((r) => r.value === g.role)?.label ?? g.role_name} for {placeOf(g.scope, projects)}{g.expires_at && `, until ${formatDateTime(g.expires_at)}`}</span>
+          <span>{builtinRoles.find((r) => r.value === g.role)?.label ?? g.role_name} for {placeName(g.scope)}{g.expires_at && `, until ${formatDateTime(g.expires_at)}`}</span>
           {g.identity_provider_id ? <span className="text-xs text-muted-foreground">from the identity provider</span> : (
             <ActionDialog trigger="Take away" about={`${g.role_name} from ${owner}`} title="Take this access away" confirm="Take away" destructive description={`${owner} loses it at once, also in open dashboards.`} run={() => api(`/grants/${g.id}`, { method: 'DELETE' })} done={() => 'Access taken away'} />
           )}
@@ -106,12 +101,12 @@ function GiveAccess({ principal, name }: { principal: string; name: string }) {
 }
 
 function People() {
-  const { here, projects } = useHere()
+  const { here } = useHere()
   const { data: session } = useQuery(sessionQuery)
   const list = usePaged<Member>('members', '/members', {}, here !== undefined)
   const columns: Column<Member>[] = [
     { name: 'Name', width: 'minmax(0,1fr)', cell: (m) => <><span className="font-medium">{m.display_name}</span><span className="block truncate text-xs text-muted-foreground">{m.email}</span></> },
-    { name: 'Access', width: 'minmax(0,1.6fr)', cell: (m) => <Grants grants={m.grants} projects={projects} owner={m.display_name} /> },
+    { name: 'Access', width: 'minmax(0,1.6fr)', cell: (m) => <Grants grants={m.grants} owner={m.display_name} /> },
     { name: 'Second factor', width: '7rem', cell: (m) => (m.second_factor ? <span className="text-success">On</span> : <span className="text-warning">None</span>) },
     { name: 'Last sign-in', width: '8rem', cell: (m) => (m.disabled ? <StateLabel state="disabled" /> : m.last_sign_in_at ? formatAge(m.last_sign_in_at) : 'Never') },
     { name: 'Actions', width: '13rem', cell: (m) => (
@@ -127,11 +122,11 @@ function People() {
 }
 
 function Invitations() {
-  const { projects } = useHere()
+  const placeName = usePlaceName()
   const list = usePaged<Invitation>('invitations', '/invitations', {})
   const columns: Column<Invitation>[] = [
     { name: 'For', width: 'minmax(0,1fr)', cell: (i) => <span className="font-medium">{i.email}</span> },
-    { name: 'Access', width: 'minmax(0,1.4fr)', cell: (i) => `${builtinRoles.find((r) => r.value === i.role)?.label ?? 'Own role'} for ${placeOf(i.scope, projects)}` },
+    { name: 'Access', width: 'minmax(0,1.4fr)', cell: (i) => `${builtinRoles.find((r) => r.value === i.role)?.label ?? 'Own role'} for ${placeName(i.scope)}` },
     { name: 'Works until', width: '13rem', cell: (i) => formatDateTime(i.expires_at) },
     { name: 'Actions', width: '7rem', cell: (i) => <ActionDialog trigger="Withdraw" about={i.email} title="Withdraw this invitation" confirm="Withdraw" destructive description="The link stops working at once." run={() => api(`/invitations/${i.id}`, { method: 'DELETE' })} done={() => 'Invitation withdrawn'} /> },
   ]
@@ -195,7 +190,7 @@ function ShownOnce({ title, text, label, value, onClose }: { title: string; text
 }
 
 function ServiceAccounts() {
-  const { here, projects } = useHere()
+  const { here } = useHere()
   const [secret, setSecret] = useState<string>()
   const list = usePaged<ServiceAccount>('service-accounts', '/service-accounts', { workspace_id: here?.workspace_id }, here !== undefined)
   const add = here && (
@@ -206,7 +201,7 @@ function ServiceAccounts() {
   )
   const columns: Column<ServiceAccount>[] = [
     { name: 'Name', width: '12rem', cell: (s) => <><span className="font-medium">{s.name}</span>{s.disabled && <StateLabel state="disabled" className="text-xs" />}</> },
-    { name: 'Access', width: 'minmax(0,1.2fr)', cell: (s) => (s.grants.length ? <Grants grants={s.grants} projects={projects} owner={s.name} /> : 'None yet') },
+    { name: 'Access', width: 'minmax(0,1.2fr)', cell: (s) => (s.grants.length ? <Grants grants={s.grants} owner={s.name} /> : 'None yet') },
     { name: 'Tokens', width: 'minmax(0,1.2fr)', cell: (s) => (
       <ul className="space-y-1">
         {s.tokens.filter((t) => !t.revoked_at).map((t) => <li key={t.id} className="flex flex-wrap items-center gap-x-2">{t.name}<span className="text-xs text-muted-foreground">until {formatDateTime(t.expires_at)}, {t.last_used_at ? `used ${formatAge(t.last_used_at)}` : 'never used'}</span>

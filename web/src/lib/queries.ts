@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { queryOptions, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
-import { api, query, setCsrfToken } from './api'
-import type { Account, Page, Project, ProviderManifest, Session, SetupState } from './types'
+import { all, api, query, setCsrfToken } from './api'
+import type { Account, Page, Project, ProviderManifest, QuotaGroup, Session, SetupState, Workspace } from './types'
 
 export const sessionQuery = queryOptions({
   queryKey: ['session'],
@@ -14,13 +14,15 @@ export const sessionQuery = queryOptions({
   staleTime: 60_000,
 })
 export const setupQuery = queryOptions({ queryKey: ['setup'], queryFn: () => api<{ state: SetupState }>('/setup') })
-export const projectsQuery = queryOptions({ queryKey: ['projects'], queryFn: () => api<Page<Project>>('/projects') })
+export const projectsQuery = queryOptions({ queryKey: ['projects'], queryFn: () => all<Project>('/projects') })
+export const workspacesQuery = queryOptions({ queryKey: ['workspaces'], queryFn: () => all<Workspace>('/workspaces') })
+export const quotaGroupsQuery = queryOptions({ queryKey: ['quota-groups'], queryFn: () => all<QuotaGroup>('/quota-groups') })
 export const providersQuery = queryOptions({
   queryKey: ['providers'],
   queryFn: () => api<Page<ProviderManifest>>('/providers'),
   staleTime: Infinity,
 })
-export const accountsQuery = queryOptions({ queryKey: ['accounts'], queryFn: () => api<Page<Account>>('/accounts') })
+export const accountsQuery = queryOptions({ queryKey: ['accounts'], queryFn: () => all<Account>('/accounts') })
 
 /** Hides controls the server would refuse. The server still decides. */
 export function useCan(permission: string): boolean {

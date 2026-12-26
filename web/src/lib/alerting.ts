@@ -1,12 +1,14 @@
-import type { AlertCondition, AlertRule, AlertScope, AlertTarget, Alerting, MaintenanceWindow, Project, Weekday } from './types'
+import type { AlertCondition, AlertRule, AlertScope, AlertTarget, Alerting, MaintenanceWindow, Project, Weekday, Workspace } from './types'
 import { humanize } from './format'
 import { builtinRoles } from './roles'
 
-export function placeName(scope: AlertScope, projects: Project[]): string {
-  const project = projects.find((p) => p.id === scope.project_id)?.name ?? 'another project'
+/** With several workspaces, two projects can have the same name. */
+export function placeName(scope: AlertScope, projects: Project[], workspaces: Workspace[]): string {
+  const workspace = workspaces.length > 1 ? workspaces.find((w) => w.id === scope.workspace_id)?.name : undefined
+  const project = (projects.find((p) => p.id === scope.project_id)?.name ?? 'another project') + (workspace ? ` in ${workspace}` : '')
   if (scope.environment) return `${project}, ${scope.environment}`
   if (scope.project_id) return project
-  return scope.workspace_id ? 'the whole workspace' : 'the whole installation'
+  return scope.workspace_id ? (workspace ? `the workspace ${workspace}` : 'the whole workspace') : 'the whole installation'
 }
 export const sameScope = (a: AlertScope, b: AlertScope) => (['workspace_id', 'project_id', 'environment'] as const).every((key) => a[key] === b[key])
 

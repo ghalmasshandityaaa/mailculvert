@@ -1,5 +1,7 @@
 import { expect, test } from 'vitest'
-import { fieldOf, readFields, type KindField } from './forms'
+import { ApiError } from './api'
+import { fieldOf, readAccount, readFields, type KindField } from './forms'
+import type { Account, ProviderManifest } from './types'
 
 const field = (name: string, extra: Partial<KindField> = {}): KindField => ({ name, label: name, kind: 'text', required: true, secret: false, options: [], ...extra })
 const fields = [field('host'), field('port', { kind: 'port', required: false, default: '5671' }), field('ca', { kind: 'certificates', required: false }), field('password', { secret: true }), field('old', { secret: true, required: false })]
@@ -32,4 +34,22 @@ test('a path in the request leads to its control', () => {
   expect(fieldOf('changes[0].source.settings.host')).toBe('settings.host')
   expect(fieldOf('changes[2].source.senders[1]')).toBe('senders')
   expect(fieldOf('changes[0].hold_seconds')).toBe('hold_seconds')
+})
+
+test('a stored secret is asked for again when the account goes to another server, and only then', () => {
+  const own = (name: string, transport: string | null, secret = false): ProviderManifest['fields'][number] => ({ name, label: name, kind: 'text', required: false, secret, transport, options: [] })
+  const manifest: ProviderManifest = { kind: 'x', name: 'X', transports: ['http', 'smtp'], capture_only: false, verification: '', fields: [own('transport', null), own('region', null), own('tag', null), own('api_key', 'http', true), own('smtp_key', 'smtp', true), own('webhook_secret', null, true)] }
+  const account = { settings: { transport: 'http', region: 'eu', allow_internal_destination: true }, secrets_set: ['api_key', 'webhook_secret'] } as unknown as Account
+  const read = (values: Record<string, string>) => {
+    try {
+      return readAccount(manifest, form({ 'settings.transport': 'http', 'settings.region': 'eu', senders: '@a.example, b@a.example', max_concurrency: '5', ...values }), account)
+    } catch (error) {
+      return (error as ApiError).errors.map((e) => e.path)
+    }
+  }
+  expect(read({ 'settings.tag': 'new' })).toMatchObject({ settings: { transport: 'http', region: 'eu', tag: 'new' }, secrets: {}, senders: ['@a.example', 'b@a.example'] })
+  expect(read({ 'settings.region': 'us' })).toEqual(['secrets.api_key'])
+  expect(read({ 'settings.region': 'us', 'secrets.api_key': 'k' })).toMatchObject({ secrets: { api_key: 'k' } })
+  expect(read({ 'settings.transport': 'smtp', 'secrets.smtp_key': 'k' })).toMatchObject({ settings: { transport: 'smtp' }, secrets: { smtp_key: 'k' } })
+  expect(read({ 'remove.webhook_secret': 'on' })).toMatchObject({ secrets: { webhook_secret: '' } })
 })

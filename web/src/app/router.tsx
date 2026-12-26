@@ -24,6 +24,7 @@ import { Settings } from '@/pages/settings'
 import { Setup } from '@/pages/setup'
 import { Invited, ProviderReturn, Recovery } from '@/pages/sign-in'
 import { Suppressions } from '@/pages/suppressions'
+import { Workspaces } from '@/pages/workspaces'
 
 const root = createRootRoute({
   component: Gate,
@@ -77,7 +78,8 @@ const audit = createRoute({ getParentRoute: () => root, path: '/audit', componen
 const logs = createRoute({ getParentRoute: () => root, path: '/logs', component: Logs, validateSearch: anyText })
 const domains = createRoute({ getParentRoute: () => root, path: '/domains', component: Domains })
 const developers = createRoute({ getParentRoute: () => root, path: '/developers', component: Developers })
-const routes = root.addChildren([developers, overview, analytics, inputs, incidents, audit, logs, domains, data, settings, invitation, recovery, providerReturn, account, members, index, setup, messages, message, queue, accounts, routing, limits, suppressions, credentials])
+const workspaces = createRoute({ getParentRoute: () => root, path: '/workspaces', component: Workspaces })
+const routes = root.addChildren([workspaces, developers, overview, analytics, inputs, incidents, audit, logs, domains, data, settings, invitation, recovery, providerReturn, account, members, index, setup, messages, message, queue, accounts, routing, limits, suppressions, credentials])
 
 export const router = createRouter({ routeTree: routes })
 

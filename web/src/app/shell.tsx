@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, Navigate, Outlet, useLocation, useNavigate } from '@tanstack/react-router'
-import { Ban, ChartLine, Code, Database, Gauge, Globe, Inbox, KeyRound, LayoutDashboard, Logs, LogOut, Mail, Menu, Monitor, Moon, Plug, Route, ScrollText, Search, Server, Settings, Siren, Sun, UserRound, Users } from 'lucide-react'
+import { Ban, Building2, ChartLine, Code, Database, Gauge, Globe, Inbox, KeyRound, LayoutDashboard, Logs, LogOut, Mail, Menu, Monitor, Moon, Plug, Route, ScrollText, Search, Server, Settings, Siren, Sun, UserRound, Users } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Command, CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from '@/components/ui/command'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
@@ -9,10 +9,10 @@ import { Toaster } from '@/components/ui/sonner'
 import { VerifyPrompt } from '@/components/verify'
 import { api } from '@/lib/api'
 import { humanize } from '@/lib/format'
-import { projectsQuery, sessionQuery, setupQuery, useEventStream } from '@/lib/queries'
+import { projectsQuery, sessionQuery, setupQuery, useEventStream, useMay, workspacesQuery } from '@/lib/queries'
 import { useScope } from '@/lib/scope'
 import { setTheme } from '@/lib/theme'
-import type { Environment } from '@/lib/types'
+import type { Environment, Project } from '@/lib/types'
 
 const pages = [
   { to: '/overview', label: 'Overview', icon: LayoutDashboard, needs: 'message.read', group: 'Mail' },
@@ -31,6 +31,7 @@ const pages = [
   { to: '/audit', label: 'Audit trail', icon: ScrollText, needs: 'audit.read', group: 'Operating' },
   { to: '/logs', label: 'Gateway log', icon: Logs, needs: 'settings.manage', group: 'Operating' },
   { to: '/members', label: 'Members', icon: Users, needs: 'member.manage', group: 'Operating' },
+  { to: '/workspaces', label: 'Workspaces', icon: Building2, needs: 'project.manage', group: 'Operating' },
   { to: '/data', label: 'Data and recovery', icon: Database, needs: 'backup.manage', group: 'Operating' },
   { to: '/settings', label: 'Settings', icon: Settings, needs: 'settings.manage', group: 'Operating' },
 ] as const
@@ -43,20 +44,35 @@ function useMenu() {
 
 const selectClass = 'h-8 w-full rounded-md border border-input bg-background px-2 text-sm text-foreground'
 
+const environments: Environment[] = ['development', 'staging', 'production']
+const option = (p: Project) => <option key={p.id} value={p.id}>{p.name}{p.archived_at && ' (archived)'}</option>
+
 function ScopePicker() {
-  const projects = useQuery(projectsQuery)
+  const projects = useQuery(projectsQuery).data?.items ?? []
+  const workspaces = useQuery(workspacesQuery).data?.items ?? []
+  const reads = useMay('message.read')
   const { projectId, environment } = useScope()
   const navigate = useNavigate()
-  const project = projects.data?.items.find((p) => p.id === projectId)
+  const project = projects.find((p) => p.id === projectId)
+  const workspace = workspaces.length > 1 && workspaces.find((w) => w.id === project?.workspace_id)
+  // Its history stays readable, for those whose access is not limited to some environments.
+  const unused = project && reads({ workspace_id: project.workspace_id, project_id: project.id }) ? environments.filter((env) => !project.environments.includes(env)) : []
   // Filters and open records belong to the old scope, so a scope change returns to the list.
   const change = (scope: { project?: string; env: Environment }) => void navigate({ to: '/messages', search: scope })
   return (
     <div className="space-y-2 p-3">
-      <select aria-label="Project" className={selectClass} value={projectId ?? ''} onChange={(e) => change({ project: e.target.value, env: environment })}>
-        {projects.data?.items.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+      <select aria-label="Project" className={selectClass} value={projectId ?? ''} onChange={(e) => {
+        const used = projects.find((p) => p.id === e.target.value)?.environments ?? []
+        change({ project: e.target.value, env: used.includes(environment) ? environment : used.at(-1) ?? environment })
+      }}>
+        {workspaces.length > 1
+          ? workspaces.map((w) => <optgroup key={w.id} label={w.archived_at ? `${w.name} (archived)` : w.name}>{projects.filter((p) => p.workspace_id === w.id).map(option)}</optgroup>)
+          : projects.map(option)}
       </select>
+      {workspace && <p className="truncate px-2 text-xs text-muted-foreground" title={workspace.name}>in {workspace.name}</p>}
       <select aria-label="Environment" className={selectClass} value={environment} onChange={(e) => change({ project: projectId, env: e.target.value as Environment })}>
         {(project?.environments ?? [environment]).map((env) => <option key={env} value={env}>{humanize(env)}</option>)}
+        {unused.map((env) => <option key={env} value={env}>{humanize(env)} (not in use)</option>)}
       </select>
     </div>
   )
@@ -93,6 +109,15 @@ function Navigation({ onNavigate, onSearch }: { onNavigate?: () => void; onSearc
       </div>
     </div>
   )
+}
+
+/** On pages about one project, says that it takes no mail. */
+function ArchivedNotice({ pathname }: { pathname: string }) {
+  const { projectId } = useScope()
+  const project = useQuery(projectsQuery).data?.items.find((p) => p.id === projectId)
+  // The credentials page says more about it itself.
+  if (!project?.archived_at || pathname === '/credentials' || pages.find((page) => pathname.startsWith(page.to))?.group === 'Operating') return null
+  return <p role="status" className="border-b bg-warning/10 px-4 py-1.5 text-sm md:px-6">{project.name} is archived and takes no new mail. What it has can still be read. <Link to="/workspaces" search={{}} className="font-medium text-primary underline underline-offset-2">Workspaces</Link></p>
 }
 
 export function Shell() {
@@ -143,6 +168,7 @@ export function Shell() {
       </Sheet>
       <main id="content" tabIndex={-1} className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
         {stream === 'reconnecting' && <p role="status" className="border-b bg-warning/10 px-4 py-1.5 text-sm md:px-6">Live updates are disconnected. What you see may be out of date. Reconnecting.</p>}
+        <ArchivedNotice pathname={pathname} />
         {setup.data && setup.data.state !== 'complete' && pathname !== '/setup' && session?.second_factor !== 'enroll' && (
           <p className="border-b px-4 py-1.5 text-sm md:px-6">Sending is not set up yet. <Link to="/setup" className="font-medium text-primary underline underline-offset-2">Continue setup</Link></p>
         )}

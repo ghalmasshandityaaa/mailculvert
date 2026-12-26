@@ -83,3 +83,15 @@ export function query(params: Record<string, string | number | undefined | null>
   const text = search.toString()
   return text ? `?${text}` : ''
 }
+
+/** A whole list, for choices and names that must not stop at the first page. */
+export async function all<T>(path: string): Promise<{ items: T[] }> {
+  const items: T[] = []
+  let cursor: string | null = null
+  do {
+    const page: { items: T[]; next_cursor: string | null } = await api(`${path}${query({ cursor })}`)
+    items.push(...page.items)
+    cursor = page.next_cursor
+  } while (cursor)
+  return { items }
+}
