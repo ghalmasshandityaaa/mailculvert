@@ -19,7 +19,7 @@ use mailculvert_domain::{
         FallbackRefusal, Feature, FileRules, HiddenRecipients, LimitUsage, Metrics, Policy,
         Request, Snapshot, evaluate, evaluate_fallback,
     },
-    state::{AccountHealth, BreakerState},
+    state::{AccountHealth, AttemptOutcome, BreakerState},
     submission::MessageClass,
     time::Timestamp,
 };
@@ -147,6 +147,8 @@ struct Sample {
 struct Account {
     active: u32,
     max_active: u32,
+    /// The provider refused the credentials, and has not taken them since.
+    is_refused: bool,
     breaker: Breaker,
     breaker_until: Timestamp,
     samples: VecDeque<Sample>,
@@ -173,6 +175,7 @@ impl Account {
         Self {
             active: 0,
             max_active: 0,
+            is_refused: false,
             breaker: Breaker::closed(),
             breaker_until: START,
             samples: VecDeque::new(),
@@ -366,6 +369,7 @@ pub(crate) struct Permit {
     breaker: BreakerPermit,
     started_at: Timestamp,
     result: (BreakerSignal, Timestamp),
+    is_refused: Option<bool>,
 }
 
 impl Permit {
@@ -375,6 +379,17 @@ impl Permit {
 
     pub fn finish(mut self, signal: BreakerSignal, now: Timestamp) {
         self.result = (signal, now);
+    }
+
+    /// Whether the provider took the credentials, if this result tells it.
+    pub fn note_credentials(&mut self, outcome: AttemptOutcome) {
+        self.is_refused = match outcome {
+            AttemptOutcome::AuthFailure => Some(true),
+            AttemptOutcome::Accepted
+            | AttemptOutcome::Partial
+            | AttemptOutcome::PermanentRejection => Some(false),
+            _ => None,
+        };
     }
 }
 
@@ -386,6 +401,7 @@ impl Drop for Permit {
             return;
         };
         account.active = account.active.saturating_sub(1);
+        account.is_refused = self.is_refused.unwrap_or(account.is_refused);
         let (signal, now) = self.result;
         let was_open = account.breaker.state() == BreakerState::Open;
         account.breaker.record(&policy, self.breaker, signal, now);
@@ -476,6 +492,7 @@ impl<A: Providers> Runtime<A> {
                 breaker,
                 started_at: now,
                 result: (BreakerSignal::Neutral, now),
+                is_refused: None,
             })
         });
         if !decision.cursors.is_empty() {
@@ -666,6 +683,13 @@ impl<A: Providers> Runtime<A> {
         states
             .filter(|(_, state)| *state != BreakerState::Closed)
             .collect()
+    }
+
+    /// Accounts whose credentials the provider refused at the last attempt that tells.
+    pub fn refused(&self) -> Vec<AccountId> {
+        let live = lock(&self.live);
+        let refused = live.accounts.iter().filter(|(_, a)| a.is_refused);
+        refused.map(|(id, _)| *id).collect()
     }
 
     /// Rotation state that changed since the last call.

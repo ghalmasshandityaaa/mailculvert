@@ -39,7 +39,7 @@ const steps: Record<IncidentStep, string> = {
 
 /** The page that explains the trouble, for whoever may open it. */
 function SubjectLinks({ incident: { subject, condition } }: { incident: Incident }) {
-  const can = { provider: useCan('provider.read'), message: useCan('message.read'), quota: useCan('quota.read'), route: useCan('route.read'), credential: useCan('credential.manage'), backup: useCan('backup.manage'), audit: useCan('audit.read'), metrics: useCan('metrics.read') }
+  const can = { provider: useCan('provider.read'), message: useCan('message.read'), quota: useCan('quota.read'), route: useCan('route.read'), credential: useCan('credential.manage'), member: useCan('member.manage'), backup: useCan('backup.manage'), audit: useCan('audit.read'), metrics: useCan('metrics.read') }
   if (!subject) return null
   const { kind, id } = subject
   const at = { project: subject.scope.project_id, env: subject.scope.environment as Environment | undefined }
@@ -54,6 +54,7 @@ function SubjectLinks({ incident: { subject, condition } }: { incident: Incident
     kind === 'limit' && can.quota && <Link to="/quotas" className={linked}>Quotas</Link>,
     kind === 'source' && id && can.provider && <Link to="/sources" search={{ source: id }} className={linked}>The email source</Link>,
     kind === 'credential' && can.credential && <Link to="/credentials" className={linked}>Credentials</Link>,
+    kind === 'service_token' && can.member && <Link to="/members" search={{ view: 'programs' }} className={linked}>Service accounts</Link>,
     (kind === 'disk' || kind === 'storage' || kind === 'backup') && can.backup && <Link to="/data" className={linked}>Data and recovery</Link>,
     kind === 'audit_chain' && can.audit && <Link to="/audit" className={linked}>Audit trail</Link>,
     kind === 'metrics' && can.metrics && <Link to="/analytics" className={linked}>Analytics</Link>,

@@ -76,6 +76,9 @@ struct Observation {
     breakers: Vec<(AccountId, BreakerState)>,
     /// Whether it is down, and its lag.
     connectors: Vec<(SourceId, bool, Option<u64>)>,
+    /// Accounts and sources whose credentials are refused. An older version does not say.
+    #[serde(default)]
+    refused: Vec<AlertSubject>,
     /// Bytes that are free, and the reserve.
     disk: Option<(u64, u64)>,
     metrics_until: Option<Timestamp>,
@@ -89,6 +92,7 @@ impl Observation {
     fn join(&mut self, other: Self) {
         self.breakers.extend(other.breakers);
         self.connectors.extend(other.connectors);
+        self.refused.extend(other.refused);
         let margin = |disk: &(u64, u64)| disk.0.saturating_sub(disk.1);
         self.disk = self.disk.into_iter().chain(other.disk).min_by_key(margin);
         self.metrics_until = self.metrics_until.max(other.metrics_until);
@@ -137,11 +141,16 @@ impl Watcher {
     async fn look(&self, slow: &mut SlowFacts) -> Snapshot {
         let now = self.clock.now();
         let space = Arc::clone(&self.space);
+        let health = self.connectors.health();
+        let accounts = self.dispatcher.refused_accounts().into_iter();
+        let sources = health.iter().filter(|health| health.credentials_refused);
+        let refused = accounts
+            .map(AlertSubject::Account)
+            .chain(sources.map(|health| AlertSubject::Source(health.source)));
         let mut seen = Observation {
+            refused: refused.collect(),
             breakers: self.dispatcher.troubled_accounts(),
-            connectors: self
-                .connectors
-                .health()
+            connectors: health
                 .into_iter()
                 .map(|health| {
                     let is_down =
@@ -224,6 +233,19 @@ impl Watcher {
                 .get_or_insert_default()
                 .push(certificate);
         }
+        let accounts = snapshot.accounts.iter().flatten().map(|a| &a.about);
+        let sources = snapshot.connectors.iter().flatten().map(|c| &c.about);
+        let refused = accounts
+            .chain(sources)
+            .filter(|about| seen.refused.contains(&about.subject));
+        let refused: Vec<_> = refused
+            .map(|about| CredentialFact {
+                about: about.clone(),
+                expires_at: None,
+                refused: true,
+            })
+            .collect();
+        snapshot.credentials.get_or_insert_default().extend(refused);
         if slow.read_at.is_none_or(|at| at.elapsed() >= SLOW) {
             let accounts = snapshot.accounts.iter().flatten().map(|a| &a.about);
             let environments = facts.sending.iter().map(|(_, about)| about);

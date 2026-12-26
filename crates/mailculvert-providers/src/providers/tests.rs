@@ -501,7 +501,11 @@ async fn a_provider_tells_its_count_or_why_not() {
                 })
                 .await;
             let account = stored(case.kind, case.settings.clone(), case.secrets);
-            let registry = registry(account, world.script.egress(), &[world.authority.clone()]);
+            let registry = registry(
+                account,
+                world.script.egress(),
+                std::slice::from_ref(&world.authority),
+            );
             let transport = registry.connect(account_id(), 1).await.unwrap();
             let asking = tokio::spawn(async move { transport.usage().await });
             if status == slow {
@@ -589,7 +593,11 @@ async fn the_headers_of_an_answer_tell_what_is_left() {
                 settings["region"] = "global".into();
             }
             let account = stored(kind, settings, &[(secret, "k")]);
-            let registry = registry(account, world.script.egress(), &[world.authority.clone()]);
+            let registry = registry(
+                account,
+                world.script.egress(),
+                std::slice::from_ref(&world.authority),
+            );
             let transport = registry.connect(account_id(), 1).await.unwrap();
             let recipients = addresses(&["a@x.test"]);
             let message = Stored::with_files(&[]);

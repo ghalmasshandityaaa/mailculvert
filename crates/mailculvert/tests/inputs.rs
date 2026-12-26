@@ -30,7 +30,11 @@ use testcontainers::{
     core::{ExecCommand, IntoContainerPort, WaitFor},
     runners::AsyncRunner,
 };
-use tokio::{net::TcpStream, time::sleep};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpStream,
+    time::sleep,
+};
 
 const BROKER_PASSWORD: &str = "canary-broker-password";
 const TABLE_PASSWORD: &str = "canary-table-password";
@@ -608,6 +612,144 @@ async fn a_queue_of_huge_messages_neither_fills_the_memory_nor_comes_back() {
     }
     let peak = peak_memory(gateway.child.id());
     assert!(peak < 300, "the messages came back: {peak} MiB");
+    assert!(gateway.terminate().await.0.success());
+    installation.assert_no_secret_was_logged();
+}
+
+/// An SMTP server that does not let the gateway in while it is told to.
+async fn picky_smtp(refuses: Arc<AtomicBool>) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let refuses = Arc::clone(&refuses);
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(stream);
+                let mut is_body = false;
+                let mut reply = "220 ready";
+                loop {
+                    if !reply.is_empty() {
+                        let line = format!("{reply}\r\n");
+                        stream.write_all(line.as_bytes()).await?;
+                    }
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await? == 0 {
+                        return std::io::Result::Ok(());
+                    }
+                    let command = line.trim_end().to_ascii_uppercase();
+                    reply = match command.split(' ').next().unwrap_or_default() {
+                        "." if is_body => {
+                            is_body = false;
+                            "250 taken"
+                        }
+                        _ if is_body => "",
+                        "EHLO" => "250-picky\r\n250 8BITMIME",
+                        "MAIL" if refuses.load(Ordering::Relaxed) => {
+                            "530 5.7.0 Authentication required"
+                        }
+                        "DATA" => {
+                            is_body = true;
+                            "354 go on"
+                        }
+                        _ => "250 fine",
+                    };
+                }
+            });
+        }
+    });
+    address
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_credentials_are_an_incident_until_they_work() {
+    let refuses = Arc::new(AtomicBool::new(false));
+    let (mailpit, broker) = tokio::join!(Mailpit::start(), RabbitMq::start());
+    let provider = picky_smtp(Arc::clone(&refuses)).await;
+    let mut installation = Installation::new("refused");
+    for secret in [BROKER_PASSWORD, "canary-wrong"] {
+        installation.secrets.push(secret.to_owned());
+    }
+    let gateway = installation.start().await;
+    let (mut api, login) = set_up(&mut installation, &gateway, &mailpit).await;
+
+    // Quicker than for people.
+    let alerting = api.get(ALERTS).await;
+    let mut rules = alerting["rules"].as_array().unwrap().iter();
+    let rule = rules.find(|rule| rule["condition"]["kind"] == "credential_trouble");
+    let mut rule = rule.unwrap().clone();
+    rule["action"] = json!("put_rule");
+    rule["clear_seconds"] = json!(1);
+    rule.as_object_mut().unwrap().remove("scope");
+    let (status, saved) = api.patch(ALERTS, &alerting["version"], json!([rule])).await;
+    assert_eq!(status, 200, "{saved}");
+
+    // The one account sends through the picky server from now on.
+    let account = api.get("/api/v1/accounts").await["items"][0].clone();
+    let settings = json!({
+        "name": "Relay", "settings": { "host": "127.0.0.1", "port": provider.port() }, "secrets": {},
+        "senders": ["@example.com"], "max_concurrency": 1, "allow_internal_destination": true,
+    });
+    let version = account["version"].clone();
+    let account = account["id"].as_str().unwrap().to_owned();
+    let url = format!("{}/api/v1/accounts/{account}", api.base);
+    api.change(&url, &version, settings).await;
+
+    refuses.store(true, Ordering::Relaxed);
+    let project = project(&mut api).await;
+    let mut source = broker.source(&project);
+    source["source"]["secrets"]["password"] = json!("canary-wrong");
+    let inputs = change(&mut api, json!([source.clone()])).await;
+    let source_id = inputs["sources"][0]["id"].as_str().unwrap().to_owned();
+    let certificate = installation.certificate();
+    let mut smtp = Smtp::start_tls(gateway.smtp, &certificate).await.unwrap();
+    smtp.sign_in(&login).await.unwrap();
+    let mut send = async |token: &str| {
+        let reply = smtp.send(&message(token)).await.unwrap();
+        assert!(reply.starts_with("250"), "{reply}");
+    };
+    send("refused-1").await;
+
+    let of_state = async |api: &mut Api, state: &str| {
+        let path = format!("/api/v1/incidents?limit=50&state={state}");
+        let mut found = api.list(&path).await;
+        found.retain(|incident| incident["condition"] == "credential_trouble");
+        found
+    };
+    let open = eventually("both incidents", async || {
+        let open = of_state(&mut api, "open").await;
+        (open.len() == 2).then_some(open)
+    })
+    .await;
+    for (kind, id, name) in [
+        ("account", &account, "Relay"),
+        ("source", &source_id, "Orders"),
+    ] {
+        let one = open.iter().find(|one| one["subject"]["kind"] == kind);
+        let one = one.unwrap();
+        assert_eq!(one["subject"]["id"], id.as_str());
+        assert_eq!(
+            (&one["name"], &one["detail"]),
+            (&json!(name), &json!("refused"))
+        );
+    }
+
+    // Both are put right, and nobody touches the incidents.
+    refuses.store(false, Ordering::Relaxed);
+    let mut edit = source;
+    edit["action"] = json!("edit");
+    edit["id"] = json!(source_id);
+    edit["source"]["secrets"]["password"] = json!(BROKER_PASSWORD);
+    for field in ["project_id", "environment", "enabled"] {
+        edit.as_object_mut().unwrap().remove(field);
+    }
+    change(&mut api, json!([edit])).await;
+    send("refused-2").await;
+    within(Duration::from_secs(90), "both to be over", async || {
+        let resolved = of_state(&mut api, "resolved").await;
+        (resolved.len() == 2 && of_state(&mut api, "open").await.is_empty()).then_some(())
+    })
+    .await;
     assert!(gateway.terminate().await.0.success());
     installation.assert_no_secret_was_logged();
 }

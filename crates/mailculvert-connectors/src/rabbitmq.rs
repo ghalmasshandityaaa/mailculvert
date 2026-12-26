@@ -11,7 +11,7 @@
 //! **Egress:** lapin lets us open the connection ourselves. The closure below gets an address that the
 //! policy has checked, and the host of the settings serves only as the name in the certificate.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::VecDeque, net::SocketAddr, sync::Arc, time::Duration};
 
 use futures_util::{FutureExt, StreamExt};
 use lapin::{
@@ -19,8 +19,8 @@ use lapin::{
     Consumer, ErrorKind,
     message::Delivery,
     options::{
-        BasicAckOptions, BasicConsumeOptions, BasicNackOptions, BasicPublishOptions,
-        BasicQosOptions, ConfirmSelectOptions, QueueDeclareOptions,
+        BasicAckOptions, BasicCancelOptions, BasicConsumeOptions, BasicNackOptions,
+        BasicPublishOptions, BasicQosOptions, ConfirmSelectOptions, QueueDeclareOptions,
     },
     tcp::{RustlsConnector, RustlsConnectorConfig},
     types::{AMQPValue, FieldTable},
@@ -34,11 +34,12 @@ use mailculvert_crypto::Secret;
 use mailculvert_domain::{error::ErrorCode, submission::SourcePosition};
 use mailculvert_providers::egress::Egress;
 use rustls::pki_types::{CertificateDer, pem::PemObject};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     connectors::{Shared, step},
+    memory::Memory,
     message::ENVELOPE_ATTRIBUTE,
     settings::{Server, Settings, TLS_FAILED},
     source::{Arrival, Client, Outcome, Payload, Receipt, Refusal, Session, SourceError},
@@ -65,6 +66,7 @@ struct RabbitMq {
     dead_letters: Option<String>,
     prefetch: u16,
     limit: u64,
+    memory: Arc<Memory>,
     egress: Egress,
 }
 
@@ -77,15 +79,24 @@ pub(crate) fn client(source: &StoredSource, shared: &Shared) -> Outcome<Box<dyn 
         virtual_host: settings.text("virtual_host")?,
         queue: settings.text("queue")?,
         dead_letters: settings.optional("dead_letter_queue")?,
-        prefetch: u16::try_from(shared.at_once(&source.record)).unwrap_or(u16::MAX),
+        prefetch: u16::try_from(source.record.prefetch).unwrap_or(u16::MAX),
         limit: shared.limit(&source.record),
+        memory: Arc::clone(&shared.memory),
         egress: shared.egress.clone(),
     }))
 }
 
 /// Only the code: the text of RabbitMQ names queues and users.
 fn failed(what: &'static str) -> impl Fn(lapin::Error) -> SourceError {
+    /// Also given for a queue that somebody reads exclusively, which only the text tells.
+    const ACCESS_REFUSED: u16 = 403;
     move |error| match error.kind() {
+        ErrorKind::ProtocolError(error)
+            if error.get_id() == ACCESS_REFUSED
+                && !error.get_message().as_str().contains("exclusive") =>
+        {
+            SourceError::SignIn(what)
+        }
         ErrorKind::ProtocolError(error) => SourceError::Refused(what, error.get_id().to_string()),
         _ => SourceError::Failed(what),
     }
@@ -202,23 +213,23 @@ impl RabbitMq {
             }
         };
         let deliveries = channel(&connection).await?;
-        let qos = deliveries.basic_qos(self.prefetch, BasicQosOptions::default());
-        qos.await.map_err(failed("the prefetch cannot be set"))?;
-        let consumer = deliveries.basic_consume(
-            self.queue.as_str().into(),
-            "".into(),
-            BasicConsumeOptions::default(),
-            FieldTable::default(),
-        );
-        let consumer = consumer.await.map_err(failed("the queue cannot be read"))?;
-        Ok(RabbitSession {
+        let session = RabbitSession {
             connection,
             control,
             refusals,
-            consumer: Mutex::new(consumer),
+            deliveries,
+            reading: Mutex::new(Reading {
+                consumers: VecDeque::new(),
+                prefetch: 0,
+                sources: self.memory.sources(),
+            }),
             place: (self.virtual_host.clone(), self.queue.clone()),
+            prefetch: self.prefetch,
             limit: self.limit,
-        })
+            memory: Arc::clone(&self.memory),
+        };
+        session.follow(&mut *session.reading.lock().await).await?;
+        Ok(session)
     }
 }
 
@@ -255,10 +266,21 @@ struct RabbitSession {
     connection: Connection,
     control: Channel,
     refusals: Option<(Channel, Arc<str>)>,
-    consumer: Mutex<Consumer>,
+    deliveries: Channel,
+    reading: Mutex<Reading>,
     /// Virtual host and queue.
     place: (String, String),
+    prefetch: u16,
     limit: u64,
+    memory: Arc<Memory>,
+}
+
+struct Reading {
+    /// The last one is read. Those before it were canceled and have messages left.
+    consumers: VecDeque<Consumer>,
+    /// Of the last one.
+    prefetch: u16,
+    sources: watch::Receiver<usize>,
 }
 
 impl Session for RabbitSession {
@@ -268,18 +290,36 @@ impl Session for RabbitSession {
         stop: &'a CancellationToken,
     ) -> BoxFuture<'a, Outcome<Vec<Arrival>>> {
         Box::pin(async move {
-            let mut consumer = self.consumer.lock().await;
-            let first = tokio::select! {
-                biased;
-                () = stop.cancelled() => return Ok(Vec::new()),
-                first = consumer.next() => first,
+            let mut reading = self.reading.lock().await;
+            let first = loop {
+                self.follow(&mut reading).await?;
+                let Reading {
+                    consumers, sources, ..
+                } = &mut *reading;
+                let consumer = consumers.front_mut().ok_or(LOST)?;
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return Ok(Vec::new()),
+                    Ok(()) = sources.changed() => {}
+                    next = consumer.next() => match next {
+                        Some(delivery) => break delivery.map_err(|_| LOST)?,
+                        None if consumers.len() > 1 => drop(consumers.pop_front()),
+                        None => return Err(LOST),
+                    },
+                }
             };
-            let mut arrivals = vec![self.arrival(first.ok_or(LOST)?.map_err(|_| LOST)?)];
+            let mut arrivals = vec![self.arrival(first)];
             // What has arrived already. An error comes again at the next call.
             while arrivals.len() < max
-                && let Some(Some(Ok(delivery))) = consumer.next().now_or_never()
+                && let Some(consumer) = reading.consumers.front_mut()
             {
-                arrivals.push(self.arrival(delivery));
+                match consumer.next().now_or_never() {
+                    Some(Some(Ok(delivery))) => arrivals.push(self.arrival(delivery)),
+                    Some(None) if reading.consumers.len() > 1 => {
+                        reading.consumers.pop_front();
+                    }
+                    _ => break,
+                }
             }
             Ok(arrivals)
         })
@@ -301,6 +341,33 @@ impl Session for RabbitSession {
 }
 
 impl RabbitSession {
+    /// Reads with the prefetch that the memory allows now. RabbitMQ takes a new one for a new consumer only.
+    async fn follow(&self, reading: &mut Reading) -> Outcome {
+        let allowed = u16::try_from(self.memory.at_once(self.limit)).unwrap_or(u16::MAX);
+        let prefetch = allowed.min(self.prefetch);
+        if prefetch == reading.prefetch {
+            return Ok(());
+        }
+        if let Some(consumer) = reading.consumers.back() {
+            let options = BasicCancelOptions::default();
+            let canceled = self.deliveries.basic_cancel(consumer.tag(), options);
+            canceled.await.map_err(|_| LOST)?;
+        }
+        let qos = BasicQosOptions::default();
+        let qos = self.deliveries.basic_qos(prefetch, qos).await;
+        qos.map_err(failed("the prefetch cannot be set"))?;
+        let consumer = self.deliveries.basic_consume(
+            self.place.1.as_str().into(),
+            "".into(),
+            BasicConsumeOptions::default(),
+            FieldTable::default(),
+        );
+        let consumer = consumer.await.map_err(failed("the queue cannot be read"))?;
+        reading.consumers.push_back(consumer);
+        reading.prefetch = prefetch;
+        Ok(())
+    }
+
     fn arrival(&self, mut delivery: Delivery) -> Arrival {
         let headers = delivery
             .properties

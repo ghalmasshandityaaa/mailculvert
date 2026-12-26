@@ -189,12 +189,21 @@ impl From<&str> for Value {
     }
 }
 
+/// MySQL has the same general code for a missing right, an expired password and a wrong statement.
+fn is_denied_by_mysql(error: &(dyn sqlx::error::DatabaseError + 'static)) -> bool {
+    let error = error.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>();
+    error.is_some_and(|error| matches!(error.number(), 1044 | 1142 | 1143 | 1820 | 1862))
+}
+
 /// Only the code: the texts of databases quote values, users and addresses.
 fn failed(what: &'static str) -> impl Fn(sqlx::Error) -> SourceError {
     move |error| match error {
         sqlx::Error::Database(error) => match error.code() {
             Some(code) if matches!(&*code, "28000" | "28P01") => {
-                SourceError::Failed("the sign-in was refused")
+                SourceError::SignIn("the sign-in was refused")
+            }
+            Some(code) if &*code == "42501" || is_denied_by_mysql(&*error) => {
+                SourceError::SignIn(what)
             }
             Some(code) => {
                 let code = code.chars().filter(char::is_ascii_alphanumeric).take(8);

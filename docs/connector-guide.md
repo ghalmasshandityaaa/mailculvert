@@ -21,9 +21,9 @@ The runner does the rest: concurrency, prefetch, rate, backoff, pause, drain, he
 3. **Settling.** `accept` acknowledges. `keeps_refused` is true if the source has a dead-letter destination; `refuse` then returns `true` only after that copy is confirmed. Without one, the runner quarantines a description first and calls `refusing`, then `accept`, for a source that answers somebody. Dropping a receipt must lead to a redelivery, or, where the source has none, be counted as a loss.
 4. **Leases.** If the source gives a message to others after a time, implement `lease` and `renew`. The gateway keeps messages for as long as its storage is down, so this happens in practice.
 5. **Egress.** Call `Server::check` before every connection and give the client only the addresses that it returns. The host of the settings stays the name in the certificate. No TLS means `internal_only`.
-6. **Errors.** Fixed texts and codes only: servers quote users, addresses and values.
+6. **Errors.** Fixed texts and codes only: servers quote users, addresses and values. Use `SourceError::SignIn` where the server refuses the credentials or their rights, and nowhere else: it raises an alert that says so.
 7. **Envelope attribute.** Where the source has headers, pass `mailculvert-envelope` as `Payload::envelope`; the body is then raw MIME. The contract reads it, and with it every address in `From` and `Sender`. A connector checks no senders itself.
-8. **Memory.** Nothing that a producer sends may end the process: the message was not acknowledged, so it would come back after each restart. Call `Payload::copy`, or move the body, so that a message above `Shared::limit` is refused before it is copied or parsed. The runner asks `receive` for no more than `Shared::at_once`, and for nothing while the gateway holds too much. A client that takes messages by itself gets `at_once` as its prefetch, and `Shared::share` limits what waits in an `Inbox`.
+8. **Memory.** Nothing that a producer sends may end the process: the message was not acknowledged, so it would come back after each restart. Call `Payload::copy`, or move the body, so that a message above `Shared::limit` is refused before it is copied or parsed. The runner asks `receive` for no more than `Shared::at_once`, and for nothing while the gateway holds too much. A client that takes messages by itself gets `at_once` as its prefetch, and `Memory::share` limits what waits in an `Inbox`. One that is asked learns its limit anew each time; one that is told once can follow `Memory::sources`.
 9. **Loss.** A source that can lose messages says when in `SourceForm::loss_warning`, which the health shows, and counts in `Session::lost` what the gateway itself had to drop.
 
 | Client | How it keeps the checked address |
@@ -40,7 +40,9 @@ The runner does the rest: concurrency, prefetch, rate, backoff, pause, drain, he
 
 All sources together may hold 256 MiB, or two of the largest messages if that is more. A source is asked for as many messages in one go as fit into its share of that, the total divided by the enabled sources, and at least for one. The largest message counts as twice `max_size` and 1 MiB, and never as less than 16 MiB. So `prefetch` is an upper limit, and a source with a smaller `max_size` may take more at once, up to that.
 
-This is a limit on what is asked for, not on what a server sends. The clients of RabbitMQ, Redis and MQTT read a message completely before they say how large it is, so what the server lets through counts. RabbitMQ 4 takes 16 MiB by default, RabbitMQ 3 up to 128 MiB (`max_message_size`), Redis 512 MiB (`proto-max-bulk-len`). Lower these where producers are not trusted. The one message that each source may always take adds up as well, so a workspace can have 50 sources.
+This is a limit on what is asked for, not on what a server sends. The clients of RabbitMQ and MQTT read a message completely before they say how large it is, so what the server lets through counts. RabbitMQ 4 takes 16 MiB by default, RabbitMQ 3 up to 128 MiB (`max_message_size`). Lower this where producers are not trusted. An entry of Redis can have 512 MiB, so scripts measure the entries there, and one that is too large is refused without ever leaving Redis.
+
+When sources are enabled or disabled, the shares change. A source that asks for messages itself (Redis, SQS, JetStream, the outbox tables) follows with its next request. RabbitMQ takes a new prefetch for a new consumer only, so the source cancels the old consumer and starts another one on the same connection. MQTT tells its limit when it connects, and the Kafka client has its own when it is made: these two keep the old one until the next connection. A change of the source, or a pause, makes a new one. The one message that each source may always take adds up as well, so a workspace can have 50 sources.
 
 MQTT packets are taken up to twice the gateway's largest message and 1 MiB. An MQTT 5 broker is told so and drops a larger message without telling anybody, as the protocol wants it. An MQTT 3.1.1 broker would send it after every connection, so the source stops with a problem that says so. Remove the message by ending the session at the broker, which drops everything else that waits in it, then pause and resume the source.
 
@@ -76,7 +78,9 @@ Kafka deletes messages after the retention time, read or not, and the connector 
 
 ## Redis
 
-Entries have the message in the field `payload`, and the envelope of raw MIME in `mailculvert-envelope`. Redis 7 is the oldest that works. The user needs `XINFO`, `XREAD`, `XREADGROUP`, `XAUTOCLAIM`, `XCLAIM`, `XPENDING`, `XACK`, `XGROUP`, `TYPE`, `EVAL` and, for the dead-letter stream, `XADD`.
+Entries have the message in the field `payload`, and the envelope of raw MIME in `mailculvert-envelope`. Redis 7 is the oldest that works. The user needs `XINFO`, `XLEN`, `XREADGROUP`, `XAUTOCLAIM`, `XCLAIM`, `XPENDING`, `XACK`, `XGROUP`, `TYPE`, `EVAL` and, for the dead-letter stream, `XADD` and `XRANGE`. New entries are looked for five times a second, because a blocking `XREAD` would send the next entry whatever its size.
+
+An entry that is too large goes to the dead-letter stream inside Redis, with its first 3,000 fields. In a cluster that works only when both streams are in the same slot, for example `{mail}` and `{mail}-refused`; otherwise the entry stays pending and the health of the source says so. While a script handles an entry of some hundred MiB, Redis answers nobody else.
 
 | Setting | What a crash of Redis can cost |
 |---|---|

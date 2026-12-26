@@ -393,10 +393,7 @@ impl Directory {
 
 /// The part of `grants` that needs no second factor. An instance-wide grant reaches into every workspace,
 /// so it needs one as soon as any workspace does.
-pub(super) fn without_second_factor(
-    grants: Vec<Grant>,
-    required: &super::SecondFactorRule,
-) -> Vec<Grant> {
+pub fn without_second_factor(grants: Vec<Grant>, required: &super::SecondFactorRule) -> Vec<Grant> {
     if required.instance {
         return Vec::new();
     }

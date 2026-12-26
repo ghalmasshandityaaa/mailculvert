@@ -18005,11 +18005,11 @@
               "string",
               "null"
             ],
-            "description": "Of the limit, account, source, credential or budget."
+            "description": "Of the limit, account, source, credential, token or budget."
           },
           "kind": {
             "type": "string",
-            "description": "`limit`, `queue`, `account`, `environment`, `source`, `credential`, `budget`, `disk`, `storage`,\n`audit_chain`, `metrics`, `backup` or `certificate`."
+            "description": "`limit`, `queue`, `account`, `environment`, `source`, `credential`, `service_token`, `budget`, `disk`,\n`storage`, `audit_chain`, `metrics`, `backup` or `certificate`."
           },
           "scope": {
             "type": "object",

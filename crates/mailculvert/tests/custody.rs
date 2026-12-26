@@ -7,358 +7,83 @@
 mod support;
 
 use std::{
-    collections::HashSet,
     fs,
     net::SocketAddr,
-    path::Path,
-    process::Output,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    path::{Path, PathBuf},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
+use mailculvert_store::Db;
 use reqwest::Method;
 use serde_json::{Value, json};
-use support::*;
-use testcontainers::{
-    ContainerAsync, GenericImage, ImageExt,
-    core::{ExecCommand, IntoContainerPort, WaitFor},
-    runners::AsyncRunner,
+use support::{world::*, *};
+use tokio::{
+    task::{LocalSet, spawn_local},
+    time::sleep,
 };
-use tokio::{task::JoinSet, time::sleep};
-
-const DATABASE_PASSWORD: &str = "canary-database";
-
-struct Server {
-    container: ContainerAsync<GenericImage>,
-    engine: &'static str,
-    port: u16,
-}
-
-impl Server {
-    async fn postgres() -> Self {
-        let container = GenericImage::new("postgres", "18")
-            .with_exposed_port(5432.tcp())
-            // The image starts the server once to set it up, and then for good.
-            .with_wait_for(WaitFor::message_on_stdout(
-                "PostgreSQL init process complete",
-            ))
-            .with_wait_for(WaitFor::message_on_stderr("ready to accept connections"))
-            .with_env_var("POSTGRES_PASSWORD", DATABASE_PASSWORD)
-            .start()
-            .await
-            .unwrap();
-        let port = container.get_host_port_ipv4(5432).await.unwrap();
-        let engine = "postgres";
-        Self {
-            container,
-            engine,
-            port,
-        }
-    }
-
-    async fn mysql() -> Self {
-        let ready = "port: 3306  MySQL Community Server";
-        let container = GenericImage::new("mysql", "8.4")
-            .with_exposed_port(3306.tcp())
-            .with_wait_for(WaitFor::message_on_stderr(ready))
-            .with_env_var("MYSQL_ROOT_PASSWORD", DATABASE_PASSWORD)
-            .with_env_var("MYSQL_DATABASE", "mail")
-            .with_startup_timeout(Duration::from_secs(120))
-            .start()
-            .await
-            .unwrap();
-        let port = container.get_host_port_ipv4(3306).await.unwrap();
-        let engine = "mysql";
-        Self {
-            container,
-            engine,
-            port,
-        }
-    }
-
-    async fn postgres_with(certificate: &str, key: &str) -> Self {
-        let start =
-            "install -o postgres -m 600 /key.pem /tls.key && install -o postgres /cert.pem /tls.crt
-                     exec docker-entrypoint.sh postgres -c ssl=on -c ssl_key_file=/tls.key \
-                     -c ssl_cert_file=/tls.crt";
-        let container = GenericImage::new("postgres", "18")
-            .with_entrypoint("sh")
-            .with_exposed_port(5432.tcp())
-            // During the setup it listens on a socket only.
-            .with_wait_for(WaitFor::message_on_stderr(
-                "listening on IPv4 address \"0.0.0.0\", port 5432",
-            ))
-            .with_copy_to("/cert.pem", certificate.as_bytes().to_vec())
-            .with_copy_to("/key.pem", key.as_bytes().to_vec())
-            .with_env_var("POSTGRES_PASSWORD", DATABASE_PASSWORD)
-            .with_cmd(["-c", start])
-            .start()
-            .await
-            .unwrap();
-        let port = container.get_host_port_ipv4(5432).await.unwrap();
-        let engine = "postgres";
-        Self {
-            container,
-            engine,
-            port,
-        }
-    }
-
-    async fn mysql_with(certificate: &str, key: &str) -> Self {
-        let container = GenericImage::new("mysql", "8.4")
-            .with_exposed_port(3306.tcp())
-            .with_wait_for(WaitFor::message_on_stderr(
-                "port: 3306  MySQL Community Server",
-            ))
-            .with_copy_to("/cert.pem", certificate.as_bytes().to_vec())
-            .with_copy_to("/key.pem", key.as_bytes().to_vec())
-            .with_env_var("MYSQL_ROOT_PASSWORD", DATABASE_PASSWORD)
-            .with_env_var("MYSQL_DATABASE", "mail")
-            .with_cmd(["--ssl-cert=/cert.pem", "--ssl-key=/key.pem"])
-            .with_startup_timeout(Duration::from_secs(120))
-            .start()
-            .await
-            .unwrap();
-        let port = container.get_host_port_ipv4(3306).await.unwrap();
-        let engine = "mysql";
-        Self {
-            container,
-            engine,
-            port,
-        }
-    }
-
-    fn target(&self) -> Value {
-        let (username, database) = match self.engine {
-            "postgres" => ("postgres", "postgres"),
-            _ => ("root", "mail"),
-        };
-        json!({ "kind": "server", "engine": self.engine, "host": "127.0.0.1", "port": self.port,
-            "database": database, "username": username, "password": DATABASE_PASSWORD, "tls": false,
-            "allow_internal_destination": true, "certificate_authorities": null })
-    }
-
-    fn url(&self) -> String {
-        let target = self.target();
-        let part = |name: &str| target[name].as_str().unwrap().to_owned();
-        let (user, database) = (part("username"), part("database"));
-        let engine = self.engine;
-        format!(
-            "{engine}://{user}:{DATABASE_PASSWORD}@127.0.0.1:{}/{database}",
-            self.port
-        )
-    }
-
-    async fn sql(&self, sql: &str) {
-        let command = match self.engine {
-            "postgres" => vec!["psql", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-c", sql],
-            _ => vec!["mysql", "-uroot", "-pcanary-database", "-e", sql],
-        };
-        let mut done = self
-            .container
-            .exec(ExecCommand::new(command))
-            .await
-            .unwrap();
-        let errors = done.stderr_to_vec().await.unwrap();
-        let code = done.exit_code().await.unwrap();
-        assert_eq!(code, Some(0), "{}", String::from_utf8_lossy(&errors));
-    }
-}
-
-#[track_caller]
-fn succeeded(output: &Output) -> String {
-    let errors = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{errors}");
-    String::from_utf8(output.stdout.clone()).unwrap()
-}
-
-#[track_caller]
-fn refused(output: &Output) -> String {
-    assert!(!output.status.success());
-    String::from_utf8(output.stderr.clone()).unwrap()
-}
-
-/// Submits until it is told to stop, over connections that it opens again when they end.
-struct Load {
-    clients: JoinSet<()>,
-    stop: Arc<AtomicBool>,
-    accepted: Arc<Mutex<Vec<(String, Instant)>>>,
-}
-
-impl Load {
-    fn start(gateway: &Gateway, installation: &Installation, login: &Login, name: &str) -> Self {
-        let (accepted, stop) = (Arc::default(), Arc::new(AtomicBool::new(false)));
-        let mut clients = JoinSet::new();
-        for client in 0..4 {
-            let (address, certificate) = (gateway.smtp, installation.certificate());
-            let (login, stop) = (login.clone(), Arc::clone(&stop));
-            let accepted: Arc<Mutex<Vec<(String, Instant)>>> = Arc::clone(&accepted);
-            let name = format!("{name}-{client}");
-            clients.spawn(async move {
-                let mut n = 0;
-                while !stop.load(Ordering::Relaxed) {
-                    let session = async {
-                        let mut smtp = Smtp::start_tls(address, &certificate).await?;
-                        smtp.try_sign_in(&login).await?;
-                        while !stop.load(Ordering::Relaxed) {
-                            // A new token for each try: without a 250 nobody knows about the last one.
-                            n += 1;
-                            let token = format!("{name}-{n}");
-                            let reply = smtp.send(&message(&token)).await?;
-                            if !reply.starts_with("250") {
-                                return Err(std::io::Error::other(reply));
-                            }
-                            accepted.lock().unwrap().push((token, Instant::now()));
-                            sleep(Duration::from_millis(20)).await;
-                        }
-                        std::io::Result::Ok(())
-                    };
-                    if session.await.is_err() {
-                        sleep(Duration::from_millis(50)).await;
-                    }
-                }
-            });
-        }
-        Self {
-            clients,
-            stop,
-            accepted,
-        }
-    }
-
-    async fn some_more(&self) {
-        let before = self.accepted.lock().unwrap().len();
-        eventually("more mail to be accepted", async || {
-            (self.accepted.lock().unwrap().len() >= before + 20).then_some(())
-        })
-        .await;
-    }
-
-    async fn end(mut self) -> Vec<(String, Instant)> {
-        self.stop.store(true, Ordering::Relaxed);
-        while let Some(done) = self.clients.join_next().await {
-            done.unwrap();
-        }
-        std::mem::take(&mut *self.accepted.lock().unwrap())
-    }
-}
-
-fn longest_gap(accepted: &[(String, Instant)]) -> Duration {
-    let mut times: Vec<_> = accepted.iter().map(|(_, at)| *at).collect();
-    times.sort();
-    let gaps = times.windows(2).map(|pair| pair[1] - pair[0]);
-    gaps.max().unwrap_or_default()
-}
-
-/// Like [`Api::get`], but waits while the gateway changes over.
-async fn storage(api: &mut Api) -> Value {
-    eventually("the storage page", async || {
-        let asked = api.try_call(Method::GET, "/api/v1/storage", Value::Null);
-        let (status, body) = asked.await.ok()?;
-        (status == 200).then_some(body)
-    })
-    .await
-}
-
-async fn begin(api: &mut Api, target: Value) -> String {
-    let body = json!({ "target": target });
-    let checked = api.post("/api/v1/storage/check", body.clone(), 200).await;
-    assert_eq!(checked["ok"], true, "{checked}");
-    let begun = api.post("/api/v1/storage/moves", body, 202).await;
-    begun["id"].as_str().unwrap().to_owned()
-}
-
-async fn state_is(api: &mut Api, id: &str, states: &[&str]) -> Value {
-    // After a kill, a lease of the dead process has to end first.
-    let patience = Duration::from_secs(150);
-    within(
-        patience,
-        &format!("the move to be {states:?}"),
-        async || {
-            let found = storage(api).await;
-            let moves = found["moves"].as_array().unwrap();
-            let this = moves.iter().find(|one| one["id"] == id)?.clone();
-            assert_ne!(this["state"], "failed", "{this}");
-            // The old gateway still answers right after the switch.
-            if this["state"] == "done" && found["active"] != this["target"] {
-                return None;
-            }
-            states.iter().any(|s| this["state"] == *s).then_some(this)
-        },
-    )
-    .await
-}
-
-async fn switch(api: &mut Api, id: &str) -> Value {
-    state_is(api, id, &["ready"]).await;
-    let path = format!("/api/v1/storage/moves/{id}/switch");
-    api.post(&path, Value::Null, 202).await;
-    state_is(api, id, &["done"]).await
-}
-
-/// Everything accepted has arrived once, or is held because nobody can know.
-async fn complete(api: &mut Api, mailpit: &Mailpit, accepted: &[String]) -> usize {
-    // A slow machine may take long for the backlog. What must not happen is that nothing arrives any more.
-    loop {
-        let arrived = mailpit.count().await;
-        let settled = eventually(
-            "the messages to settle, or one more to arrive",
-            async || {
-                for state in ["queued", "sending", "deferred", "queued", "sending"] {
-                    let path = format!("/api/v1/messages?state={state}&limit=1");
-                    let page = api.get(&path).await;
-                    if !page["items"].as_array().unwrap().is_empty() {
-                        return (mailpit.count().await > arrived).then_some(false);
-                    }
-                }
-                Some(true)
-            },
-        );
-        if settled.await {
-            break;
-        }
-    }
-    let mut held = HashSet::new();
-    for summary in api.list("/api/v1/messages?state=unknown&limit=200").await {
-        let path = format!("/api/v1/messages/{}", summary["id"].as_str().unwrap());
-        let id = api.get(&path).await["external_message_id"].clone();
-        let id = id.as_str().unwrap().trim_matches(['<', '>']);
-        held.insert(id.strip_suffix("@example.com").unwrap().to_owned());
-    }
-    let messages = mailpit.messages().await;
-    let is_lost = |token: &&String| !messages.contains_key(*token) && !held.contains(*token);
-    let lost: Vec<_> = accepted.iter().filter(is_lost).collect();
-    assert!(lost.is_empty(), "lost: {lost:?}");
-    let twice: Vec<_> = messages.iter().filter(|(_, ids)| ids.len() > 1).collect();
-    assert!(twice.is_empty(), "sent twice: {twice:?}");
-    held.len()
-}
-
-async fn limit(api: &mut Api) -> String {
-    let projects = api.get("/api/v1/projects").await;
-    let owner = json!({ "kind": "project", "id": projects["items"][0]["id"] });
-    let body = json!({ "owner": owner, "purpose": "cap", "unit": "messages", "cap": 1_000_000,
-        "period": { "kind": "rolling_24_hours" } });
-    let limit = api.post("/api/v1/limits", body, 201).await;
-    limit["id"].as_str().unwrap().to_owned()
-}
-
-async fn consumed(api: &mut Api, limit: &str) -> u64 {
-    let found = api.get(&format!("/api/v1/limits/{limit}")).await;
-    assert_eq!(found["reserved"], 0, "{found}");
-    found["consumed"].as_u64().unwrap()
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_data_moves_through_all_databases_while_mail_flows() {
-    let (postgres, mysql, mailpit) =
-        tokio::join!(Server::postgres(), Server::mysql(), Mailpit::start());
-    let mut installation = Installation::new("moves");
+    let servers = tokio::join!(Server::postgres(), Server::mysql(), Mailpit::start());
+    let servers = Rc::new(servers);
+    let installation = Installation::new("moves");
+    let file = installation.directory.join("data/mailculvert.db");
+    let test = async {
+        let test = move_through_all(Rc::clone(&servers), installation);
+        let Err(failure) = spawn_local(test).await else {
+            return;
+        };
+        // What the databases hold explains a failure that nobody can repeat.
+        println!("SQLite:\n{}", state_of_file(file).await);
+        for server in [&servers.0, &servers.1] {
+            println!("{}:", server.engine);
+            for sql in STATE {
+                println!("{}", server.ask(sql).await);
+            }
+        }
+        std::panic::resume_unwind(failure.into_panic());
+    };
+    LocalSet::new().run_until(test).await;
+}
+
+/// The role, the moves and the queue.
+const STATE: [&str; 3] = [
+    "SELECT role, gate, epoch FROM storage_role",
+    "SELECT id, state, problem, confirmed_at, pause_started_at, switched_at FROM storage_moves",
+    "SELECT state, reason, COUNT(*) AS n FROM jobs GROUP BY state, reason",
+];
+
+async fn state_of_file(file: PathBuf) -> String {
+    let read = async {
+        let db = Db::sqlite(&file).await.ok()?;
+        let mut tx = db.begin().await.ok()?;
+        let mut text = String::new();
+        for (sql, columns) in STATE.iter().zip([
+            &["role", "gate"][..],
+            &["id", "state", "problem"],
+            &["state", "reason"],
+        ]) {
+            for row in tx.rows(*sql, &[]).await.ok()? {
+                for column in columns {
+                    text += row.opt_text(column).ok()?.unwrap_or("-");
+                    text.push(' ');
+                }
+                if columns.contains(&"reason") {
+                    text += &row.int("n").ok()?.to_string();
+                }
+                text.push('\n');
+            }
+        }
+        Some(text)
+    };
+    read.await.unwrap_or_else(|| "cannot be read".to_owned())
+}
+
+async fn move_through_all(servers: Rc<(Server, Server, Mailpit)>, mut installation: Installation) {
+    let (postgres, mysql, mailpit) = &*servers;
     let gateway = installation.start().await;
-    let (mut api, login) = set_up(&mut installation, &gateway, &mailpit).await;
+    let (mut api, login) = set_up(&mut installation, &gateway, mailpit).await;
     let limit = limit(&mut api).await;
 
     let load = Load::start(&gateway, &installation, &login, "load");
@@ -385,7 +110,7 @@ async fn the_data_moves_through_all_databases_while_mail_flows() {
     let gap = longest_gap(&accepted);
     println!("{} accepted, longest gap {gap:?}", accepted.len());
     let tokens: Vec<_> = accepted.into_iter().map(|(token, _)| token).collect();
-    let held = complete(&mut api, &mailpit, &tokens).await;
+    let held = complete(&mut api, mailpit, &tokens).await;
     assert_eq!(held, 0, "an orderly change leaves no doubt");
     // Each message was counted once, in whichever database it was.
     assert_eq!(consumed(&mut api, &limit).await, mailpit.count().await);
@@ -393,17 +118,28 @@ async fn the_data_moves_through_all_databases_while_mail_flows() {
     let shown = succeeded(&installation.run("storage status"));
     assert!(shown.contains("as configured"), "{shown}");
     let path = format!("/api/v1/storage/moves/{last}/source");
+    let asked = Instant::now();
     let (status, body) = api.call(Method::DELETE, &path, Value::Null).await;
+    println!("the old data was deleted in {:?}", asked.elapsed());
     assert_eq!(status, 204, "{body}");
     assert!(gateway.terminate().await.0.success());
     installation.assert_no_secret_was_logged();
 }
 
-/// Kills the program in each phase of a move and starts it again, with the configuration of the beginning.
 #[tokio::test(flavor = "multi_thread")]
-async fn killed_while_the_data_moves() {
-    let (postgres, mailpit) = tokio::join!(Server::postgres(), Mailpit::start());
-    let mut installation = Installation::new("killed-moving");
+async fn killed_while_the_data_moves_to_and_from_postgres() {
+    killed_while_the_data_moves(Server::postgres().await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn killed_while_the_data_moves_to_and_from_mysql() {
+    killed_while_the_data_moves(Server::mysql().await).await;
+}
+
+/// Kills the program in each phase of a move and starts it again, with the configuration of the beginning.
+async fn killed_while_the_data_moves(server: Server) {
+    let mailpit = Mailpit::start().await;
+    let mut installation = Installation::new(&format!("killed-moving-{}", server.engine));
     let mut gateway = installation.start().await;
     let (mut api, login) = set_up(&mut installation, &gateway, &mailpit).await;
     let limit = limit(&mut api).await;
@@ -420,7 +156,7 @@ async fn killed_while_the_data_moves() {
             .to_lowercase()
             .contains("sqlite");
         let target = if is_in_file {
-            postgres.target()
+            server.target()
         } else {
             json!({ "kind": "sqlite" })
         };

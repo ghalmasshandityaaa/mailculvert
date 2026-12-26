@@ -50,7 +50,7 @@ pub use factors::{
     Factor, FactorUse, PasskeyAnswer, PasskeyChallenge, StoredPasskey, TotpEnrollment,
 };
 pub use invitations::{InvitationDraft, Invited};
-pub use members::{Held, RoleDraft};
+pub use members::{Held, RoleDraft, without_second_factor};
 pub use recovery::RecoveryCode;
 pub use service_accounts::{IssuedServiceToken, ServiceTokenDraft};
 pub use sessions::{RECENT, SecondFactorNeed, Session, SignedIn, User};

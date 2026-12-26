@@ -410,6 +410,25 @@ pub async fn members_and_sending_servers_are_those_of_now(backend: &Backend) {
         (ids[0], "ann@example.com")
     );
     assert_eq!(ann.grants[0].scope(), workspace(&site));
+    // Rights that a session would withhold bring no notices either.
+    let count = async || site.store.members().await.unwrap().len();
+    let rule = async |sql, required: bool| {
+        exec(&site.store, sql, &args![required]).await;
+    };
+    let of_workspace = "UPDATE workspaces SET require_second_factor = ?";
+    let of_instance = "UPDATE identity_settings SET require_second_factor = ?";
+    for sql in [of_workspace, of_instance] {
+        rule(sql, true).await;
+        assert_eq!(count().await, 0, "{sql}");
+        rule(sql, false).await;
+        assert_eq!(count().await, 1, "{sql}");
+    }
+    rule(of_instance, true).await;
+    let passkey =
+        "INSERT INTO passkeys (id, user_id, name, credential_sha256, document, created_at)
+                   VALUES ('pk1', ?, 'key', 'digest', '{}', 0)";
+    exec(&site.store, passkey, &args![ids[0]]).await;
+    assert_eq!(count().await, 1);
     let servers = site.store.sending_servers().await.unwrap();
     assert_eq!(servers.len(), 1);
     assert_eq!(servers[0].host, "smtp.example");
@@ -447,7 +466,31 @@ pub async fn facts_come_from_the_tables(backend: &Backend) {
     let accounts = snapshot.accounts.unwrap();
     assert_eq!(accounts[0].about.subject, Subject::Account(site.account));
     let credentials = snapshot.credentials.unwrap();
+    assert_eq!(credentials.len(), 1);
     assert_eq!(credentials[0].expires_at, Some(at(1_000_000)));
+    let account = "INSERT INTO service_accounts (id, workspace_id, name, created_at)
+                   VALUES ('sva1', ?, 'Deploy', 0)";
+    exec(&site.store, account, &args![site.tenant.workspace]).await;
+    let mut tokens = Vec::new();
+    for (name, revoked_at) in [("ended", None), ("revoked", Some(at(5)))] {
+        let token = new_id!(ServiceTokenId);
+        let new = "INSERT INTO service_account_tokens
+                     (id, service_account_id, name, lookup, verifier, allowed_networks, created_at, expires_at, revoked_at)
+                   VALUES (?, 'sva1', ?, ?, ?, '[]', 0, ?, ?)";
+        let values = args![token, name, name, &[0_u8][..], at(10), revoked_at];
+        exec(&site.store, new, &values).await;
+        tokens.push(token);
+    }
+    let facts = site.store.alert_facts(at(60)).await.unwrap();
+    let credentials = facts.snapshot.credentials.unwrap();
+    assert_eq!(credentials.len(), 2, "not the one that was revoked");
+    assert_eq!(
+        credentials[1].about.subject,
+        Subject::ServiceToken(tokens[0])
+    );
+    assert_eq!(credentials[1].about.scope, workspace(&site));
+    assert_eq!(credentials[1].about.name, "Deploy, ended");
+    assert_eq!(credentials[1].expires_at, Some(at(10)));
     assert!(snapshot.unknown_outcomes.unwrap().is_empty());
     assert!(snapshot.dead_letters.unwrap().is_empty());
     let mut sending: Vec<_> = facts.sending.iter().map(|(tenant, _)| *tenant).collect();

@@ -128,7 +128,7 @@ pub(crate) fn client(source: &StoredSource, shared: &Shared) -> Outcome<Box<dyn 
             "This is a topic without wildcards that the source does not read.",
         ));
     }
-    let max_packet = max_source_size(shared.config.max_size).saturating_add(HEADER_ROOM);
+    let max_packet = max_source_size(shared.max_size()).saturating_add(HEADER_ROOM);
     Ok(Box::new(Mqtt {
         server: settings.server()?,
         username: settings.text("username")?,
@@ -144,7 +144,7 @@ pub(crate) fn client(source: &StoredSource, shared: &Shared) -> Outcome<Box<dyn 
         refuses_keyless: settings.text("without_key")? != "accept",
         dead_letters: dead_letters.map(Arc::from),
         prefetch: u16::try_from(shared.at_once_of(&source.record, max_packet)).unwrap_or(u16::MAX),
-        share: shared.share(),
+        share: shared.memory.share(),
         limit: shared.limit(&source.record),
         max_packet: u32::try_from(max_packet).map_or(MAX_PACKET, |size| size.min(MAX_PACKET)),
         egress: shared.egress.clone(),
@@ -391,7 +391,8 @@ impl Mqtt {
 }
 
 const REFUSED: SourceError =
-    SourceError::Failed("the MQTT broker refused the sign-in or the client ID");
+    SourceError::Failed("the MQTT broker refused the connection or the client ID");
+const SIGN_IN: SourceError = SourceError::SignIn("the MQTT broker refused the sign-in");
 const TAKEN_OVER: SourceError =
     SourceError::Failed("another client connected with the same client ID");
 const TOO_LARGE: SourceError = SourceError::Final(
@@ -411,6 +412,12 @@ fn problem_io(error: &io::Error) -> SourceError {
 /// Fixed texts: a broker may send a reason of its own.
 fn problem_v5(error: &v5::ConnectionError) -> SourceError {
     match error {
+        v5::ConnectionError::ConnectionRefused(
+            v5::ConnectReturnCode::BadUserNamePassword
+            | v5::ConnectReturnCode::NotAuthorized
+            | v5::ConnectReturnCode::Banned
+            | v5::ConnectReturnCode::BadAuthenticationMethod,
+        ) => SIGN_IN,
         v5::ConnectionError::ConnectionRefused(_) => REFUSED,
         v5::ConnectionError::Tls(_) => SourceError::Failed(TLS_FAILED),
         v5::ConnectionError::Io(error) => problem_io(error),
@@ -427,6 +434,9 @@ fn problem_v5(error: &v5::ConnectionError) -> SourceError {
 
 fn problem_v4(error: &v4::ConnectionError) -> SourceError {
     match error {
+        v4::ConnectionError::ConnectionRefused(
+            v4::ConnectReturnCode::BadUserNamePassword | v4::ConnectReturnCode::NotAuthorized,
+        ) => SIGN_IN,
         v4::ConnectionError::ConnectionRefused(_) => REFUSED,
         v4::ConnectionError::Tls(_) => SourceError::Failed(TLS_FAILED),
         v4::ConnectionError::MqttState(v4::StateError::Deserialization(

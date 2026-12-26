@@ -6,6 +6,8 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 # Each of these runs a database or a broker, and together they would need too much memory.
 connector-containers = { max-threads = 3 }
 store-containers = { max-threads = 2 }
+# Each starts the real program, some of them with databases, and measures how it does.
+processes = { max-threads = 3 }
 
 [[profile.default.overrides]]
 filter = 'package(mailculvert-connectors) and test(containers::)'
@@ -24,7 +26,7 @@ slow-timeout = { period = "120s", terminate-after = 5 }
 filter = 'package(mailculvert-connectors) and test(kafka::containers::)'
 slow-timeout = { period = "120s", terminate-after = 5 }
 
-# Every case one after the other: MySQL took 13 minutes on a busy machine.
+# All cases of a server in one test. MySQL needs about 150 seconds.
 [[profile.default.overrides]]
 filter = 'package(mailculvert-store) and test(containers::)'
 test-group = "store-containers"
@@ -33,4 +35,15 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 # Kills a process at each of several hundred steps.
 [[profile.default.overrides]]
 filter = 'package(mailculvert-store) and test(killed_at_every_step)'
+slow-timeout = { period = "120s", terminate-after = 5 }
+
+# Faults of disks and servers, and a build of the next version. Only at night.
+[[profile.default.overrides]]
+filter = 'package(mailculvert) and binary(faults)'
+test-group = "processes"
+slow-timeout = { period = "120s", terminate-after = 10 }
+
+[[profile.default.overrides]]
+filter = 'package(mailculvert) and kind(test)'
+test-group = "processes"
 slow-timeout = { period = "120s", terminate-after = 5 }

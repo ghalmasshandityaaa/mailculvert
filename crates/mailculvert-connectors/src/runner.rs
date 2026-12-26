@@ -64,6 +64,7 @@ impl Gauge {
             state: SourceState::Connecting,
             since: now,
             problem: None,
+            credentials_refused: false,
             lag: None,
             in_flight: 0,
             accepted: 0,
@@ -90,6 +91,7 @@ impl Gauge {
             }
             health.state = state;
             health.problem = problem;
+            health.credentials_refused = false;
         });
     }
 }
@@ -268,6 +270,9 @@ impl Runner {
             failures += 1;
             tracing::warn!(event = "source.failed", source = %self.record.id, %error);
             self.enter(SourceState::Failing, Some(error.to_string()));
+            let is_refused = matches!(error, SourceError::SignIn(_));
+            self.gauge
+                .change(|health| health.credentials_refused = is_refused);
             if matches!(error, SourceError::Final(_)) {
                 self.until_not(Wish::Run, desired).await;
                 failures = 0;

@@ -2,7 +2,7 @@
 //! rest `None`: a rule about something unknown neither opens nor resolves anything.
 
 use mailculvert_domain::{
-    id::{AccountId, CredentialId, LimitId, SourceId, WorkspaceId},
+    id::{AccountId, CredentialId, LimitId, ServiceTokenId, SourceId, WorkspaceId},
     permission::{Grant, Permission, PermissionSet, Scope},
     state::{AccountHealth, BreakerState},
     submission::{MessageClass, TenantScope},
@@ -23,6 +23,7 @@ pub enum Subject {
     Environment(TenantScope),
     Source(SourceId),
     Credential(CredentialId),
+    ServiceToken(ServiceTokenId),
     Budget(LimitId),
     Disk,
     Storage,
@@ -43,6 +44,7 @@ impl Subject {
             Self::Environment(_) => Permission::RouteRead,
             Self::Source(_)
             | Self::Credential(_)
+            | Self::ServiceToken(_)
             | Self::Disk
             | Self::Storage
             | Self::AuditChain
@@ -175,8 +177,8 @@ pub struct DiskFact {
     pub reserve_bytes: u64,
 }
 
-/// A credential of a client or the certificate of the gateway, which end by themselves, or something that a
-/// provider refused.
+/// A credential of a client or the certificate of the gateway, which end by themselves, or an account or a source
+/// whose credentials are refused.
 #[derive(Clone, Debug)]
 pub struct CredentialFact {
     pub about: About,

@@ -10,7 +10,7 @@ use mailculvert_alerts::{
 };
 use mailculvert_app::{
     admin::{Changing, Reading},
-    identity::{Actor, AuditEntry},
+    identity::{Actor, AuditEntry, without_second_factor},
     ports::StoreError,
     sources::StoredSecrets,
 };
@@ -33,6 +33,7 @@ use crate::{
     dialect::{Arg, Dialect, Row, Tx, args, marks},
     directory::grants_within,
     error::Fault,
+    identity::{USER, second_factor_rule},
     scope::Place,
     signed,
 };
@@ -433,22 +434,32 @@ impl Store {
 
     async fn load_alert_members(&self) -> Result<Vec<Member>, Fault> {
         let mut tx = self.db.read().await?;
-        let sql = "SELECT u.id, u.email FROM users u WHERE u.disabled_at IS NULL ORDER BY u.id";
+        let sql = format!("SELECT {USER} FROM users u WHERE u.disabled_at IS NULL ORDER BY u.id");
         let users = tx.rows(sql, &[]).await?;
-        let ids = users.iter().map(|row| Ok(row.text("id")?.to_owned()));
+        let required = second_factor_rule(&mut tx).await?;
+        let ids = users.iter().map(|row| Ok(row.text("user_id")?.to_owned()));
         let ids = ids.collect::<Result<Vec<_>, Fault>>()?;
         let mut grants = grants_within(&mut tx, "user", ids, &[Scope::Instance]).await?;
         let mut members = Vec::with_capacity(grants.len());
         for user in &users {
-            let Some(grants) = grants.remove(user.text("id")?) else {
+            let Some(grants) = grants.remove(user.text("user_id")?) else {
                 continue;
             };
+            let grants = grants.into_iter().map(|record| record.grant).collect();
+            // The same rights as after a sign-in.
+            let grants = match user.flag("second_factor")? {
+                true => grants,
+                false => without_second_factor(grants, &required),
+            };
+            if grants.is_empty() {
+                continue;
+            }
             // Whoever signs in with something that no mail can reach gets none.
             if let Ok(address) = user.text("email")?.parse() {
                 members.push(Member {
-                    user: user.parse("id")?,
+                    user: user.parse("user_id")?,
                     address,
-                    grants: grants.into_iter().map(|record| record.grant).collect(),
+                    grants,
                 });
             }
         }

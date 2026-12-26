@@ -370,6 +370,10 @@ impl<'a, S: DispatchStore, P: PayloadStore, A: Providers> Run<'a, S, P, A> {
         } else {
             BreakerSignal::of(outcome, level)
         };
+        let mut permit = permit;
+        if !ours {
+            permit.note_credentials(outcome);
+        }
         permit.finish(signal, now);
 
         // Settle first and change the local state after it, so that the local state is never

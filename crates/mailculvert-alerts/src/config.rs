@@ -191,7 +191,8 @@ impl Configuration {
     }
 }
 
-/// A user who can sign in, with all grants, also expired ones.
+/// A user who can sign in, with the grants that count without a second factor if there is none, also expired
+/// ones.
 #[derive(Clone, Debug)]
 pub struct Member {
     pub user: UserId,
