@@ -1,7 +1,10 @@
 import { createContext, useContext, useEffect, useState, type ComponentProps, type ReactNode } from 'react'
+import { flushSync } from 'react-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { ActionDialog } from '@/components/action-dialog'
 import { Field } from '@/components/page'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import { api, ApiError, type FieldError } from '@/lib/api'
 import { fieldOf } from '@/lib/forms'
 import type { Alerting, Inputs } from '@/lib/types'
@@ -38,6 +41,11 @@ export function FormGroup({ name, label, hint, children }: { name: string; label
       {problem && <p className="text-xs text-destructive">{problem}</p>}
     </fieldset>
   )
+}
+
+/** The reason that goes into the audit trail. */
+export function ReasonField() {
+  return <FormField name="reason" label="Reason" hint="Kept in the audit trail. Do not include an email address.">{(c) => <Input {...c} required maxLength={190} autoComplete="off" />}</FormField>
 }
 
 export function CheckField({ name, label, hint, ...input }: { name: string; label: ReactNode; hint?: ReactNode } & Omit<ComponentProps<'input'>, 'name' | 'type'>) {
@@ -81,35 +89,56 @@ function explain(error: unknown): unknown {
   return say(['Nothing was saved.', ...(elsewhere.length < error.errors.length ? ['Correct the marked fields.'] : []), ...new Set(elsewhere.map((e) => e.message))].join(' '))
 }
 
-type FormProps<T> = Omit<ComponentProps<typeof ActionDialog<T>>, 'reason'> & {
+type FormProps<T, R = never> = Omit<ComponentProps<typeof ActionDialog<T>>, 'reason' | 'prepare' | 'run'> & {
   /** For a change of something that has one. It is what `run` puts into If-Match. */
   version?: number
+  /** A step before the change: the server says what it would do, and the person gives the reason. */
+  review?: { confirm: string; ask: (form: FormData) => Promise<R>; show: (answer: R) => ReactNode }
+  run: (form: FormData, reviewed?: R) => Promise<T>
 }
 
+const focus = (node: HTMLElement | null) => node?.focus()
+
 /** A form that marks the fields the server refuses, and never saves over what somebody else changed meanwhile. */
-export function FormDialog<T>({ version, run, children, ...dialog }: FormProps<T>) {
+export function FormDialog<T, R = never>({ version, review, run, confirm, children, ...dialog }: FormProps<T, R>) {
   const client = useQueryClient()
   const [problems, setProblems] = useState<FieldError[]>([])
-  const [clear] = useState(() => () => setProblems([]))
+  const [reviewed, setReviewed] = useState<{ answer: R }>()
+  const [clear] = useState(() => () => { setProblems([]); setReviewed(undefined) })
   useEffect(() => {
     if (problems.length > 0) document.querySelector<HTMLElement>('[role="dialog"] [aria-invalid="true"]')?.focus()
   }, [problems])
-  async function attempt(form: FormData): Promise<T> {
+  async function attempt<V>(form: FormData, step: (form: FormData) => Promise<V>): Promise<V> {
     setProblems([])
     try {
       if (version !== undefined && Number(form.get('version')) !== version) throw new ApiError(412, 'conflict', '', null)
-      return await run(form)
+      return await step(form)
     } catch (error) {
       if (error instanceof ApiError) {
         setProblems(error.errors)
+        // What is wrong has to be corrected in the form.
+        if (error.errors.some((e) => fieldOf(e.path) !== 'reason')) setReviewed(undefined)
         if (error.status === 412) void client.invalidateQueries()
       }
       throw explain(error)
     }
   }
   return (
-    <ActionDialog<T> {...dialog} run={attempt}>
-      <Problems value={problems}><Opened version={version} onOpen={clear}>{children}</Opened></Problems>
+    <ActionDialog<T> {...dialog} confirm={review && !reviewed ? review.confirm : confirm} run={(form) => attempt(form, () => run(form, reviewed?.answer))}
+      prepare={review && !reviewed ? (form) => attempt(form, async () => setReviewed({ answer: await review.ask(form) })) : undefined}>
+      <Problems value={problems}>
+        <Opened version={version} onOpen={clear}>{review ? <div hidden={reviewed !== undefined} className="space-y-4">{children}</div> : children}</Opened>
+        {review && reviewed && (
+          <>
+            <div ref={focus} tabIndex={-1} role="group" aria-label="What this does" className="space-y-3 outline-none">{review.show(reviewed.answer)}</div>
+            <ReasonField />
+            {children && <Button type="button" variant="outline" className="mr-2" onClick={({ currentTarget: { form } }) => {
+              flushSync(() => setReviewed(undefined))
+              form?.querySelector<HTMLElement>('input:not([type=hidden]), select')?.focus()
+            }}>Back</Button>}
+          </>
+        )}
+      </Problems>
     </ActionDialog>
   )
 }

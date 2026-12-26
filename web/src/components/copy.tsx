@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Check, Copy } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 
 export function CopyValue({ label, value }: { label: string; value: string }) {
   const [copied, setCopied] = useState(false)
@@ -20,5 +21,18 @@ export function CopyValue({ label, value }: { label: string; value: string }) {
       </Button>
       <span role="status" className="sr-only">{copied ? 'Copied' : ''}</span>
     </div>
+  )
+}
+
+/** A secret that the server does not give out again. */
+export function ShownOnce({ title, text, label, value, onClose }: { title: string; text: string; label: string; value: string | undefined; onClose: () => void }) {
+  return (
+    <Dialog open={value !== undefined} onOpenChange={(open) => !open && onClose()}>
+      <DialogContent>
+        <DialogHeader><DialogTitle>{title}</DialogTitle><DialogDescription>{text}</DialogDescription></DialogHeader>
+        {value && <CopyValue label={label} value={value} />}
+        <Button onClick={onClose}>Done</Button>
+      </DialogContent>
+    </Dialog>
   )
 }

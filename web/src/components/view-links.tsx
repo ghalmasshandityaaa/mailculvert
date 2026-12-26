@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react'
 import { Link } from '@tanstack/react-router'
 
 /** The parts of a page. Each is a link, so a copied address opens the same part. */
-export function ViewLinks({ label, to, views, current }: { label: string; to: '/sources' | '/incidents'; views: (readonly [string, string])[]; current: string }) {
+export function ViewLinks({ label, to, views, current }: { label: string; to: '/sources' | '/incidents' | '/quotas' | '/settings'; views: (readonly [string, string])[]; current: string }) {
   const nav = useRef<HTMLElement>(null)
   // On a phone the current part can lie outside the row.
   useEffect(() => nav.current?.querySelector('[aria-current=page]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }), [current])

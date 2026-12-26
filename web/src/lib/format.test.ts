@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { formatAge, formatBytes, formatDuration, humanize } from './format'
+import { formatAge, formatBytes, formatDuration, humanize, showTimesIn, startOfDay } from './format'
 
 test('durations keep the unit an operator reads', () => {
   expect(formatDuration(42.4)).toBe('42 ms')
@@ -21,6 +21,14 @@ test('ages point backwards for the past and forwards for schedules', () => {
   const now = Date.parse('2026-01-01T12:00:00Z')
   expect(formatAge('2026-01-01T10:00:00Z', now)).toMatch(/ago/)
   expect(formatAge('2026-01-01T14:00:00Z', now)).toMatch(/in/)
+})
+
+test('a day begins and ends in the zone of the settings, also when the clocks change', () => {
+  showTimesIn('Europe/Berlin')
+  expect(startOfDay('2026-03-29')).toBe('2026-03-28T23:00:00.000Z')
+  expect(startOfDay('2026-03-29', 1)).toBe('2026-03-29T22:00:00.000Z')
+  showTimesIn('Mars/Base')
+  expect(startOfDay('2026-01-01')).toBe('2025-12-31T23:00:00.000Z')
 })
 
 test('codes read as words', () => {

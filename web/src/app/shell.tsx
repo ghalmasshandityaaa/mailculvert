@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, Navigate, Outlet, useLocation, useNavigate } from '@tanstack/react-router'
-import { Ban, Building2, ChartLine, Code, Database, Gauge, Globe, Inbox, KeyRound, LayoutDashboard, Logs, LogOut, Mail, Menu, Monitor, Moon, Plug, Route, ScrollText, Search, Server, Settings, Siren, Sun, UserRound, Users } from 'lucide-react'
+import { Ban, Building2, ChartLine, Code, Database, Gauge, Globe, Inbox, KeyRound, LayoutDashboard, Logs, LogOut, Mail, Menu, Monitor, Moon, Plug, Route, ScrollText, Search, Server, Settings, Siren, Sun, UserRound, UserSearch, Users } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Command, CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from '@/components/ui/command'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
@@ -31,6 +31,7 @@ const pages = [
   { to: '/audit', label: 'Audit trail', icon: ScrollText, needs: 'audit.read', group: 'Operating' },
   { to: '/logs', label: 'Gateway log', icon: Logs, needs: 'settings.manage', group: 'Operating' },
   { to: '/members', label: 'Members', icon: Users, needs: 'member.manage', group: 'Operating' },
+  { to: '/personal-data', label: 'Personal data', icon: UserSearch, needs: 'personal_data.manage', group: 'Operating' },
   { to: '/workspaces', label: 'Workspaces', icon: Building2, needs: 'project.manage', group: 'Operating' },
   { to: '/data', label: 'Data and recovery', icon: Database, needs: 'backup.manage', group: 'Operating' },
   { to: '/settings', label: 'Settings', icon: Settings, needs: 'settings.manage', group: 'Operating' },
@@ -172,7 +173,8 @@ export function Shell() {
         {setup.data && setup.data.state !== 'complete' && pathname !== '/setup' && session?.second_factor !== 'enroll' && (
           <p className="border-b px-4 py-1.5 text-sm md:px-6">Sending is not set up yet. <Link to="/setup" className="font-medium text-primary underline underline-offset-2">Continue setup</Link></p>
         )}
-        <div className="min-h-0 flex-1 overflow-auto">{session?.second_factor === 'enroll' && pathname !== '/account' ? <Navigate to="/account" /> : <Outlet />}</div>
+        {/* The key draws every time on the page again when the zone changes. */}
+        <div className="min-h-0 flex-1 overflow-auto">{session?.second_factor === 'enroll' && pathname !== '/account' ? <Navigate to="/account" /> : <Outlet key={session?.time_zone} />}</div>
       </main>
       <CommandDialog open={palette} onOpenChange={setPalette} title="Search" description="Go to a page or change the theme">
         <Command>

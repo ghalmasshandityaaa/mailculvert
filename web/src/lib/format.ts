@@ -1,17 +1,30 @@
-const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' })
-const clock = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3 })
+import { fromLocal, isZone, localZone } from './period'
+import type { Money } from './types'
+
+const formatsIn = (timeZone: string) => ({
+  timeZone,
+  dateTime: new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium', timeZone }),
+  clock: new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3, timeZone }),
+})
+let shown = formatsIn(localZone)
+/** The zone of the settings. Until it is known, and when this browser does not know it, that of the browser counts. */
+export function showTimesIn(zone: string) {
+  if (zone && isZone(zone)) shown = formatsIn(zone)
+}
+
 const relative = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto', style: 'short' })
 
-export const formatDateTime = (iso: string) => dateTime.format(new Date(iso))
-export const formatClock = (iso: string) => clock.format(new Date(iso))
+export const formatDateTime = (iso: string) => shown.dateTime.format(new Date(iso))
+export const formatClock = (iso: string) => shown.clock.format(new Date(iso))
 
-/** A date from an address bar as the local start of that day. A complete time stays as it is. */
+/** A date from an address bar as the start of that day in the zone of the times shown. A complete time stays as it is. */
 export function startOfDay(date: string | undefined, plusDays = 0): string | undefined {
   if (!date || !/^\d{4}-\d\d-\d\d$/.test(date)) return date
-  const day = new Date(`${date}T00:00:00`)
-  day.setDate(day.getDate() + plusDays)
-  return day.toISOString()
+  return new Date(fromLocal(Date.parse(`${date}T00:00:00Z`) + plusDays * 86_400_000, shown.timeZone)).toISOString()
 }
+
+/** What a `datetime-local` control holds, read in the zone of the times shown. */
+export const readLocalTime = (local: string) => new Date(fromLocal(Date.parse(`${local}Z`), shown.timeZone)).toISOString()
 
 export function formatAge(iso: string, now = Date.now()): string {
   const seconds = Math.round((new Date(iso).getTime() - now) / 1000)
@@ -37,6 +50,12 @@ export function formatBytes(bytes: number): string {
   if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KiB`
   if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`
   return `${(bytes / 1024 ** 3).toFixed(1)} GiB`
+}
+
+/** Prices of single messages are far below one unit, so small amounts show more digits. */
+export function formatMoney({ micros, currency }: Money): string {
+  const amount = micros / 1_000_000
+  return new Intl.NumberFormat(undefined, { style: 'currency', currency, maximumFractionDigits: Math.abs(amount) < 1 ? 6 : 2 }).format(amount)
 }
 
 export const humanize = (code: string) => {

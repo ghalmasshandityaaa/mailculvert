@@ -2,7 +2,7 @@ import { useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { getRouteApi, Link } from '@tanstack/react-router'
 import { ActionDialog } from '@/components/action-dialog'
-import { CopyValue } from '@/components/copy'
+import { ShownOnce } from '@/components/copy'
 import { PagedList, type Column } from '@/components/data-list'
 import { NativeSelect } from '@/components/native-select'
 import { Field, PageHeader } from '@/components/page'
@@ -174,18 +174,6 @@ function Roles() {
         { name: 'Actions', width: '10rem', cell: (r) => canManage && here && <span className="flex gap-1"><RoleDialog role={r} workspaceId={here.workspace_id} /><ActionDialog trigger="Delete" about={r.name} title={`Delete ${r.name}`} confirm="Delete" destructive description="A role that somebody has cannot be deleted." run={() => api(`/roles/${r.id}`, { method: 'DELETE' })} done={() => `${r.name} deleted`} /></span> },
       ]} />
     </>
-  )
-}
-
-function ShownOnce({ title, text, label, value, onClose }: { title: string; text: string; label: string; value: string | undefined; onClose: () => void }) {
-  return (
-    <Dialog open={value !== undefined} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent>
-        <DialogHeader><DialogTitle>{title}</DialogTitle><DialogDescription>{text}</DialogDescription></DialogHeader>
-        {value && <CopyValue label={label} value={value} />}
-        <Button onClick={onClose}>Done</Button>
-      </DialogContent>
-    </Dialog>
   )
 }
 
