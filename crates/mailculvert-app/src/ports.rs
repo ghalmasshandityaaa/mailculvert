@@ -83,6 +83,10 @@ pub trait PayloadStore: Send + Sync + 'static {
     /// The returned source checks integrity while it streams: a damaged chunk is an error, never short data.
     fn source(&self, payload: SealedPayload, tenant: TenantScope) -> impl PayloadSource + 'static;
 
+    /// Removes the body of a submission that is certainly not stored. If the answer to a commit was lost, the
+    /// message may exist, and its body must stay.
+    fn discard(&self, id: PayloadId) -> impl Future<Output = Result<(), StoreError>> + Send;
+
     /// Removes spool files that no payload row refers to and that are older than the grace period.
     fn remove_orphans(
         &self,

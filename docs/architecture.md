@@ -77,7 +77,7 @@ For SMTP and REST, the same transaction reads the credential again: an SMTP sess
 
 Recovery:
 
-- A spool file with no payload row and older than one hour is an orphan and is deleted.
+- The file of a message that is certainly not stored is deleted at once. When the answer to the commit was lost, it stays. A spool file with no payload row and older than one hour is an orphan and is deleted.
 - A payload row whose file is missing or fails authentication moves its job to `dead` with reason `payload_integrity` and raises an incident. It is never skipped silently.
 - Retention never deletes a payload whose job is not terminal. It deletes a body `body_days` after the last message that uses it has ended, and a replay uses the body of its original. The message with its recipients, attempts and events goes after `history_days` (section 14).
 

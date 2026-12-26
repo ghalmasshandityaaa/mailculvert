@@ -501,6 +501,7 @@ where
         let now = self.clock.now();
         let submission_id = SubmissionId::new(now, self.random());
         let size = payload.plain_size;
+        let file = payload.inline.is_none().then_some(payload.id);
         let accepted = SubmissionStore::accept(
             &*self.store,
             AcceptRequest {
@@ -524,6 +525,16 @@ where
             },
         )
         .await;
+        // Refused and repeated messages must not fill the disk until the regular clean-up.
+        let may_be_stored = matches!(
+            accepted,
+            Ok(Accepted::Created { .. }) | Err(StoreError::Unavailable(_))
+        );
+        if let Some(file) = file.filter(|_| !may_be_stored)
+            && let Err(error) = self.payloads.discard(file).await
+        {
+            tracing::warn!(event = "payload.not_discarded", %error);
+        }
         let accepted = accepted.map_err(|error| match error {
             // The commit may have gone through before the connection broke.
             StoreError::Unavailable(_) => SubmitError::Unconfirmed(error.into()),

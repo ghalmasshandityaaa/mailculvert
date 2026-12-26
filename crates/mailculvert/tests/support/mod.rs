@@ -131,15 +131,17 @@ impl Installation {
 
     /// The arguments are separated by spaces.
     fn command(&self, arguments: &str) -> Command {
-        const PROGRAM: &str = env!("CARGO_BIN_EXE_mailculvert");
-        let mut command = Command::new(PROGRAM);
+        // Every step replaces the one before, so the process stays the child of the test.
+        let mut words: Vec<OsString> = Vec::new();
         if let Some(hosts) = &self.hosts {
-            // Every step replaces the one before, so the process stays the child of the test.
-            command = Command::new("/usr/bin/unshare");
             let mount = "/bin/mount --bind \"$0\" /etc/hosts && exec \"$@\"";
-            command.args(["-rm", "/bin/sh", "-c", mount]).arg(hosts);
-            command.arg(PROGRAM);
+            words.extend(["/usr/bin/unshare", "-rm", "/bin/sh", "-c", mount].map(Into::into));
+            words.push(hosts.into());
         }
+        words.extend(self.through.iter().cloned());
+        words.push(self.program.clone().into());
+        let mut command = Command::new(&words[0]);
+        command.args(&words[1..]);
         command.env_clear().envs(&self.settings);
         command.args(arguments.split(' '));
         command

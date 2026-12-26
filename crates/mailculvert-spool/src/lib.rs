@@ -184,6 +184,10 @@ impl PayloadStore for Spool {
         SpoolSource::new(self.inner.clone(), payload, &tenant)
     }
 
+    async fn discard(&self, id: PayloadId) -> Result<(), StoreError> {
+        self.delete(id).await
+    }
+
     async fn remove_orphans(&self, older_than: Timestamp) -> Result<u64, StoreError> {
         let mut removed = 0;
         for shard in files::shards() {

@@ -104,6 +104,23 @@ async fn one_key_gives_one_message() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn only_a_stored_message_keeps_its_file() {
+    let world = World::new(&[1]);
+    let keyed = || Envelope {
+        idempotency_key: Some("key".parse().unwrap()),
+        ..envelope()
+    };
+    let large = vec![b'a'; INLINE_LIMIT * 3];
+    let first = submit(&world, keyed(), &large).await;
+    assert!(matches!(first, Ok(Submitted::Created { .. })));
+    let again = submit(&world, keyed(), &large).await;
+    assert!(matches!(again, Ok(Submitted::Existing { .. })));
+    let other = submit(&world, keyed(), &vec![b'b'; INLINE_LIMIT * 3]).await;
+    assert!(matches!(other, Ok(Submitted::Conflict)));
+    assert_eq!(world.payloads.leftovers(), (0, 1));
+}
+
+#[tokio::test(start_paused = true)]
 async fn refuses_what_the_credential_does_not_allow() {
     let world = World::new(&[1]);
     let with = |change: fn(&mut Envelope)| {

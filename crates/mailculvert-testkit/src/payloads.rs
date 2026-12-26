@@ -113,6 +113,11 @@ impl PayloadStore for MemoryPayloads {
         }
     }
 
+    async fn discard(&self, id: PayloadId) -> Result<(), StoreError> {
+        lock(&self.0.spool).remove(&id);
+        Ok(())
+    }
+
     async fn remove_orphans(&self, older_than: Timestamp) -> Result<u64, StoreError> {
         let referenced = lock(&self.0.referenced);
         let mut spool = lock(&self.0.spool);
