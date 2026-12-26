@@ -63,8 +63,17 @@ jobs:
       - name: The store on PostgreSQL and MySQL
         run: |
           cargo nextest run -p mailculvert-store --features containers --locked -j 1 containers::
+      - name: The metrics on PostgreSQL and MySQL
+        run: |
+          cargo nextest run -p mailculvert-metrics --features containers --locked -j 1 containers::
+      - name: The fuzz targets compile
+        run: cargo check --manifest-path crates/mailculvert-smtp/fuzz/Cargo.toml --locked
       - name: The published API description is current
         run: git diff --exit-code -- web/openapi.json
+      - name: The notices of third parties are current
+        run: |
+          node deploy/notices.mjs
+          git diff --exit-code --stat -- THIRD-PARTY-NOTICES.md
 
   supply-chain:
     runs-on: ubuntu-24.04

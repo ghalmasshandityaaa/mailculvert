@@ -31,8 +31,8 @@ function StopFields({ initial = [] }: { initial?: MessageClass[] }) {
     </>
   )
 }
-const amountField = (label: string, value?: number) => (
-  <FormField name="amount.micros" label={label}>{(c) => <Input {...c} type="number" min={0.000001} max={9_000_000_000} step="any" required defaultValue={value} />}</FormField>
+const amountField = (name: 'amount.micros' | 'amount_micros', label: string, value?: number) => (
+  <FormField name={name} label={label}>{(c) => <Input {...c} type="number" min={0.000001} max={9_000_000_000} step="any" required defaultValue={value} />}</FormField>
 )
 
 /** Kind and identifier of everything that this person may set a budget for, with a name. */
@@ -58,20 +58,20 @@ export function AddBudget() {
       description={<>For each calendar month, by the prices of the accounts. It is an estimate and not the invoice of the provider.{!seesPrices && ' When mail can go through an account that the installation shares, only somebody who sees its price can add a budget.'}</>}
       run={(form) => {
         const [kind, id] = String(form.get('owner')).split(' ')
-        const before = form.get('spent_before')
+        const before = form.get('spent_before_micros')
         return api<Budget>('/budgets', { method: 'POST', body: {
-          owner: { kind, id }, amount: { micros: micros(form.get('amount.micros')), currency: String(form.get('currency')).toUpperCase() }, zone: form.get('zone'), stops: form.getAll('stops'),
+          owner: { kind, id }, amount: { micros: micros(form.get('amount.micros')), currency: String(form.get('amount.currency')).toUpperCase() }, zone: form.get('zone'), stops: form.getAll('stops'),
           ...(before !== '' && { spent_before_micros: micros(before) }),
         } })
       }}
       done={() => 'Budget added'}>
       <FormField name="owner" label="Applies to">{(c) => <NativeSelect {...c}>{owners.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</NativeSelect>}</FormField>
       <div className="grid grid-cols-2 items-start gap-3">
-        {amountField('Amount for a month')}
-        <FormField name="currency" label="Currency" hint="Only accounts with a price in it count.">{(c) => <Input {...c} required pattern="[A-Za-z]{3}" maxLength={3} autoComplete="off" defaultValue="USD" />}</FormField>
+        {amountField('amount.micros', 'Amount for a month')}
+        <FormField name="amount.currency" label="Currency" hint="Only accounts with a price in it count.">{(c) => <Input {...c} required pattern="[A-Za-z]{3}" maxLength={3} autoComplete="off" defaultValue="USD" />}</FormField>
       </div>
       <FormField name="zone" label="Time zone in which months begin">{(c) => <Input {...c} required autoComplete="off" defaultValue={localZone} />}</FormField>
-      <FormField name="spent_before" label="Already spent this month (optional)" hint="Without it, the budget counts from now.">{(c) => <Input {...c} type="number" min={0} max={9_000_000_000} step="any" />}</FormField>
+      <FormField name="spent_before_micros" label="Already spent this month (optional)" hint="Without it, the budget counts from now.">{(c) => <Input {...c} type="number" min={0} max={9_000_000_000} step="any" />}</FormField>
       <StopFields />
     </FormDialog>
   )
@@ -130,8 +130,8 @@ export function Budgets() {
     { name: 'Actions', width: '8rem', align: 'end', cell: (b) => b.amount && manages(scopeOf(b)) && (
       <span className="inline-flex gap-1">
         <FormDialog<Budget> wide trigger="Edit" about={`budget of ${nameOf(b)}`} title={`Change the budget of ${nameOf(b)}`} confirm="Save" version={b.version} description="What was spent stays counted. Mail that waits for money goes on when there is enough now."
-          run={(form) => api<Budget>(`/budgets/${b.id}`, { method: 'PUT', ifMatch: b.version, body: { amount_micros: micros(form.get('amount.micros')), stops: form.getAll('stops') } })} done={() => 'Budget changed'}>
-          {amountField(`Amount for a month (${b.currency})`, b.amount.micros / 1_000_000)}
+          run={(form) => api<Budget>(`/budgets/${b.id}`, { method: 'PUT', ifMatch: b.version, body: { amount_micros: micros(form.get('amount_micros')), stops: form.getAll('stops') } })} done={() => 'Budget changed'}>
+          {amountField('amount_micros', `Amount for a month (${b.currency})`, b.amount.micros / 1_000_000)}
           <StopFields initial={b.stops} />
         </FormDialog>
         <FormDialog trigger="Delete" about={`budget of ${nameOf(b)}`} title={`Delete the budget of ${nameOf(b)}`} confirm="Delete" destructive version={b.version} description="Nobody watches this spending any more, and mail that it held back goes on."

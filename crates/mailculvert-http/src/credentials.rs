@@ -47,6 +47,9 @@ pub struct CreateCredential {
     name: String,
     /// Addresses, or domains written as `@example.com`.
     allowed_senders: Vec<String>,
+    /// Also allows the empty sender `<>` of bounces and automatic replies. The `From` field is checked all the same.
+    #[serde(default)]
+    null_sender: bool,
     /// `otp`, `authentication` and `reset` need `class.high_priority`.
     #[schema(value_type = Vec<code::MessageClass>)]
     allowed_classes: Vec<MessageClass>,
@@ -104,6 +107,7 @@ pub async fn create(
         },
         name: body.name,
         allowed_senders: body.allowed_senders,
+        null_sender: body.null_sender,
         allowed_classes: body.allowed_classes,
         allowed_networks: body.allowed_networks,
         delivery_mode: body.delivery_mode,

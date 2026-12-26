@@ -190,6 +190,7 @@ fn management() -> Routes {
         (Needs(P::CredentialManage), routes!(outcomes::remove)),
         (Needs(P::MessageTest), routes!(messages::send_test)),
         (Needs(P::MessageRead), routes!(messages::list)),
+        (Needs(P::ExportCreate), routes!(messages::export)),
         (Needs(P::MessageRead), routes!(messages::read)),
         (Needs(P::MessageRead), routes!(messages::timeline)),
         (Needs(P::MessageRead), routes!(messages::attempts)),

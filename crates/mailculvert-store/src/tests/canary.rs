@@ -110,6 +110,7 @@ async fn no_secret_and_no_mail_address_is_readable_in_the_files() {
         kind: CredentialKind::Smtp,
         name: "app".to_owned(),
         allowed_senders: vec!["@sender.example".to_owned()],
+        null_sender: false,
         allowed_classes: vec![MessageClass::Transactional],
         allowed_networks: Vec::new(),
         delivery_mode: DeliveryMode::Durable,

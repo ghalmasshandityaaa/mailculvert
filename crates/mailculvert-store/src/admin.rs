@@ -66,7 +66,7 @@ pub(crate) const ACCOUNTS: &str =
      FROM (SELECT * FROM accounts WHERE archived_at IS NULL) a LEFT JOIN account_health h ON h.account_id = a.id";
 const CREDENTIALS: &str =
     "SELECT c.id, c.workspace_id, c.project_id, c.environment, c.kind, c.name, c.lookup, c.verifier,
-       c.allowed_senders, c.allowed_classes, c.allowed_networks, c.delivery_mode, c.created_at,
+       c.allowed_senders, c.allow_null_sender, c.allowed_classes, c.allowed_networks, c.delivery_mode, c.created_at,
        c.expires_at, c.revoked_at, c.previous_lookup, c.previous_verifier, c.previous_expires_at
      FROM credentials c";
 
@@ -127,6 +127,7 @@ fn credential(row: &Row) -> Result<Credential, Fault> {
         name: row.text("name")?.to_owned(),
         lookup: row.text("lookup")?.to_owned(),
         allowed_senders: row.json("allowed_senders")?,
+        null_sender: row.flag("allow_null_sender")?,
         allowed_classes: row.json("allowed_classes")?,
         allowed_networks: networks
             .iter()
@@ -532,7 +533,7 @@ impl Store {
                 "INSERT INTO credentials (id, workspace_id, project_id, environment, kind, name, lookup, verifier,
                    allowed_senders, allow_null_sender, allowed_classes, allowed_networks, delivery_mode, created_by,
                    created_at, expires_at, revoked_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 &args![
                     record.id,
                     record.tenant.workspace,
@@ -543,6 +544,7 @@ impl Store {
                     &record.lookup,
                     &new.verifier[..],
                     &senders,
+                    record.null_sender,
                     &classes,
                     &networks,
                     record.delivery_mode.as_str(),

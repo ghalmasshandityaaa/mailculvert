@@ -119,7 +119,8 @@ jobs:
           for arch in amd64 arm64; do
             id=$(docker create --platform "linux/$arch" "$IMAGE@$DIGEST")
             mkdir -p "out/$arch"; docker cp "$id:/usr/local/bin/mailculvert" "out/$arch/mailculvert"; docker rm "$id" >/dev/null
-            tar -C "out/$arch" -czf "mailculvert-$VERSION-linux-$arch.tar.gz" mailculvert
+            cp LICENSE THIRD-PARTY-NOTICES.md "out/$arch/"
+            tar -C "out/$arch" -czf "mailculvert-$VERSION-linux-$arch.tar.gz" mailculvert LICENSE THIRD-PARTY-NOTICES.md
           done
           sed "s|\${MAILCULVERT_IMAGE:?set MAILCULVERT_IMAGE to a version-pinned image}|\${MAILCULVERT_IMAGE:-$IMAGE:$VERSION}|" deploy/compose.image.yaml > compose.yaml
           grep -q "$IMAGE:$VERSION" compose.yaml

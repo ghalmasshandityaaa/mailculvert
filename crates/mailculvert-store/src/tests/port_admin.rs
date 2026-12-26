@@ -86,6 +86,7 @@ fn credential(classes: &[MessageClass]) -> CredentialDraft {
         kind: CredentialKind::Api,
         name: "app".to_owned(),
         allowed_senders: vec!["@example.com".to_owned()],
+        null_sender: false,
         allowed_classes: classes.to_vec(),
         allowed_networks: Vec::new(),
         delivery_mode: DeliveryMode::Durable,

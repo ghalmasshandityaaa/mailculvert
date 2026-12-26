@@ -1,13 +1,18 @@
 use std::collections::BTreeSet;
 
-use mailculvert_app::ports::Accepted;
+use mailculvert_app::{admin::AdminStore as _, ports::Accepted};
 use mailculvert_domain::{
     id::{ProjectId, SourceId, UserId},
-    submission::{DeliveryMode, Origin, SubmissionParts, TenantScope},
+    permission::Scope,
+    submission::{
+        Content, DeliveryMode, EmailAddress, EnvelopeSender, Origin, SubmissionParts, TenantScope,
+    },
 };
 use tokio::task::JoinSet;
 
-use super::support::{Backend, Site, add_credential, add_project, at, new_id, request, site};
+use super::support::{
+    Backend, Site, add_credential, add_project, at, entry, new_credential, new_id, request, site,
+};
 
 fn with_key(site: &Site, key: &str) -> SubmissionParts {
     SubmissionParts {
@@ -106,6 +111,44 @@ pub async fn a_credential_that_allows_less_by_now_is_refused(backend: &Backend) 
         site.run(back, &[]).await;
         assert!(matches!(submit().await, Accepted::Created { .. }), "{back}");
     }
+
+    // The null sender needs its own permission, and its author still has to be allowed.
+    let mut bouncing = new_credential(site.tenant);
+    bouncing.record.null_sender = true;
+    let credential = bouncing.record.id;
+    let created = site
+        .store
+        .create_credential(bouncing, entry("credential.create"));
+    created.await.unwrap();
+    let stored = site.store.credential(&[Scope::Instance], credential).await;
+    assert!(stored.unwrap().unwrap().null_sender);
+    let bounce = async |credential, author: &str| {
+        let mut parts = site.parts(1);
+        parts.origin = Origin::Smtp { credential };
+        parts.sender = EnvelopeSender::Null;
+        let Content::RawMime(raw) = &mut parts.content else {
+            panic!("not raw");
+        };
+        raw.authors = author.parse::<EmailAddress>().unwrap().into();
+        site.accept(request(parts)).await
+    };
+    let (own, foreign) = ("app@sender.example", "app@other.example");
+    for (credential, author, is_accepted) in [
+        (credential, own, true),
+        (credential, foreign, false),
+        (site.credential, own, false),
+    ] {
+        let accepted = bounce(credential, author).await;
+        assert_eq!(
+            matches!(accepted, Accepted::Created { .. }),
+            is_accepted,
+            "{author}: {accepted:?}"
+        );
+    }
+    let restrict = "UPDATE credentials SET allow_null_sender = 0";
+    site.run(restrict, &[]).await;
+    let refused = bounce(credential, own).await;
+    assert!(matches!(refused, Accepted::NotAllowed));
 
     // The first answer was lost, and the credential is gone by now: the message exists all the same.
     let first = request(with_key(&site, "order-1"));

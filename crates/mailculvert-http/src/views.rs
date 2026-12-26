@@ -327,6 +327,8 @@ pub enum ProviderFieldKind {
     Text,
     Number,
     Select,
+    /// PEM, with more than one line.
+    Certificates,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -376,6 +378,7 @@ impl From<&admin::ProviderManifest> for ProviderManifest {
                 admin::FieldKind::Text => (ProviderFieldKind::Text, &[][..]),
                 admin::FieldKind::Port => (ProviderFieldKind::Number, &[][..]),
                 admin::FieldKind::Select(options) => (ProviderFieldKind::Select, options),
+                admin::FieldKind::Certificates => (ProviderFieldKind::Certificates, &[][..]),
             };
             let options = options.iter();
             ProviderField {
@@ -586,6 +589,8 @@ pub struct Credential {
     /// The public half: the SMTP username.
     pub username: String,
     pub allowed_senders: Vec<String>,
+    /// Whether the empty sender `<>` is allowed too.
+    pub null_sender: bool,
     #[schema(value_type = Vec<code::MessageClass>)]
     pub allowed_classes: Vec<MessageClass>,
     pub allowed_networks: Vec<String>,
@@ -613,6 +618,7 @@ impl From<admin::Credential> for Credential {
             name: credential.name,
             username: credential.lookup,
             allowed_senders: senders.map(String::from).collect(),
+            null_sender: credential.null_sender,
             allowed_classes: credential.allowed_classes,
             allowed_networks: texts(credential.allowed_networks),
             created_at: time(credential.created_at),

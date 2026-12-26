@@ -28,6 +28,7 @@ tracing.workspace = true
 url.workspace = true
 # The state of a challenge travels with the client, sealed, and counts once.
 webauthn-rs = { workspace = true, features = ["conditional-ui", "danger-allow-state-serialisation"] }
+x509-parser.workspace = true
 
 [dev-dependencies]
 mailculvert-testkit.workspace = true

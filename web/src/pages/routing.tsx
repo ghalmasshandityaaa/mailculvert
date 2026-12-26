@@ -5,12 +5,13 @@ import { toast } from 'sonner'
 import { ActionDialog } from '@/components/action-dialog'
 import { EmptyState, ErrorState, PageHeader, RowsSkeleton } from '@/components/page'
 import { PolicyEditor } from '@/components/policy-editor'
+import { PolicyPlaces } from '@/components/policy-places'
 import { Simulator } from '@/components/simulator'
 import { Button } from '@/components/ui/button'
 import { api, ApiError, query } from '@/lib/api'
 import { formatDateTime } from '@/lib/format'
 import { describeAction, describeCondition, strategies } from '@/lib/policy'
-import { accountsQuery, useCan } from '@/lib/queries'
+import { accountsQuery, projectsQuery, useCan } from '@/lib/queries'
 import { useScope } from '@/lib/scope'
 import type { Page, PolicyDifference, PolicyDocument, PolicyVersion, RoutingPolicy, StoredPolicy } from '@/lib/types'
 
@@ -75,6 +76,7 @@ export function Routing() {
   const client = useQueryClient()
   const canManage = useCan('route.manage')
   const accounts = useQuery(accountsQuery)
+  const workspaceId = useQuery(projectsQuery).data?.items.find((p) => p.id === projectId)?.workspace_id
   const [draft, setDraft] = useState<{ policy: string; document: PolicyDocument }>()
   const policies = useQuery({ queryKey: ['policies', projectId, environment], enabled: projectId !== undefined, queryFn: () => api<Page<RoutingPolicy>>(`/policies${query({ project_id: projectId, environment })}`) })
   const policy = policies.data?.items.find((p) => p.bindings.some((b) => b.project_id === projectId && b.environment === environment))
@@ -90,7 +92,8 @@ export function Routing() {
 
   if (policies.isPending || accounts.isPending) return <RowsSkeleton />
   if (policies.isError) return <ErrorState error={policies.error} retry={() => void policies.refetch()} />
-  if (!policy) return <><PageHeader title="Routing" /><EmptyState title="No routing policy" action={<Button nativeButton={false} render={<Link to="/accounts" />}>Go to sending accounts</Button>}>Enable a sending account and a policy that uses it is created for this environment.</EmptyState></>
+  const places = workspaceId && <PolicyPlaces workspaceId={workspaceId} accounts={accounts.data?.items ?? []} />
+  if (!policy) return <><PageHeader title="Routing" /><EmptyState title="No routing policy" action={<Button nativeButton={false} render={<Link to="/accounts" />}>Go to sending accounts</Button>}>Mail of this project and environment waits. Enable a sending account, and a policy that uses it is created here. Or choose a policy below.</EmptyState>{places}</>
   if (stored.isPending) return <RowsSkeleton />
   if (stored.isError) return <ErrorState error={stored.error} retry={() => void stored.refetch()} />
 
@@ -117,6 +120,7 @@ export function Routing() {
         </div>
         {projectId && <Simulator projectId={projectId} environment={environment} draft={editing ?? null} policyId={policy.id} nameOf={nameOf} />}
       </div>
+      {places}
     </>
   )
 }

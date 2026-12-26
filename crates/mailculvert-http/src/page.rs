@@ -19,6 +19,12 @@ pub struct Page<T> {
     pub next_cursor: Option<String>,
 }
 
+/// For the parts of a query that do not belong to the filter of a cursor. `skip_serializing` would also take
+/// them out of the API description.
+pub fn always<T>(_: &T) -> bool {
+    true
+}
+
 /// One request for a page. `filter` is everything that decides which rows the list has.
 pub struct Paging {
     pub limit: u32,

@@ -216,7 +216,7 @@ test('a budget holds nothing back unless somebody chooses it, and warns about on
   await dialog.getByLabel('Currency').fill('eur')
   await dialog.getByLabel('Time zone').fill('UTC')
   await dialog.getByLabel('Already spent').fill('20')
-  await page.route('**/api/v1/budgets', (route) => (route.request().method() === 'POST' ? route.fulfill(problem(422, 'validation_failed', 'The request is not valid.', [{ path: 'spent_before', code: 'invalid', message: 'This is more than the budget.' }])) : route.fallback()))
+  await page.route('**/api/v1/budgets', (route) => (route.request().method() === 'POST' ? route.fulfill(problem(422, 'validation_failed', 'The request is not valid.', [{ path: 'spent_before_micros', code: 'invalid', message: 'This is more than the budget.' }])) : route.fallback()))
   const request = page.waitForRequest(isCall('POST', '/budgets'))
   await dialog.getByRole('button', { name: 'Add', exact: true }).click()
   expect((await request).postDataJSON()).toEqual({ owner: { kind: 'account', id: id('acc', 1) }, amount: { micros: 12_500_000, currency: 'EUR' }, zone: 'UTC', stops: ['marketing'], spent_before_micros: 20_000_000 })

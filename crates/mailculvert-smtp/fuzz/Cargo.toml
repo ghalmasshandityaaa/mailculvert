@@ -23,5 +23,5 @@ path = "fuzz_targets/header_block.rs"
 test = false
 doc = false
 
-# Not part of the main workspace: it needs a nightly compiler.
+# Not part of the main workspace: running it needs a nightly compiler.
 [workspace]

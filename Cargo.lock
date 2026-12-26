@@ -3182,6 +3182,7 @@ dependencies = [
  "tracing",
  "url",
  "webauthn-rs",
+ "x509-parser",
 ]
 
 [[package]]

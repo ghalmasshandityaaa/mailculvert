@@ -219,7 +219,7 @@ impl PayloadStore for Spool {
             }
         }
         if removed > 0 {
-            tracing::warn!(name: "spool.orphans_removed", removed);
+            tracing::warn!(event = "spool.orphans_removed", removed);
         }
         Ok(removed)
     }

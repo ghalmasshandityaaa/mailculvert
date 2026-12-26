@@ -5,6 +5,7 @@ use std::sync::Arc;
 use mailculvert_app::{admin::ALLOW_INTERNAL, ports::TransportKind, runtime::Manifest};
 use mailculvert_domain::quota::{Charge, ChargeBasis, ChargingRule};
 use mailculvert_smtp::client::{InvalidAccount, Login, Security, SmtpAccount, SmtpTransport};
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 
 use super::{
     Connected, Context, Fields, InvalidSettings, Kind, REQUIRED, cautious, invalid,
@@ -43,8 +44,21 @@ struct Settings {
     host: String,
     port: u16,
     security: Security,
+    authorities: Vec<CertificateDer<'static>>,
     login: Option<Login>,
     allows_internal: bool,
+}
+
+const AUTHORITIES: InvalidSettings = invalid(
+    "settings.certificate_authorities",
+    "this is not a list of valid certificates",
+);
+
+/// Never empty: the client would then trust the public authorities.
+fn authorities(pem: &str) -> Result<Vec<CertificateDer<'static>>, InvalidSettings> {
+    let list = CertificateDer::pem_slice_iter(pem.as_bytes()).collect::<Result<Vec<_>, _>>();
+    let list = list.ok().filter(|list| !list.is_empty());
+    list.ok_or(AUTHORITIES)
 }
 
 impl Settings {
@@ -59,6 +73,8 @@ impl Settings {
             Some(_) => return Err(invalid(TLS, "this is not one of the options")),
             None => return Err(invalid(TLS, REQUIRED)),
         };
+        let pem = fields.text("certificate_authorities", AUTHORITIES.field)?;
+        let authorities = pem.as_deref().map(authorities).transpose()?;
         let username = fields.text("username", "settings.username")?;
         let login = match (username, fields.secret("password")) {
             (Some(username), Some(password)) => Some(Login::Password { username, password }),
@@ -70,6 +86,7 @@ impl Settings {
             host,
             port: port.ok_or(invalid("settings.port", REQUIRED))?,
             security,
+            authorities: authorities.unwrap_or_default(),
             login,
             allows_internal: fields.flag(ALLOW_INTERNAL, "settings.allow_internal_destination")?,
         };
@@ -83,6 +100,7 @@ impl Settings {
             host: host.unwrap_or_else(|| "mailpit".to_owned()),
             port: fields.port()?.unwrap_or(1025),
             security: Security::InternalPlaintext,
+            authorities: Vec::new(),
             login: None,
             allows_internal: fields.flag(ALLOW_INTERNAL, "settings.allow_internal_destination")?,
         };
@@ -115,11 +133,12 @@ impl Settings {
         } else {
             context.egress.clone()
         };
+        let is_private = !self.authorities.is_empty();
         let account = SmtpAccount {
             host,
             port: self.port,
             security: self.security,
-            authorities: Vec::new(),
+            authorities: self.authorities,
             login: self.login,
             hello: context.hello.clone(),
             max_connections: context.max_connections,
@@ -129,6 +148,7 @@ impl Settings {
             InvalidAccount::LoginWithoutTls => {
                 invalid("settings.tls", "sign-in needs an encrypted connection")
             }
+            InvalidAccount::Tls(_) if is_private => AUTHORITIES,
             InvalidAccount::Tls(_) => invalid(
                 "settings.tls",
                 "the system's certificate authorities cannot be read",

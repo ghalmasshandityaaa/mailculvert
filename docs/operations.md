@@ -96,6 +96,24 @@ On SIGTERM the gateway takes no new mail, gives sessions 20 seconds and running 
 
 Use a complete version such as `0.1.0` in production. `latest` and `stable` move.
 
+## Without internet
+
+On a machine with internet and the wanted image, in a clone of the same version:
+
+```sh
+deploy/offline.sh docker.io/<namespace>/mailculvert:0.1.0
+```
+
+This writes `mailculvert-0.1.0-offline-<architecture>.tar.gz` with the image, a compose file, this documentation and checksums, and a `.sha256` file beside it. The image is the one for the machine that packs it. Copy both files, and on the other machine:
+
+```sh
+sha256sum -c mailculvert-0.1.0-offline-*.tar.gz.sha256
+tar -xzf mailculvert-0.1.0-offline-*.tar.gz && cd mailculvert-0.1.0-offline-*/
+sha256sum --quiet -c SHA256SUMS && docker load -i image.tar.gz && docker compose up -d
+```
+
+An upgrade is the same with a newer archive, after a backup. The gateway itself needs the internet only to reach your providers, and an authority if it orders its certificate.
+
 ## Several gateways
 
 Several gateways can share the work, if:
@@ -123,7 +141,7 @@ Addresses, ports, directories, database URLs, certificates and the log level sta
 1. Export the configuration in staging. The file has the settings, provider accounts without secrets, routing policies and limits.
 2. Create the workspaces, projects and credentials in production with the same names.
 3. Import the file there. The preview names everything that would be created or changed, and everything that is wrong. The import does all of it or nothing.
-4. Give the new accounts their secrets, test and enable them, and choose the policy of each project. Sources, alerts, members and suppressions are set up in each installation.
+4. Give the new accounts their secrets, test and enable them, and choose the policy of each project with `POST /api/v1/policies/{id}/bind` ([API](api-contract.md#operations)). Sources, alerts, members and suppressions are set up in each installation.
 
 ## What you can lose, and how long it takes
 
@@ -147,7 +165,8 @@ Start with the overview in the dashboard. It lists known problems, open incident
 | Mail is accepted and stays queued | Queue: is the class paused? Sending accounts: is one enabled, and what does "Not usable" say? Quotas: is one used up? |
 | "Outcome unknown" | The connection failed after the hand-over. Look for the message at the provider, then decide on the queue page |
 | Applications get 535 or 401 | The credential was revoked, has expired, or is limited to other networks |
-| Applications get 550 5.7.1 | The sender, or the address in `From`, is not among the allowed senders of the credential |
+| Applications get 550 5.7.1 | The sender, or the address in `From`, is not among the allowed senders of the credential. Bounces and automatic replies have an empty sender, which the credential must allow |
+| An SMTP account fails its test with a certificate error | The certificate of the server must be valid for the host in the account. If it is from an authority of your own, put the certificate of that authority into the account. The public ones are then not trusted for it |
 | Applications get 503 or 4xx over SMTP | Free disk space (the disk reserve in the settings), a running storage move, or a full queue. They should send again |
 | A certificate error over SMTP | The generated certificate is self-signed. Use a managed one or your own |
 | The managed certificate does not come | `GET /api/v1/certificate` says why. Mostly port 80 of the name does not lead to the gateway |

@@ -33,6 +33,8 @@ Verification status: `documentation only` means written from the vendor's docume
 
 "Batch" is the number of recipients of one message in one request. Batch endpoints for several messages are not used.
 
+An account of the kind `smtp` can name its own certificate authorities in `certificate_authorities`, as PEM. Then only these are trusted for it, and the public ones are not. A change counts like one of the server: an account that sends is tested before the new list is used, any other becomes a draft.
+
 ## Quota reading
 
 Read in the vendors' documentation on 2026-12-26. "Off until turned on" means that the credentials need more than sending does.

@@ -389,7 +389,7 @@ impl<A: Api> HttpTransport<A> {
                     }
                     Unsent::Token(TokenError::Unavailable) => ("token_unavailable", NOT_SENT),
                 };
-                tracing::info!(attempt = %message.attempt, reason, "provider.http.not_sent");
+                tracing::info!(event = "provider.http.not_sent", attempt = %message.attempt, reason);
                 return all(outcome, level);
             }
         };
@@ -403,7 +403,7 @@ impl<A: Api> HttpTransport<A> {
             Ok(response) => response,
             Err(error) => {
                 // The text names a rule or a kind of failure, never an address or a URL.
-                tracing::info!(attempt = %message.attempt, reason = %error, "provider.http.failed");
+                tracing::info!(event = "provider.http.failed", attempt = %message.attempt, reason = %error);
                 return all(error.outcome(), RejectionLevel::Account);
             }
         };
@@ -432,7 +432,7 @@ impl<A: Api> HttpTransport<A> {
         {
             tokens.discard().await;
         }
-        tracing::info!(attempt = %message.attempt, status, "provider.http.answered");
+        tracing::info!(event = "provider.http.answered", attempt = %message.attempt, status);
         let token = token.as_ref().and_then(|value| value.to_str().ok());
         let token = token.and_then(|value| value.strip_prefix("Bearer "));
         let mut report = self.report(message, &answer, verdict, token);

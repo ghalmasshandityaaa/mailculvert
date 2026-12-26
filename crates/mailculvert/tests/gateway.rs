@@ -83,6 +83,13 @@ async fn the_first_message_arrives_unchanged_and_survives_a_restart() {
     let reply = smtps.send(&message("second")).await.unwrap();
     assert!(reply.starts_with("250"), "{reply}");
     assert!(mailpit.messages().await.contains_key("second"));
+    for command in ["MAIL FROM:<>", "RCPT TO:<ann@example.net>", "DATA"] {
+        let reply = smtps.ask(command).await.unwrap();
+        assert!(reply.starts_with(['2', '3']), "{command}: {reply}");
+    }
+    let reply = smtps.ask(&format!("{}.", message("bounce"))).await.unwrap();
+    assert!(reply.starts_with("250"), "{reply}");
+    assert!(mailpit.messages().await.contains_key("bounce"));
 
     // A session that waits for its next command is told that the server goes away.
     let (status, took) = gateway.terminate().await;

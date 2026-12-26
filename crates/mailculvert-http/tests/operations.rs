@@ -8,7 +8,10 @@
 
 mod support;
 
-use mailculvert_domain::permission::{BuiltinRole, Scope};
+use mailculvert_domain::{
+    id::MessageId,
+    permission::{BuiltinRole, Scope},
+};
 use mailculvert_testkit::fixture;
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -234,6 +237,113 @@ async fn a_cap_below_the_use_leaves_nothing_and_a_stale_change_is_refused() {
     );
     let stale = change(&admin, Method::PUT, &path, 1, &body).await;
     stale.problem(412, "conflict");
+}
+
+#[tokio::test]
+async fn a_wrong_budget_names_the_fields_of_the_request() {
+    let (site, admin) = managed().await;
+    let owner = json!({ "kind": "project", "id": fixture::tenant(1).project });
+    let good = json!({ "owner": owner, "amount": { "micros": 5, "currency": "USD" }, "zone": "UTC",
+        "stops": [] });
+    for (pointer, value, paths) in [
+        ("/zone", json!("Mars/Olympus"), vec!["zone"]),
+        ("/amount/currency", json!("usd"), vec!["amount.currency"]),
+        ("/amount/micros", json!("5"), vec!["amount.micros"]),
+        ("/amount/micros", json!(0), vec!["amount.micros"]),
+        (
+            "/amount",
+            json!({ "micros": -1, "currency": 1 }),
+            vec!["amount.micros", "amount.currency"],
+        ),
+        (
+            "/spent_before_micros",
+            json!(6),
+            vec!["spent_before_micros"],
+        ),
+    ] {
+        let mut body = good.clone();
+        body["spent_before_micros"] = Value::Null;
+        *body.pointer_mut(pointer).unwrap() = value;
+        let refused = admin.post("/api/v1/budgets", &body).await;
+        assert_eq!(refused.problem(422, "validation_failed").paths(), paths);
+    }
+    admin.post("/api/v1/budgets", &good).await.is(201);
+    let path = format!("/api/v1/budgets/{}", support::budget_id(1));
+    let body = json!({ "amount_micros": 0, "stops": [] });
+    let refused = change(&admin, Method::PUT, &path, 1, &body).await;
+    let refused = refused.problem(422, "validation_failed");
+    assert_eq!(refused.paths(), ["amount_micros"]);
+    drop(site);
+}
+
+#[tokio::test]
+async fn an_export_has_the_filters_of_the_list_and_no_address() {
+    let (site, admin) = managed().await;
+    let path = "/api/v1/messages/export";
+    {
+        let mut rows = site.admin.rows();
+        let summary = &mut rows.messages.get_mut(&message_id(1)).unwrap().summary;
+        summary.sender = "=cmd@example.com".to_owned().try_into().unwrap();
+        // Text of the store, which could come from anywhere one day.
+        summary.ingress = "=1+1".to_owned();
+    }
+    let file = admin.get(path).await.is(200);
+    assert_eq!(file.header("content-type"), "text/csv; charset=utf-8");
+    assert_eq!(
+        file.header("content-disposition"),
+        "attachment; filename=\"messages.csv\""
+    );
+    let lines: Vec<&str> = file.text.split("\r\n").collect();
+    assert_eq!(lines.len(), 3, "{}", file.text);
+    assert!(lines[0].starts_with("id,submission_id,") && lines[2].is_empty());
+    assert_eq!(
+        lines[0].split(',').count(),
+        lines[1].split(',').count(),
+        "{}",
+        file.text
+    );
+    assert!(lines[1].starts_with(&message_id(1).to_string()));
+    assert!(lines[1].contains(",'=1+1,'=***@example.com,c***@example.net,1,1234,"));
+
+    let list = admin.get("/api/v1/messages").await.is(200).json();
+    let same = admin.get(&format!("{path}?format=json")).await.is(200);
+    assert_eq!(same.json(), list["items"]);
+    let none = format!("{path}?format=json&state=bounced");
+    assert_eq!(admin.get(&none).await.is(200).json(), json!([]));
+    for (query, field) in [
+        ("format=xml", "format"),
+        ("reveal=true", "reveal"),
+        ("limit=5", "limit"),
+        ("cursor=x", "cursor"),
+        ("domain=no domain", "domain"),
+    ] {
+        let refused = admin.get(&format!("{path}?{query}")).await;
+        let refused = refused.problem(422, "validation_failed");
+        assert_eq!(refused.paths(), [field]);
+    }
+    let exports = || {
+        let actions = site.admin.actions();
+        actions.iter().filter(|a| **a == "message.export").count()
+    };
+    assert_eq!(exports(), 3, "only what was given out");
+
+    // One more than fits.
+    {
+        let mut rows = site.admin.rows();
+        let message = rows.messages[&message_id(1)].clone();
+        for n in 0..10_000_u32 {
+            let mut random = [7; 10];
+            random[..4].copy_from_slice(&n.to_be_bytes());
+            let mut message = message.clone();
+            message.summary.id = MessageId::new(fixture::START, random);
+            rows.messages.insert(message.summary.id, message);
+        }
+    }
+    let refused = admin.get(path).await.problem(422, "validation_failed");
+    assert_eq!(refused.paths(), ["filter"]);
+    site.admin.rows().messages.remove(&message_id(1));
+    let file = admin.get(path).await.is(200);
+    assert_eq!(file.text.lines().count(), 10_001);
 }
 
 #[tokio::test]

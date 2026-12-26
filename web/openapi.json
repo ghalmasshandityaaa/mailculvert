@@ -4716,7 +4716,7 @@
           {
             "name": "q",
             "in": "query",
-            "description": "A complete message, submission, request, SMTP session or upstream identifier.",
+            "description": "A complete message, submission, request, SMTP session, job, attempt or upstream identifier.",
             "required": false,
             "schema": {
               "type": "string"
@@ -4726,6 +4726,42 @@
             "name": "recipient",
             "in": "query",
             "description": "A complete recipient address.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "description": "For an export: `csv` or `json`. `csv` when left out.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "reveal",
+            "in": "query",
+            "description": "Shows complete addresses where the caller holds `message.read_sensitive`. Audited.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
             "required": false,
             "schema": {
               "type": "string"
@@ -4752,6 +4788,216 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/messages/export": {
+      "get": {
+        "tags": [
+          "messages"
+        ],
+        "summary": "The list as a file, newest first, with masked addresses. Takes the filters of the list, but not `reveal`,\n`limit` or `cursor`. More than 10,000 messages are refused. It needs `export.create` too, and is audited.",
+        "operationId": "export",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "environment",
+            "in": "query",
+            "description": "Only together with `project_id`.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Environment"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/MessageState"
+            }
+          },
+          {
+            "name": "class",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/MessageClass"
+            }
+          },
+          {
+            "name": "account_id",
+            "in": "query",
+            "description": "Messages with an attempt through this account.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "description": "Messages with an attempt that ended like this, through `account_id` if that is given.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/AttemptOutcome"
+            }
+          },
+          {
+            "name": "attempt_from",
+            "in": "query",
+            "description": "That attempt began at or after this time. Only together with `account_id` or `outcome`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "attempt_to",
+            "in": "query",
+            "description": "That attempt began before this time. Only together with `account_id` or `outcome`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "domain",
+            "in": "query",
+            "description": "The complete domain of a recipient.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Accepted at or after this time.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Accepted before this time.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "A complete message, submission, request, SMTP session, job, attempt or upstream identifier.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "recipient",
+            "in": "query",
+            "description": "A complete recipient address.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "description": "For an export: `csv` or `json`. `csv` when left out.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "reveal",
+            "in": "query",
+            "description": "Shows complete addresses where the caller holds `message.read_sensitive`. Audited.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MessageSummary"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
             "content": {
               "application/json": {
                 "schema": {
@@ -5288,6 +5534,24 @@
             "required": false,
             "schema": {
               "type": "boolean"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
             }
           }
         ],
@@ -15874,6 +16138,10 @@
           "name": {
             "type": "string"
           },
+          "null_sender": {
+            "type": "boolean",
+            "description": "Also allows the empty sender `<>` of bounces and automatic replies. The `From` field is checked all the same."
+          },
           "project_id": {
             "type": "string"
           }
@@ -16243,6 +16511,7 @@
           "name",
           "username",
           "allowed_senders",
+          "null_sender",
           "allowed_classes",
           "allowed_networks",
           "created_at",
@@ -16289,6 +16558,10 @@
           },
           "name": {
             "type": "string"
+          },
+          "null_sender": {
+            "type": "boolean",
+            "description": "Whether the empty sender `<>` is allowed too."
           },
           "previous_expires_at": {
             "type": [
@@ -20436,6 +20709,7 @@
                 "name",
                 "username",
                 "allowed_senders",
+                "null_sender",
                 "allowed_classes",
                 "allowed_networks",
                 "created_at",
@@ -20482,6 +20756,10 @@
                 },
                 "name": {
                   "type": "string"
+                },
+                "null_sender": {
+                  "type": "boolean",
+                  "description": "Whether the empty sender `<>` is allowed too."
                 },
                 "previous_expires_at": {
                   "type": [
@@ -24133,7 +24411,8 @@
         "enum": [
           "text",
           "number",
-          "select"
+          "select",
+          "certificates"
         ]
       },
       "ProviderManifest": {

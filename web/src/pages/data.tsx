@@ -12,7 +12,7 @@ import { api, ApiError } from '@/lib/api'
 import { formatAge, formatBytes, formatDateTime, formatDuration, humanize } from '@/lib/format'
 import { useCan } from '@/lib/queries'
 import { SettingsSection } from '@/pages/settings'
-import type { AccountTest, Backups, MasterKeys, Restoration, Storage, StorageMove, StorageTarget } from '@/lib/types'
+import type { AccountTest, Backups, MasterKeys, MetricsDatabase, Restoration, Storage, StorageMove, StorageTarget } from '@/lib/types'
 
 const problems: Record<string, string> = {
   target_unavailable: 'The new database does not answer.',
@@ -33,6 +33,7 @@ const problems: Record<string, string> = {
 const running = (move: StorageMove) => ['copying', 'ready', 'draining', 'finishing'].includes(move.state)
 
 function readTarget(form: FormData): StorageTarget {
+  if (form.get('kind') === 'sqlite') return { kind: 'sqlite' }
   return {
     kind: 'server', engine: form.get('engine') as 'postgres' | 'mysql', host: String(form.get('host')), port: Number(form.get('port')), database: String(form.get('database')),
     username: String(form.get('username')), password: String(form.get('password')), tls: form.has('tls'), allow_internal_destination: form.has('internal'),
@@ -40,26 +41,25 @@ function readTarget(form: FormData): StorageTarget {
   }
 }
 
-function NewMove({ active }: { active: string }) {
-  const [kind, setKind] = useState<'server' | 'sqlite'>('server')
+/** Where data goes. `sqlite` names the file, when one is possible. `check` answers with steps, or with nothing when all is well. */
+function TargetFields({ sqlite, database, check: ask }: { sqlite?: string; database: string; check: (target: StorageTarget) => Promise<AccountTest | undefined> }) {
+  const [kind, setKind] = useState('server')
   const [engine, setEngine] = useState('postgres')
-  const [check, setCheck] = useState<AccountTest>()
+  const [check, setCheck] = useState<{ steps?: AccountTest['steps'] }>()
   const [failure, setFailure] = useState<unknown>()
-  const target = (form: FormData): StorageTarget => (kind === 'sqlite' ? { kind } : readTarget(form))
   async function test(form: HTMLFormElement | null) {
     if (!form?.reportValidity()) return
     setFailure(undefined)
     try {
-      setCheck(await api<AccountTest>('/storage/check', { method: 'POST', body: { target: target(new FormData(form)) } }))
+      setCheck((await ask(readTarget(new FormData(form)))) ?? {})
     } catch (error) {
       setCheck(undefined)
       setFailure(error)
     }
   }
   return (
-    <ActionDialog trigger="Move to another database" size="default" title="Move to another database" confirm="Start copying" description="Mail flows while the gateway copies. Nothing changes over until you ask for the switch."
-      run={(form) => api('/storage/moves', { method: 'POST', body: { target: target(form) } })} done={() => 'Copying has started'}>
-      {active !== 'sqlite' && <Field id="kind" label="Move to"><NativeSelect id="kind" value={kind} onChange={(e) => { setKind(e.target.value as 'server' | 'sqlite'); setCheck(undefined) }}><option value="server">A database server</option><option value="sqlite">SQLite in the data directory</option></NativeSelect></Field>}
+    <>
+      {sqlite && <Field id="kind" label="Move to"><NativeSelect id="kind" name="kind" value={kind} onChange={(e) => { setKind(e.target.value); setCheck(undefined) }}><option value="server">A database server</option><option value="sqlite">{sqlite}</option></NativeSelect></Field>}
       {kind === 'server' && (
         <>
           <div className="grid grid-cols-2 gap-3">
@@ -67,7 +67,7 @@ function NewMove({ active }: { active: string }) {
             <Field id="port" label="Port"><Input key={engine} id="port" name="port" type="number" min={1} max={65535} required defaultValue={engine === 'mysql' ? 3306 : 5432} /></Field>
           </div>
           <Field id="host" label="Host"><Input id="host" name="host" required autoComplete="off" /></Field>
-          <Field id="database" label="Database name" hint={engine === 'mysql' ? 'It must be empty and use the character set utf8mb4.' : 'It must be empty.'}><Input id="database" name="database" required autoComplete="off" defaultValue="mailculvert" aria-describedby="database-hint" /></Field>
+          <Field id="database" label="Database name" hint={engine === 'mysql' ? 'It must be empty and use the character set utf8mb4.' : 'It must be empty.'}><Input id="database" name="database" required autoComplete="off" defaultValue={database} aria-describedby="database-hint" /></Field>
           <div className="grid grid-cols-2 gap-3">
             <Field id="username" label="User"><Input id="username" name="username" required autoComplete="off" /></Field>
             <Field id="password" label="Password"><Input id="password" name="password" type="password" required autoComplete="new-password" /></Field>
@@ -77,19 +77,32 @@ function NewMove({ active }: { active: string }) {
           <details className="text-sm"><summary className="cursor-pointer text-muted-foreground">Own certificate authority</summary><Textarea aria-label="Certificate authorities in PEM format" name="authorities" rows={4} className="mt-2 font-mono text-xs" /></details>
         </>
       )}
-      <Button type="button" variant="outline" onClick={(event) => void test(event.currentTarget.form)}>Check first</Button>
-      {check && <TestSteps steps={check.steps} />}
+      <Button type="button" variant="outline" className="mr-2" onClick={(event) => void test(event.currentTarget.form)}>Check first</Button>
+      {check && (check.steps ? <TestSteps steps={check.steps} /> : <p role="status" className="text-sm text-success">It can be used.</p>)}
       <FormError error={failure} />
+    </>
+  )
+}
+
+function NewMove({ active }: { active: string }) {
+  return (
+    <ActionDialog trigger="Move to another database" size="default" title="Move to another database" confirm="Start copying" description="Mail flows while the gateway copies. Nothing changes over until you ask for the switch."
+      run={(form) => api('/storage/moves', { method: 'POST', body: { target: readTarget(form) } })} done={() => 'Copying has started'}>
+      <TargetFields sqlite={active === 'sqlite' ? undefined : 'SQLite in the data directory'} database="mailculvert" check={(target) => api<AccountTest>('/storage/check', { method: 'POST', body: { target } })} />
     </ActionDialog>
   )
 }
 
+function Copied({ done, total }: { done: number; total: number }) {
+  const share = total === 0 ? 0 : Math.min(100, Math.floor((done / total) * 100))
+  return <div><progress className="h-1.5 w-full max-w-md accent-primary" max={100} value={share} aria-label="Rows copied" /><p className="text-xs text-muted-foreground tabular-nums">{done.toLocaleString()} of {total.toLocaleString()} rows</p></div>
+}
+
 function Move({ move, latest }: { move: StorageMove; latest: boolean }) {
-  const share = move.rows_total === 0 ? 0 : Math.min(100, Math.floor((move.rows_done / move.rows_total) * 100))
   return (
     <li className="space-y-1.5 py-3 text-sm">
       <div className="flex flex-wrap items-center gap-x-3"><span className="font-medium">From {move.source} to {move.target}</span><StateLabel state={move.state} /><span className="text-xs text-muted-foreground">{formatDateTime(move.started_at)}</span></div>
-      {move.state === 'copying' && <div><progress className="h-1.5 w-full max-w-md accent-primary" max={100} value={share} aria-label="Rows copied" /><p className="text-xs text-muted-foreground tabular-nums">{move.rows_done.toLocaleString()} of {move.rows_total.toLocaleString()} rows</p></div>}
+      {move.state === 'copying' && <Copied done={move.rows_done} total={move.rows_total} />}
       {move.state === 'ready' && <p>The copy is up to date. The switch will pause mail for about {formatDuration(move.expected_pause_ms ?? 0)}. Senders get a temporary error and try again.</p>}
       {(move.state === 'draining' || move.state === 'finishing') && <p>Mail is paused{move.pause_started_at && ` since ${formatDateTime(move.pause_started_at)}`}. Everything is compared once more, then the new database takes over.</p>}
       {move.state === 'done' && <p className="text-muted-foreground">Mail was paused for {formatDuration(move.pause_ms ?? 0)}. {move.source_deleted_at ? 'The old data has been deleted.' : 'The old database is kept, and refuses every change.'}</p>}
@@ -113,6 +126,38 @@ function StorageSettings() {
   return (
     <SettingsSection title="Database" text={<>In use: {active}. SQLite serves one gateway; several gateways need PostgreSQL or MySQL.{!is_configured && ' The configuration still names the database from before the last move. Name the new one there, because the start goes through the old one until then.'}</>} action={!moves.some(running) && <NewMove active={active} />}>
       {moves.length > 0 && <ul className="divide-y">{moves.map((m, i) => <Move key={m.id} move={m} latest={i === 0} />)}</ul>}
+    </SettingsSection>
+  )
+}
+
+function MetricsStorage() {
+  const metrics = useQuery({ queryKey: ['metrics-database'], queryFn: () => api<MetricsDatabase>('/metrics/database'), refetchInterval: (q) => (q.state.data?.latest_move?.state === 'running' ? 2000 : false) })
+  if (metrics.isPending) return <RowsSkeleton rows={2} />
+  if (metrics.isError) return <ErrorState error={metrics.error} retry={() => void metrics.refetch()} />
+  const { problem, waiting_events, oldest_waiting_at, latest_move: move } = metrics.data
+  const fields = <TargetFields sqlite="A new SQLite file in the data directory" database="mailculvert_metrics" check={(target) => api<undefined>('/metrics/database/check', { method: 'POST', body: { target } })} />
+  const tables = 'Checking a server already creates the empty tables there.'
+  return (
+    <SettingsSection title="Metrics database" text="Holds the numbers for the overview and the analytics. Mail does not depend on it: while it moves or does not answer, mail is accepted and sent as usual."
+      action={problem ? (
+        <ActionDialog trigger="Start over" about="with an empty metrics database" size="default" title="Start the metrics over" confirm="Give up the old numbers" destructive
+          description={`This begins with an empty database. All numbers so far are given up, except those of events that still wait. If you can bring the old database back, do that instead. ${tables}`}
+          run={(form) => api('/metrics/database/start-over', { method: 'POST', body: { target: readTarget(form) } })} done={() => 'The metrics begin again in the new database'}>{fields}</ActionDialog>
+      ) : move?.state !== 'running' && (
+        <ActionDialog trigger="Move the metrics" size="default" title="Move the metrics to another database" confirm="Move" description={`The gateway copies all numbers and then changes over by itself. Mail does not notice. The old database is left as it is. ${tables}`}
+          run={(form) => api('/metrics/database/move', { method: 'POST', body: { target: readTarget(form) } })} done={() => 'The metrics are being moved'}>{fields}</ActionDialog>
+      )}>
+      <div className="space-y-2 text-sm empty:hidden">
+        {problem && <p role="status" className="rounded border border-destructive/40 bg-destructive/10 px-3 py-2">Since {formatDateTime(problem.since)}: {problem.detail}</p>}
+        {waiting_events > 0 && <p className="text-muted-foreground">{waiting_events.toLocaleString()} events are not counted yet{oldest_waiting_at && `, the oldest from ${formatDateTime(oldest_waiting_at)}`}.</p>}
+        {move && (
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-x-3"><span className="font-medium">Move to {move.target}</span><StateLabel state={move.state} /><span className="text-xs text-muted-foreground">{formatDateTime(move.started_at)}</span></div>
+            {move.state === 'running' && <Copied done={move.rows_done} total={move.rows_total} />}
+            {move.problem && <p className="text-destructive">{move.problem} The metrics stay where they are.</p>}
+          </div>
+        )}
+      </div>
     </SettingsSection>
   )
 }
@@ -197,6 +242,7 @@ export function Data() {
       <PageHeader title="Data and recovery" />
       {backup && <RestorationNotice />}
       {storage && <StorageSettings />}
+      {storage && <MetricsStorage />}
       {backup && <BackupSettings />}
       {key && <KeySettings />}
     </>

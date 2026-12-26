@@ -294,7 +294,7 @@ The SMTP server advertises `SIZE`, `PIPELINING`, `8BITMIME`, `ENHANCEDSTATUSCODE
 
 Header fields that control a provider's behavior (`X-SMTPAPI`, `X-SES-*`, `X-Mailgun-*`, `X-PM-*`, `X-MJ-*` and the like) are refused at submission. On a shared account they would let one tenant change another tenant's sending.
 
-Every accepted message gets one `Received` header (RFC 5321 section 4.4). It leaves out the client address and the authenticated user unless the project turns them on. The null sender `<>` is accepted only from credentials that allow it.
+Every accepted message gets one `Received` header (RFC 5321 section 4.4). It always leaves out the client address and the authenticated user. The null sender `<>` is accepted only from credentials and sources that allow it, which none does by itself.
 
 **Authors.** Readers see the `From` field, not the envelope sender. So every address in `From` and `Sender` must be an allowed sender of the credential or source, and a verified sender of the account, whatever the envelope sender is. The null sender is no exception. Otherwise the message is refused with `from_not_authorized` (550 5.7.1, 403). An address that is spelled out in a display name or a comment counts as an author too, because many mail programs show nothing else.
 

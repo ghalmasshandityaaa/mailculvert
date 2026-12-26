@@ -575,7 +575,11 @@ pub async fn message_list_pages_and_filters(backend: &Backend) {
         ..all()
     };
     assert_eq!(find(by_recipient).await, only);
+    let jobs = "SELECT id FROM jobs WHERE message_id = ?";
+    let jobs = site.rows(jobs, &args![sent]).await;
     for query in [
+        jobs[0].text("id").unwrap().to_owned(),
+        attempts[0].id.to_string(),
         sent.to_string(),
         detail.summary.submission_id.to_string(),
         detail.request_id.to_string(),

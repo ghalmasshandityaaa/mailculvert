@@ -26,7 +26,7 @@ pub enum Format {
 
 /// A CSV cell. Spreadsheets run text that begins like a formula, so such text gets an apostrophe in front.
 /// Numbers of this module are never negative and need none.
-fn cell(text: &str) -> String {
+pub fn cell(text: &str) -> String {
     let is_formula = text.starts_with(['=', '+', '-', '@', '\t', '\r', '\n']);
     let guard = if is_formula { "'" } else { "" };
     if text.contains([',', '"', '\n', '\r', '\t']) {

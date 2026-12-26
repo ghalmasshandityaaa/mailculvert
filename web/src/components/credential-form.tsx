@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { CopyValue } from '@/components/copy'
+import { CheckField } from '@/components/change-dialog'
 import { Field, FormError } from '@/components/page'
 import { NativeSelect } from '@/components/native-select'
 import { Button } from '@/components/ui/button'
@@ -47,6 +48,7 @@ export function CredentialForm({ projectId, environment, onDone }: { projectId: 
       kind: form.get('kind'),
       name: form.get('name'),
       allowed_senders: String(form.get('senders')).split(/[\s,]+/).filter(Boolean),
+      null_sender: form.has('null_sender'),
       allowed_classes: form.getAll('classes'),
       allowed_networks: String(form.get('networks')).split(/[\s,]+/).filter(Boolean),
       delivery_mode: form.get('mode'),
@@ -69,6 +71,7 @@ export function CredentialForm({ projectId, environment, onDone }: { projectId: 
       <Field id="credential-senders" label="May send as" hint="Addresses, or whole domains written as @example.com.">
         <Input id="credential-senders" name="senders" required placeholder="@example.com" autoComplete="off" />
       </Field>
+      <CheckField name="null_sender" label="Also allow an empty sender" hint="Bounces and automatic replies have none." />
       <fieldset className="text-sm">
         <legend className="mb-1.5 font-medium">Classes it may use</legend>
         <div className="grid grid-cols-2 gap-1.5">{classes.map((c) => <label key={c} className="flex items-center gap-2"><input type="checkbox" name="classes" value={c} defaultChecked={c === 'transactional'} className="accent-primary" /> {humanize(c)}</label>)}</div>

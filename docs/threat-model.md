@@ -131,7 +131,7 @@ Paths are below `crates/`, without the prefix `mailculvert-`: `smtp/src/data.rs`
 |---|---|---|---|
 | Script or remote content in a message | `app/src/insight/html.rs`, `harmless`; a sandbox without rights: `web/src/components/message-actions.tsx` | `nothing_active_or_remote_remains` | A05, V1.3.1 |
 | Script in the dashboard, or the dashboard in a frame | `http/src/dashboard.rs`, `content_policy`; `http/src/edge.rs`, `decorate` | `the_policy_allows_nothing_unsafe` | V3.4.3, V3.4.4, V3.4.6 |
-| Formula in an exported file | `metrics/src/export.rs`, `cell` | `text_that_looks_like_a_formula_is_disarmed` | A05, V1.2.10 |
+| Formula in an exported file | `metrics/src/export.rs`, `cell`, also for the list of messages | `text_that_looks_like_a_formula_is_disarmed`, `an_export_has_the_filters_of_the_list_and_no_address` | A05, V1.2.10 |
 | Numbers of another tenant in the metrics | The scope is part of every query: `metrics/src/query.rs`, `Rows::condition` | `a_tenant_sees_only_its_own_traffic` | A01, API1 |
 | Metrics query that takes too much | Limits on range, points, series and distributions: `metrics/src/query.rs`, `metrics/src/export.rs` | `limits_are_enforced` | API4 |
 | Addresses on the suppression list shown to everybody | Masked unless the caller may see them; showing them is audited | `suppressed_addresses_are_masked_unless_an_entitled_caller_asks` | A01, API3 |

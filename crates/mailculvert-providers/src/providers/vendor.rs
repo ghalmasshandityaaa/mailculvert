@@ -138,7 +138,7 @@ impl VendorTransport {
     ) -> SendReport {
         let count = message.recipients.len();
         let unsent = |(outcome, level): (RecipientOutcome, RejectionLevel), reason: &str| {
-            tracing::info!(attempt = %message.attempt, reason, "provider.smtp.not_sent");
+            tracing::info!(event = "provider.smtp.not_sent", attempt = %message.attempt, reason);
             SendReport {
                 recipients: vec![(outcome, None); count],
                 level,

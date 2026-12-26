@@ -249,11 +249,18 @@ async fn raw_mail_follows_the_same_rules_as_smtp() {
         let reply = reply.problem(status, code);
         assert!(!reply.text.contains("nonsense"), "{}", reply.text);
     }
+    let bouncing = site.application(site.api_key(2, 1, |c| c.null_sender = true));
+    let null = headers("<>", "ann@example.net");
+    let foreign = RAW.replace("Subject: Hi", "Sender: ceo@example.org");
+    let reply = raw(&bouncing, "/v1/messages", &null, foreign).await;
+    reply.problem(403, "from_not_authorized");
     let reply = raw(&app, "/v1/messages?class=otp", &ENVELOPE, RAW.to_owned()).await;
     reply.problem(403, "permission_denied");
     let reply = raw(&app, "/v1/messages?klass=otp", &ENVELOPE, RAW.to_owned()).await;
     reply.problem(422, "validation_failed");
     assert!(site.mail.jobs().is_empty());
+    let reply = raw(&bouncing, "/v1/messages", &null, RAW.to_owned()).await;
+    reply.is(202);
 }
 
 #[tokio::test]

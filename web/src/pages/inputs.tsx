@@ -180,14 +180,14 @@ function Quarantine({ sources }: { sources: Source[] }) {
   return (
     <>
       <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-2 md:px-6">
-        <p className="min-w-0 flex-1 basis-72 text-sm text-muted-foreground">Messages that a source delivered and the gateway refused for good. The reason is kept for 30 days and nothing of the message. Correct the cause and submit the message again. A source with its own place for refused messages keeps them there.</p>
+        <p className="min-w-0 flex-1 basis-72 text-sm text-muted-foreground">Messages that a source delivered and the gateway refused for good. The reason is kept for as long as the settings of the gateway say, and nothing of the message. Correct the cause and submit the message again. A source with its own place for refused messages keeps them there.</p>
         <NativeSelect aria-label="Source" className="w-full sm:w-56" value={source_id ?? ''} onChange={(e) => void navigate({ search: { view: 'quarantine', source_id: e.target.value || undefined } })}>
           <option value="">Any source</option>
           {here.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
           {source_id && !here.some((s) => s.id === source_id) && <option value={source_id}>Another source</option>}
         </NativeSelect>
       </div>
-      <PagedList query={list} label="Quarantine" columns={columns} rowKey={(m) => m.id} empty={{ title: 'Nothing was refused', text: source_id ? 'No message of this source was refused in the last 30 days.' : 'No message from a source was refused in this project and environment in the last 30 days.' }} />
+      <PagedList query={list} label="Quarantine" columns={columns} rowKey={(m) => m.id} empty={{ title: 'Nothing was refused', text: source_id ? 'No refused message of this source is kept.' : 'No refused message from a source is kept for this project and environment.' }} />
     </>
   )
 }

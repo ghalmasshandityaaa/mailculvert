@@ -4,6 +4,7 @@ import { getRouteApi } from '@tanstack/react-router'
 import { ActionDialog } from '@/components/action-dialog'
 import { CheckField, FormDialog, FormField, FormGroup } from '@/components/change-dialog'
 import { DataList, PagedList, type Column } from '@/components/data-list'
+import { CorrectLimit, LimitHistory } from '@/components/limit-history'
 import { LimitUse } from '@/components/limit-use'
 import { NativeSelect } from '@/components/native-select'
 import { EmptyState, ErrorState, Field, PageHeader, RowsSkeleton, StaleNotice } from '@/components/page'
@@ -13,80 +14,133 @@ import { ViewLinks } from '@/components/view-links'
 import { all, api } from '@/lib/api'
 import { formatAge, formatDateTime, humanize } from '@/lib/format'
 import { askableProvider, describeLimit, isCountedByProvider, periodNames, readProviderFields } from '@/lib/limits'
+import { localZone } from '@/lib/period'
 import { accountsQuery, projectsQuery, providersQuery, quotaGroupsQuery, useMay, usePaged, workspacesQuery } from '@/lib/queries'
 import { useScope } from '@/lib/scope'
 import { AddBudget, Budgets } from '@/pages/budgets'
-import type { Account, Period, ProviderManifest, QuotaGroup, QuotaLimit } from '@/lib/types'
+import type { Account, Period, ProviderManifest, QuotaGroup, QuotaLimit, Weekday } from '@/lib/types'
 
 const route = getRouteApi('/quotas')
-const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
 const placeOf = (account: Account): Record<string, string> => (account.workspace_id ? { workspace_id: account.workspace_id } : {})
+
+const periodKinds = ['second', 'minute', 'hour', 'day', 'week', 'month', 'custom', 'rolling_24_hours', 'sliding'] as const
+const weekdays: Weekday[] = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
 
 function PeriodFields({ initial }: { initial?: Period }) {
   const [kind, setKind] = useState<Period['kind']>(initial?.kind ?? 'day')
+  const at = initial && 'at' in initial ? initial.at : '00:00:00'
+  const hasSeconds = !at.endsWith(':00')
+  const custom = initial?.kind === 'custom' ? initial : undefined
+  const [unit, number] = Object.entries(custom?.every ?? { days: 14 })[0] ?? []
   return (
     <>
-      <FormField name="period" label="Period">
+      <FormField name="period" label="Period" hint={kind === 'sliding' || kind === 'rolling_24_hours' ? 'It never starts over. What was used comes back bit by bit, as it gets older than this.' : undefined}>
         {(c) => <NativeSelect {...c} value={kind} onChange={(e) => setKind(e.target.value as Period['kind'])}>
-          {(['second', 'minute', 'hour', 'day', 'week', 'month', 'rolling_24_hours', 'sliding'] as const).map((k) => <option key={k} value={k}>{humanize(periodNames[k])}</option>)}
+          {periodKinds.map((k) => <option key={k} value={k}>{humanize(periodNames[k])}</option>)}
         </NativeSelect>}
       </FormField>
-      {(kind === 'day' || kind === 'week' || kind === 'month') && (
+      {kind === 'custom' && (
+        <>
+          <div className="grid grid-cols-2 gap-3">
+            <Field id="every" label="Starts over every"><Input id="every" name="every" type="number" min={1} max={65535} required defaultValue={number} /></Field>
+            <Field id="every_unit" label="Unit"><NativeSelect id="every_unit" name="every_unit" defaultValue={unit}><option value="days">Days</option><option value="months">Months</option></NativeSelect></Field>
+          </div>
+          <Field id="first" label="Counted from" hint="Any day on which it starts over."><Input id="first" name="first" type="date" required defaultValue={custom?.first} aria-describedby="first-hint" /></Field>
+        </>
+      )}
+      {kind === 'week' && <Field id="starts_on" label="Resets on"><NativeSelect id="starts_on" name="starts_on" defaultValue={initial?.kind === 'week' ? initial.starts_on : 'monday'}>{weekdays.map((d) => <option key={d} value={d}>{humanize(d)}</option>)}</NativeSelect></Field>}
+      {(kind === 'day' || kind === 'week' || kind === 'month' || kind === 'custom') && (
         <div className="grid grid-cols-2 gap-3">
-          <Field id="zone" label="Time zone"><Input id="zone" name="zone" required defaultValue={initial && 'zone' in initial ? initial.zone : zone} /></Field>
-          <Field id="at" label="Resets at"><Input id="at" name="at" type="time" required defaultValue={initial && 'at' in initial ? initial.at.slice(0, 5) : '00:00'} /></Field>
+          <Field id="zone" label="Time zone"><Input id="zone" name="zone" required defaultValue={initial && 'zone' in initial ? initial.zone : localZone} /></Field>
+          <Field id="at" label="Resets at"><Input id="at" name="at" type="time" step={hasSeconds ? 'any' : undefined} required defaultValue={hasSeconds ? at : at.slice(0, 5)} /></Field>
         </div>
       )}
       {kind === 'month' && <Field id="day" label="Day of the month" hint="In shorter months the last day is used."><Input id="day" name="day" type="number" min={1} max={31} required defaultValue={initial?.kind === 'month' ? initial.day : 1} /></Field>}
-      {kind === 'sliding' && <Field id="minutes" label="Length in minutes"><Input id="minutes" name="minutes" type="number" min={1} max={44640} required defaultValue={initial?.kind === 'sliding' ? initial.length / 60 : 60} /></Field>}
+      {kind === 'sliding' && <Field id="minutes" label="Length in minutes"><Input id="minutes" name="minutes" type="number" min={0.01} max={527040} step="any" required defaultValue={initial?.kind === 'sliding' ? initial.length / 60 : 60} /></Field>}
     </>
   )
 }
 
 function readPeriod(form: FormData): Period {
   const kind = String(form.get('period')) as Period['kind']
-  const at = `${form.get('at')}:00`
+  const time = String(form.get('at'))
+  const at = time.length === 5 ? `${time}:00` : time
   const where = String(form.get('zone'))
-  if (kind === 'day') return { kind, zone: where, at }
-  if (kind === 'week') return { kind, zone: where, at, starts_on: 'monday' }
-  if (kind === 'month') return { kind, zone: where, at, day: Number(form.get('day')) }
-  if (kind === 'sliding') return { kind, length: Number(form.get('minutes')) * 60 }
-  return { kind } as Period
+  switch (kind) {
+    case 'day': return { kind, zone: where, at }
+    case 'week': return { kind, zone: where, at, starts_on: String(form.get('starts_on')) as Weekday }
+    case 'month': return { kind, zone: where, at, day: Number(form.get('day')) }
+    case 'custom': {
+      const every = Number(form.get('every'))
+      return { kind, zone: where, first: String(form.get('first')), at, every: form.get('every_unit') === 'months' ? { months: every } : { days: every } }
+    }
+    case 'sliding': return { kind, length: Math.round(Number(form.get('minutes')) * 60) }
+    default: return { kind }
+  }
+}
+
+function LimitFields({ owners, about }: { owners: [string, string][]; about?: string }) {
+  const [owner, setOwner] = useState(owners[0]?.[0] ?? '')
+  const [purpose, setPurpose] = useState<QuotaLimit['purpose']>('cap')
+  const canBeFree = isCountedByProvider({ owner: { kind: owner.split(' ')[0] as QuotaLimit['owner']['kind'], id: '' } })
+  const isFree = canBeFree && purpose === 'free_allowance'
+  return (
+    <>
+      {about
+        ? <input type="hidden" name="owner" value={owner} />
+        : <FormField name="owner" label="Applies to">{(c) => <NativeSelect {...c} value={owner} onChange={(e) => setOwner(e.target.value)}>{owners.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</NativeSelect>}</FormField>}
+      {canBeFree && (
+        <FormField name="purpose" label="When it is used up" hint={isFree ? 'The free allowance of the provider is only counted. The routing strategy “Free tier first” uses such accounts until their free messages are used up.' : undefined}>
+          {(c) => <NativeSelect {...c} value={purpose} onChange={(e) => setPurpose(e.target.value as QuotaLimit['purpose'])}><option value="cap">Nothing more is sent</option><option value="free_allowance">It was free, and sending goes on</option></NativeSelect>}
+        </FormField>
+      )}
+      <div className="grid grid-cols-2 gap-3">
+        <FormField name="cap" label="Amount">{(c) => <Input {...c} type="number" min={0} required />}</FormField>
+        <FormField name="unit" label="Of">{(c) => <NativeSelect key={String(isFree)} {...c}>{!isFree && <option value="recipients">Recipients</option>}<option value="messages">Messages</option>{!isFree && <option value="bytes">Bytes</option>}</NativeSelect>}</FormField>
+      </div>
+      <PeriodFields />
+    </>
+  )
 }
 
 /** `owners` are pairs of kind and identifier, with a name for each. */
 function AddLimit({ owners, about }: { owners: [string, string][]; about?: string }) {
   return (
-    <ActionDialog size={about ? 'sm' : 'default'} trigger="Add limit" about={about && `for ${about}`} title={about ? `Add a limit for ${about}` : 'Add a limit'} confirm="Add" description="A message is sent only when every limit that applies to it has room. The amount is reserved before sending, so a limit is never exceeded. What was sent before does not count."
+    <FormDialog size={about ? 'sm' : 'default'} trigger="Add limit" about={about && `for ${about}`} title={about ? `Add a limit for ${about}` : 'Add a limit'} confirm="Add" description="A message is sent only when every limit that applies to it has room. The amount is reserved before sending, so a limit is never exceeded. What was sent before does not count."
       run={(form) => {
         const [kind, id] = String(form.get('owner')).split(' ')
-        return api('/limits', { method: 'POST', body: { owner: { kind, id }, purpose: 'cap', unit: form.get('unit'), cap: Number(form.get('cap')), period: readPeriod(form) } })
+        return api('/limits', { method: 'POST', body: { owner: { kind, id }, purpose: form.get('purpose') ?? 'cap', unit: form.get('unit'), cap: Number(form.get('cap')), period: readPeriod(form) } })
       }}
       done={() => 'Limit added'}>
-      {about
-        ? <input type="hidden" name="owner" value={owners[0]?.[0]} />
-        : <Field id="owner" label="Applies to"><NativeSelect id="owner" name="owner">{owners.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</NativeSelect></Field>}
-      <div className="grid grid-cols-2 gap-3">
-        <Field id="cap" label="Amount"><Input id="cap" name="cap" type="number" min={0} required /></Field>
-        <Field id="unit" label="Of"><NativeSelect id="unit" name="unit"><option value="recipients">Recipients</option><option value="messages">Messages</option><option value="bytes">Bytes</option></NativeSelect></Field>
-      </div>
-      <PeriodFields />
-    </ActionDialog>
+      <LimitFields owners={owners} about={about} />
+    </FormDialog>
   )
 }
 
-function LimitActions({ limit: l, about, provider }: { limit: QuotaLimit; about: string; provider?: ProviderManifest }) {
+function LimitActions({ limit: l, about, provider, canChange }: { limit: QuotaLimit; about: string; provider?: ProviderManifest; canChange: boolean }) {
+  if (l.is_shared) return null
+  const isFree = l.purpose === 'free_allowance'
   return (
     <span className="inline-flex flex-wrap gap-1 @4xl:justify-end">
-      {isCountedByProvider(l) && <EnterUsage limit={l} about={`of the ${about}`} />}
-      <FormDialog trigger="Edit" about={about} title="Change this limit" confirm="Save" version={l.version} description="A lower limit applies at once. What has been used stays counted."
-        run={(form) => api(`/limits/${l.id}`, { method: 'PUT', ifMatch: l.version, body: { cap: Number(form.get('cap')), period: readPeriod(form), ...readProviderFields(form, l, provider) } })} done={() => 'Limit changed'}>
-        <FormField name="cap" label={`Amount (${l.unit})`}>{(c) => <Input {...c} type="number" min={1} required defaultValue={l.cap} />}</FormField>
-        <PeriodFields initial={l.period} />
-        <ProviderFields limit={l} provider={provider} />
-      </FormDialog>
-      <ActionDialog trigger="Delete" about={about} title="Delete this limit" confirm="Delete" destructive description="Nothing holds back mail on this limit any more, and its history is removed."
-        run={() => api(`/limits/${l.id}`, { method: 'DELETE', ifMatch: l.version })} done={() => 'Limit deleted'} />
+      {canChange && (
+        <>
+          {isCountedByProvider(l) && <EnterUsage limit={l} about={`of the ${about}`} />}
+          <CorrectLimit limit={l} about={about} />
+        </>
+      )}
+      <LimitHistory limit={l} about={about} />
+      {canChange && (
+        <>
+          <FormDialog trigger="Edit" about={about} title="Change this limit" confirm="Save" version={l.version} description={isFree ? 'What has been used stays counted.' : 'A lower limit applies at once. What has been used stays counted.'}
+            run={(form) => api(`/limits/${l.id}`, { method: 'PUT', ifMatch: l.version, body: { cap: Number(form.get('cap')), period: readPeriod(form), ...readProviderFields(form, l, provider) } })} done={() => 'Limit changed'}>
+            <FormField name="cap" label={`Amount (${l.unit})`}>{(c) => <Input {...c} type="number" min={1} required defaultValue={l.cap} />}</FormField>
+            <PeriodFields initial={l.period} />
+            <ProviderFields limit={l} provider={provider} />
+          </FormDialog>
+          <ActionDialog trigger="Delete" about={about} title="Delete this limit" confirm="Delete" destructive description={isFree ? 'The strategy “Free tier first” no longer knows of these free messages, and the history is removed.' : 'Nothing holds back mail on this limit any more, and its history is removed.'}
+            run={() => api(`/limits/${l.id}`, { method: 'DELETE', ifMatch: l.version })} done={() => 'Limit deleted'} />
+        </>
+      )}
     </span>
   )
 }
@@ -143,7 +197,7 @@ function Groups({ accounts }: { accounts: Account[] }) {
       if (own.length === 0) return <span className="text-warning">No limit yet, so it holds nothing back</span>
       return <ul className="space-y-2">{own.map((l) => {
         const provider = askableProvider(l, accounts, items, providers)
-        return <li key={l.id} className="flex flex-wrap items-center gap-x-4 gap-y-1"><div className="min-w-48 flex-1"><span className="text-xs text-muted-foreground">{describeLimit(l)}</span><LimitUse limit={l} /><ProviderUsage limit={l} provider={provider} canChange={canManage} /></div>{canManage && <LimitActions limit={l} about={`limit of ${g.name}`} provider={provider} />}</li>
+        return <li key={l.id} className="flex flex-wrap items-center gap-x-4 gap-y-1"><div className="min-w-48 flex-1"><span className="text-xs text-muted-foreground">{describeLimit(l)}{l.purpose === 'free_allowance' && ', free allowance only'}</span><LimitUse limit={l} /><ProviderUsage limit={l} provider={provider} canChange={canManage} /></div><LimitActions limit={l} about={`limit of ${g.name}`} provider={provider} canChange={canManage} /></li>
       })}</ul>
     } },
     { name: 'Actions', width: '14rem', align: 'end', cell: (g) => canManage && (
@@ -207,7 +261,7 @@ function LimitList() {
     { name: 'Use', width: 'minmax(0,1.3fr)', cell: (l) => <><LimitUse limit={l} /><ProviderUsage limit={l} provider={askableProvider(l, accounts, groups, providers)} canChange={mayChange(l)} /></> },
     { name: 'Resets', width: '8rem', cell: (l) => <time dateTime={l.next_reset_at} title={formatDateTime(l.next_reset_at)}>{formatAge(l.next_reset_at)}</time> },
     { name: 'Runs out', width: '9rem', cell: (l) => (l.exhausted_at ? <span className="text-warning">Estimated {formatAge(l.exhausted_at)}</span> : l.is_shared ? 'Shared with others' : 'Not expected') },
-    { name: 'Actions', width: '15rem', align: 'end', cell: (l) => mayChange(l) && <LimitActions limit={l} about={`limit of ${ownerName(l)}`} provider={askableProvider(l, accounts, groups, providers)} /> },
+    { name: 'Actions', width: '15rem', align: 'end', cell: (l) => <LimitActions limit={l} about={`limit of ${ownerName(l)}`} provider={askableProvider(l, accounts, groups, providers)} canChange={mayChange(l)} /> },
   ]
   return (
     <>

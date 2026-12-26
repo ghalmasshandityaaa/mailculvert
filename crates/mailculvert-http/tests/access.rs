@@ -138,7 +138,7 @@ fn sample(method: &Method, route: &str) -> Sample {
             Some(json!({ "state": "draining", "acknowledge_last_account": true })),
             200,
         ),
-        ("GET", "/api/v1/credentials" | "/api/v1/messages") => {
+        ("GET", "/api/v1/credentials" | "/api/v1/messages" | "/api/v1/messages/export") => {
             resource(format!("{route}?{in_project}"), None, 200)
         }
         ("POST", "/api/v1/credentials") => resource(

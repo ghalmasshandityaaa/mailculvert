@@ -162,10 +162,12 @@ impl Operations {
             currency: draft.amount.currency,
             stops: each_once(draft.stops),
         };
-        let limit = checked(id, owner, draft.amount.micros, period, budget)?;
+        let amount = ("amount.micros", draft.amount.micros);
+        let limit = checked(id, owner, amount, period, budget)?;
         let spent = draft.spent_before.unwrap_or(0);
         if spent > limit.cap() {
-            return Err(invalid("spent_before", "This is more than the budget."));
+            let message = "This is more than the budget.";
+            return Err(invalid("spent_before_micros", message));
         }
         let mut after = described(&limit);
         after["spent_before"] = json!(draft.spent_before);
@@ -210,7 +212,7 @@ impl Operations {
         let new = checked(
             id,
             owner,
-            micros,
+            ("amount_micros", micros),
             old.limit.period().clone(),
             budget.clone(),
         )?;
@@ -301,10 +303,11 @@ fn month(zone: Zone) -> Result<Period, Refusal> {
     })
 }
 
+/// The amount comes with its path in the request.
 fn checked(
     id: LimitId,
     owner: LimitOwner,
-    micros: u64,
+    (path, micros): (&str, u64),
     period: Period,
     budget: Budget,
 ) -> Result<Limit, Refusal> {
@@ -316,10 +319,6 @@ fn checked(
         let message = "A budget belongs to an account, a project or a workspace.";
         return Err(invalid("owner.kind", message));
     }
-    Limit::budget(id, owner, micros, period, budget).map_err(|_| {
-        invalid(
-            "amount.micros",
-            "This is a number from 1 to 9223372036854775807.",
-        )
-    })
+    Limit::budget(id, owner, micros, period, budget)
+        .map_err(|_| invalid(path, "This is a number from 1 to 9223372036854775807."))
 }

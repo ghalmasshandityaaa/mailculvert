@@ -40,7 +40,7 @@ fn identity(credential: Credential) -> Identity {
         credential: credential.id,
         tenant: credential.tenant,
         senders: credential.allowed_senders,
-        allows_null_sender: false,
+        allows_null_sender: credential.null_sender,
         classes: credential.allowed_classes,
         // Checked together with the secret.
         networks: None,

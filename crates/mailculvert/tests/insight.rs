@@ -908,6 +908,7 @@ async fn a_foreign_member_sees_nothing(
         format!("/api/v1/messages/{message}/content"),
         format!("/api/v1/messages/{message}/source"),
         format!("/api/v1/messages?{own}"),
+        format!("/api/v1/messages/export?{own}"),
         format!("/api/v1/overview?{own}"),
         format!("/api/v1/metrics?measure=delivered&{own}"),
         format!("/api/v1/metrics/export?measure=delivered&{own}"),

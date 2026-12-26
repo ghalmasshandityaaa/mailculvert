@@ -248,7 +248,7 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
         let deadline = self.deadline(self.config.tls_timeout);
         let accepted = timeout_at(deadline, self.server.tls.accept(stream));
         let Ok(Ok(stream)) = accepted.await else {
-            tracing::info!(session = %self.id, "smtp.server.tls_failed");
+            tracing::info!(event = "smtp.server.tls_failed", session = %self.id);
             return Err(End::TlsFailed);
         };
         self.in_tls = true;
@@ -446,7 +446,7 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
             return self.reply(sequence("Send EHLO first.")).await;
         }
         if !self.server.gate.may_sign_in(self.client) {
-            tracing::warn!(session = %self.id, "smtp.server.auth_blocked");
+            tracing::warn!(event = "smtp.server.auth_blocked", session = %self.id);
             let answer = Answer::fixed(421, "4.7.0", "Too many failed sign-ins, try again later.");
             return self.reply(answer).await;
         }
@@ -496,7 +496,7 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
         };
         match checked {
             Ok(identity) => {
-                tracing::info!(session = %self.id, credential = %identity.credential, "smtp.server.signed_in");
+                tracing::info!(event = "smtp.server.signed_in", session = %self.id, credential = %identity.credential);
                 self.info = Some(SessionInfo {
                     id: self.id,
                     client: self.client,
@@ -505,7 +505,7 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
                 self.reply(Answer::fixed(235, "2.7.0", "Signed in")).await
             }
             Err(error) if error.code().is_retryable() => {
-                tracing::warn!(session = %self.id, code = %error.code(), "smtp.server.auth_unavailable");
+                tracing::warn!(event = "smtp.server.auth_unavailable", session = %self.id, code = %error.code());
                 let text = "Sign-in is not possible at the moment.";
                 self.reply(Answer::fixed(454, "4.7.0", text)).await
             }
@@ -548,7 +548,7 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
         // Counted before the delay, so parallel sessions cannot outrun the limit.
         self.server.gate.record_failure(self.client);
         self.auth_failures += 1;
-        tracing::warn!(session = %self.id, "smtp.server.auth_failed");
+        tracing::warn!(event = "smtp.server.auth_failed", session = %self.id);
         sleep(self.config.auth_failure_delay).await;
         if self.auth_failures >= self.config.max_auth_failures {
             let answer = Answer::fixed(421, "4.7.0", "Too many failed sign-ins.");
@@ -609,17 +609,17 @@ impl<A: Authenticator, S: SubmissionSink> Session<'_, A, S> {
                 match transaction.finish(body).await {
                     Ok(completion) => {
                         self.errors = 0;
-                        tracing::info!(session = %self.id, size, "smtp.server.message_accepted");
+                        tracing::info!(event = "smtp.server.message_accepted", session = %self.id, size);
                         self.reply(completion.into()).await
                     }
                     Err(error) => {
-                        tracing::info!(session = %self.id, code = %error.code(), "smtp.server.message_refused");
+                        tracing::info!(event = "smtp.server.message_refused", session = %self.id, code = %error.code());
                         self.reply(error.into()).await
                     }
                 }
             }
             Err(answer) => {
-                tracing::info!(session = %self.id, reply = answer.code(), "smtp.server.message_refused");
+                tracing::info!(event = "smtp.server.message_refused", session = %self.id, reply = answer.code());
                 self.reply(answer).await
             }
         }

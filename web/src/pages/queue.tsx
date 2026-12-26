@@ -10,11 +10,12 @@ import { ResolveDialog } from '@/components/resolve-dialog'
 import { StateLabel } from '@/components/state'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
-import { api, query } from '@/lib/api'
-import { formatAge, formatDateTime, formatDuration, humanize } from '@/lib/format'
+import { Input } from '@/components/ui/input'
+import { all, api, query } from '@/lib/api'
+import { formatAge, formatDateTime, formatDuration, humanize, readLocalTime } from '@/lib/format'
 import { useCan, usePaged } from '@/lib/queries'
-import { useScope } from '@/lib/scope'
-import type { DeadLetter, Page, QueueDepth, QueuedJob, QueuePause, UnknownOutcome } from '@/lib/types'
+import { useScope, type DeadFilters } from '@/lib/scope'
+import type { DeadLetter, OrderResult, Page, QueueDepth, QueuedJob, QueuePause, UnknownOutcome } from '@/lib/types'
 
 const route = getRouteApi('/queue')
 const classes = ['otp', 'authentication', 'reset', 'transactional', 'notification', 'marketing']
@@ -95,10 +96,37 @@ function Unknown() {
   )
 }
 
+// shortcut: the gateway has no list of its reasons. A rarer one can be chosen once a message with it is on the page.
+const usualReasons = ['max_attempts', 'max_elapsed', 'expired', 'permanent_rejection', 'no_eligible_route', 'policy_denied']
+
+/** `job` is there while the replay waits for its time. */
+function Replayed({ id, job }: { id: string; job: QueuedJob | undefined }) {
+  if (!job) return <>Replayed: {messageLink(id)}</>
+  return (
+    <>
+      Planned{job.next_attempt_at && ` for ${formatDateTime(job.next_attempt_at)}`}: {messageLink(id)}{' '}
+      <ActionDialog trigger="Cancel the replay" about={id} title="Cancel the planned replay" confirm="Cancel the replay" destructive description="It is not sent. To send it after all, open the replay and choose Send again there."
+        run={() => api<OrderResult>(`/replays/${id}`, { method: 'DELETE' })} done={(result) => (result.may_have_been_sent ? 'Cancelled, but some recipients may have it already' : 'The replay is cancelled')} />
+    </>
+  )
+}
+
 function Dead() {
   const { projectId, environment } = useScope()
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set())
-  const letters = usePaged<DeadLetter>('queue', '/dead-letters', { project_id: projectId, environment }, projectId !== undefined)
+  const { view, reason, class: cls, from, to } = route.useSearch()
+  const navigate = route.useNavigate()
+  const found = { reason, class: cls, from: from && readLocalTime(from), to: to && readLocalTime(to) }
+  const isFiltered = Object.values(found).some(Boolean)
+  const filter = { project_id: projectId, environment, ...found }
+  const letters = usePaged<DeadLetter>('queue', '/dead-letters', filter, projectId !== undefined)
+  const rows = letters.data?.pages.flatMap((page) => page.items) ?? []
+  const planned = useQuery({ queryKey: ['planned-replays', projectId, environment], enabled: rows.some((d) => d.replayed_by), queryFn: () => all<QueuedJob>('/queue/jobs', { project_id: projectId, environment, state: 'scheduled', limit: '200' }) }).data?.items
+  const reasons = [...new Set([...usualReasons, ...rows.map((d) => d.reason), ...(reason ? [reason] : [])])]
+  const change = (next: DeadFilters) => { setSelected(new Set()); void navigate({ search: { view, reason, class: cls, from, to, ...next } }) }
+  const time = (name: 'from' | 'to', label: string, value: string | undefined) => (
+    <label className="flex items-center gap-2 text-sm">{label} <Input key={value} type="datetime-local" className="w-auto" defaultValue={value} onBlur={(e) => { if (e.target.value !== (value ?? '')) change({ [name]: e.target.value || undefined }) }} onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }} /></label>
+  )
   const toggle = (id: string, on: boolean) => setSelected((old) => { const next = new Set(old); if (on) next.add(id); else next.delete(id); return next })
   const columns: Column<DeadLetter>[] = [
     { name: 'Select', width: '3.5rem', cell: (d) => <Checkbox aria-label={`Select ${d.message_id}`} disabled={d.replayed_by !== null || d.payload_deleted} checked={selected.has(d.message_id)} onCheckedChange={(on) => toggle(d.message_id, on)} /> },
@@ -106,12 +134,20 @@ function Dead() {
     { name: 'Failed because', width: 'minmax(0,1fr)', cell: (d) => humanize(d.reason) },
     { name: 'Recipients', width: '7rem', align: 'end', cell: (d) => <span className="tabular-nums">{d.failed_recipients} of {d.recipient_count}</span> },
     { name: 'Failed', width: '8rem', cell: (d) => <time dateTime={d.ended_at} title={formatDateTime(d.ended_at)}>{formatAge(d.ended_at)}</time> },
-    { name: 'Replay', width: '11rem', cell: (d) => (d.replayed_by ? <>Replayed: {messageLink(d.replayed_by)}</> : d.payload_deleted ? 'Content deleted' : d.payload_kept_until ? `Possible until ${formatDateTime(d.payload_kept_until)}` : 'Possible') },
+    { name: 'Replay', width: '11rem', cell: (d) => (d.replayed_by ? <Replayed id={d.replayed_by} job={planned?.find((j) => j.message_id === d.replayed_by)} /> : d.payload_deleted ? 'Content deleted' : d.payload_kept_until ? `Possible until ${formatDateTime(d.payload_kept_until)}` : 'Possible') },
   ]
   return (
     <>
-      {selected.size > 0 && <div className="flex items-center gap-2 border-b px-4 py-2 md:px-6"><ReplayDialog trigger={`Replay ${selected.size} selected`} ids={[...selected]} onDone={() => setSelected(new Set())} /><Button variant="ghost" onClick={() => setSelected(new Set())}>Clear selection</Button></div>}
-      <PagedList query={letters} label="Dead letters" columns={columns} rowKey={(d) => d.message_id} empty={{ title: 'No dead letters', text: 'No message has failed for good in this project and environment.' }} />
+      <div className="flex flex-wrap items-center gap-2 border-b px-4 py-2 md:px-6">
+        <div className="w-full sm:w-52"><NativeSelect aria-label="Why it failed" value={reason ?? ''} onChange={(e) => change({ reason: e.target.value || undefined })}><option value="">Any reason</option>{reasons.map((r) => <option key={r} value={r}>{humanize(r)}</option>)}</NativeSelect></div>
+        <div className="w-full sm:w-40"><NativeSelect aria-label="Class" value={cls ?? ''} onChange={(e) => change({ class: e.target.value || undefined })}><option value="">Any class</option>{classes.map((c) => <option key={c} value={c}>{humanize(c)}</option>)}</NativeSelect></div>
+        {time('from', 'Failed from', from)}
+        {time('to', 'until', to)}
+        {isFiltered && <Button variant="ghost" onClick={() => change({ reason: undefined, class: undefined, from: undefined, to: undefined })}>Clear filters</Button>}
+        {rows.length > 0 && selected.size === 0 && <ReplayDialog trigger={isFiltered ? 'Replay everything found' : 'Replay all'} what={{ filter }} />}
+      </div>
+      {selected.size > 0 && <div className="flex items-center gap-2 border-b px-4 py-2 md:px-6"><ReplayDialog trigger={`Replay ${selected.size} selected`} what={{ message_ids: [...selected] }} onDone={() => setSelected(new Set())} /><Button variant="ghost" onClick={() => setSelected(new Set())}>Clear selection</Button></div>}
+      <PagedList query={letters} label="Dead letters" columns={columns} rowKey={(d) => d.message_id} empty={isFiltered ? { title: 'No dead letters match', text: 'Change or clear the filters to see more.' } : { title: 'No dead letters', text: 'No message has failed for good in this project and environment.' }} />
     </>
   )
 }

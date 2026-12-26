@@ -282,6 +282,8 @@ pub struct Credential {
     /// The public half: the SMTP username.
     pub lookup: String,
     pub allowed_senders: Vec<SenderPattern>,
+    /// Whether the null sender `<>` is allowed.
+    pub null_sender: bool,
     pub allowed_classes: Vec<MessageClass>,
     /// Everywhere when empty.
     pub allowed_networks: Vec<IpNet>,
@@ -331,7 +333,7 @@ pub struct MessageFilter {
     pub from: Option<Timestamp>,
     /// Accepted before.
     pub to: Option<Timestamp>,
-    /// A complete message, submission, request, SMTP session or upstream identifier.
+    /// A complete message, submission, request, SMTP session, job, attempt or upstream identifier.
     pub query: Option<String>,
     pub recipient: Option<EmailAddress>,
 }

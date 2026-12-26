@@ -512,9 +512,10 @@ pub async fn credential(installation: &mut Installation, api: &mut Api, mode: &s
     let credential = json!({
         "project_id": projects["items"][0]["id"], "environment": "development", "kind": "smtp",
         "name": mode, "allowed_senders": ["@example.com"], "allowed_classes": ["transactional"],
-        "allowed_networks": [], "delivery_mode": mode, "expires_at": null,
+        "allowed_networks": [], "delivery_mode": mode, "expires_at": null, "null_sender": true,
     });
     let issued = api.post("/api/v1/credentials", credential, 201).await;
+    assert_eq!(issued["credential"]["null_sender"], true);
     assert_eq!(issued["smtp_endpoint"]["starttls_port"], 2525);
     let text = |key: &str| issued[key].as_str().unwrap().to_owned();
     let login = Login {

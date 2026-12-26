@@ -1,5 +1,6 @@
 import type { Page, Route } from '@playwright/test'
 import { analytics } from './fixtures-analytics'
+import { gaps } from './fixtures-gaps'
 import { operating } from './fixtures-operating'
 import { privacy } from './fixtures-privacy'
 import { settings } from './fixtures-settings'
@@ -51,7 +52,7 @@ const depth = (cls: string, state: string, jobs: number, age: number, paused = f
 const limit = (n: number, kind: string, owner: string, cap: number, remaining: number, period: Period, exhausted_at: string | null = null, is_shared = false) => ({ id: id('lim', n), owner: { kind, id: owner }, purpose: 'cap', unit: 'recipients', cap, period, version: 1, is_shared, consumed: is_shared ? null : cap - remaining, reserved: is_shared ? null : 0, remaining, next_reset_at: at(-20000), exhausted_at })
 const member = (n: number, name: string, role: string, scope: Record<string, string>): Member => ({ id: id('usr', n), email: `${name.split(' ')[0]?.toLowerCase()}@example.com`, display_name: name, disabled: false, second_factor: n === 1, created_at: at(9_000_000), last_sign_in_at: at(3000 * n),
   grants: [{ id: id('grn', n), principal_id: id('usr', n), role, role_name: role, permissions: [], scope, expires_at: null, identity_provider_id: null, granted_by: id('usr', 1), created_at: at(9_000_000) }] })
-const credential = (n: number, name: string, revoked_at: string | null): Credential => ({ id: id('key', n), project_id: id('prj', 1), environment: 'production', kind: n % 2 ? 'smtp' : 'api', name, created_at: at(900000), expires_at: null, previous_expires_at: null, revoked_at })
+const credential = (n: number, name: string, revoked_at: string | null): Credential => ({ id: id('key', n), project_id: id('prj', 1), environment: 'production', kind: n % 2 ? 'smtp' : 'api', name, null_sender: n === 1, created_at: at(900000), expires_at: null, previous_expires_at: null, revoked_at })
 const policy: PolicyDocument = {
   rules: [{ name: 'One-time codes', when: { class: 'otp' }, action: { use_pool: id('pol', 1) } }, { name: 'Weekend', when: { any: [{ class: 'marketing' }, { recipient_domain: 'example.org' }] }, action: 'deny' }],
   default: { use_pool: id('pol', 2) },
@@ -131,7 +132,7 @@ export async function mockApi(page: Page, { setup = 'complete', signedIn = true,
     if (call === 'POST /credentials') {
       if (!verified) return route.fulfill(problem(403, 'verification_required', 'Confirm your password to continue.'))
       return route.fulfill({ status: 201, json: { username: 'mc_smtp_abc', secret: 'shown-once', smtp_endpoint: { host: 'mail.example.com', starttls_port: 2525, tls_port: 4650 },
-        credential: { id: id('key', 1), project_id: id('prj', 1), environment: 'production', kind: 'smtp', name: 'Shop', created_at: at(1), expires_at: null, previous_expires_at: null, revoked_at: null } } })
+        credential: { id: id('key', 1), project_id: id('prj', 1), environment: 'production', kind: 'smtp', name: 'Shop', null_sender: false, created_at: at(1), expires_at: null, previous_expires_at: null, revoked_at: null } } })
     }
     if (call === 'POST /session') return route.fulfill(problem(401, 'authentication_failed', 'The email or password is wrong.'))
     if (call === 'GET /projects') return route.fulfill(list([{ id: id('prj', 1), workspace_id: id('wsp', 1), name: 'Storefront', environments: ['development', 'staging', 'production'], archived_at: null, version: 1 }]))
@@ -171,7 +172,7 @@ export async function mockApi(page: Page, { setup = 'complete', signedIn = true,
     if (call === 'GET /dead-letters') return route.fulfill(list([1, 2, 3].map((n) => ({ message_id: id('msg', 40 + n), project_id: id('prj', 1), environment: 'production', class: n === 3 ? 'otp' : 'transactional', reason: 'attempts_exhausted', created_at: at(90000), ended_at: at(4000 * n), expires_at: at(100),
       failed_recipients: 1, recipient_count: 3, policy_id: null, policy_version: null, payload_kept_until: at(-2_000_000), payload_deleted: false, replayed_by: n === 2 ? id('msg', 50) : null, attempts: [] }))))
     if (call === 'POST /replays/preview' || call === 'POST /replays') {
-      const ids = route.request().postDataJSON().message_ids as string[]
+      const ids = (route.request().postDataJSON().message_ids ?? [id('msg', 41), id('msg', 42)]) as string[]
       return route.fulfill(list(ids.map((m, i) => ({ message_id: m, can_replay: i === 0, refusal: i === 0 ? null : 'expired_for_good', recipients: 1, replay_id: i === 0 && call === 'POST /replays' ? id('msg', 60) : null }))))
     }
     if (call === 'GET /policies') return route.fulfill(list([{ id: id('rte', 1), workspace_id: id('wsp', 1), name: 'Production mail', version: 9, active_version: 4, latest_version: 4, bindings: [{ project_id: id('prj', 1), environment: 'production' }] }]))
@@ -188,7 +189,7 @@ export async function mockApi(page: Page, { setup = 'complete', signedIn = true,
     if (call === 'GET /suppressions') return route.fulfill(list([['j***@example.net', 'hard_bounce', null], ['m***@example.org', 'complaint', id('prj', 1)]].map(([address, reason, project_id], i) => ({ id: id('sup', i), workspace_id: id('wsp', 1), project_id, address, reason, created_at: at(80000), expires_at: null, sensitive: false }))))
     if (call === 'POST /suppressions/import') return route.fulfill({ json: { added: 1, already_present: 1, invalid: [2] } })
     if (call === 'GET /credentials') return route.fulfill(list([credential(1, 'Shop backend', null), credential(2, 'Old worker', at(4000))]))
-    for (const answer of [analytics, sources, operating, tenancy, settings, privacy]) {
+    for (const answer of [analytics, sources, operating, tenancy, settings, privacy, gaps]) {
       const json = answer(call, url, route)
       if (json !== undefined) return route.fulfill({ json })
     }

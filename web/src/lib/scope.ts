@@ -7,6 +7,8 @@ export type ScopeSearch = { project?: string; env?: Environment }
 
 export const messageFilters = ['state', 'q', 'class', 'account_id', 'outcome', 'attempt_from', 'attempt_to', 'domain', 'from', 'to'] as const
 export type MessageFilters = { [name in (typeof messageFilters)[number]]?: string }
+/** Of dead letters. The times are local, as a `datetime-local` control holds them. */
+export type DeadFilters = { reason?: string; class?: string; from?: string; to?: string }
 
 const environments: readonly string[] = ['development', 'staging', 'production']
 

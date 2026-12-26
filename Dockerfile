@@ -42,6 +42,7 @@ FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872
 # Copies the parent: COPY takes over the mode of what is inside its source, not of the source itself.
 COPY --from=build --chown=65532:65532 /out/volumes/ /
 COPY --from=build /out/usr/local/bin/mailculvert /usr/local/bin/mailculvert
+COPY LICENSE THIRD-PARTY-NOTICES.md /usr/share/doc/mailculvert/
 USER 65532:65532
 VOLUME ["/data", "/keys"]
 EXPOSE 8080 2525 4650

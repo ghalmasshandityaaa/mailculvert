@@ -90,7 +90,7 @@ impl Directories {
         }
         if removed > 0 {
             sync_directory(&temporary)?;
-            tracing::info!(name: "spool.unfinished_removed", removed);
+            tracing::info!(event = "spool.unfinished_removed", removed);
         }
         Ok(Self {
             root: root.to_owned(),
@@ -200,7 +200,7 @@ impl Drop for SpoolFile {
             && let Err(error) = remove_if_present(&self.path)
         {
             // The next start or the orphan scan removes it.
-            tracing::warn!(name: "spool.discard_failed", kind = ?error.kind());
+            tracing::warn!(event = "spool.discard_failed", kind = ?error.kind());
         }
     }
 }

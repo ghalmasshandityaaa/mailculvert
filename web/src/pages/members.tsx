@@ -4,6 +4,7 @@ import { getRouteApi, Link } from '@tanstack/react-router'
 import { ActionDialog } from '@/components/action-dialog'
 import { ShownOnce } from '@/components/copy'
 import { PagedList, type Column } from '@/components/data-list'
+import { Expiring } from '@/components/expiring'
 import { NativeSelect } from '@/components/native-select'
 import { Field, PageHeader } from '@/components/page'
 import { StateLabel } from '@/components/state'
@@ -242,6 +243,7 @@ export function Members() {
       <nav aria-label="Member views" className="flex gap-1 overflow-x-auto border-b px-3 md:px-5">
         {Object.entries(views).map(([value, { label }]) => <Link key={value} to="/members" search={{ view: value }} aria-current={view === value ? 'page' : undefined} className="shrink-0 border-b-2 border-transparent px-2 py-2 text-sm text-muted-foreground hover:text-foreground aria-[current=page]:border-primary aria-[current=page]:font-medium aria-[current=page]:text-foreground">{label}</Link>)}
       </nav>
+      <Expiring kinds={['service_account_token']} />
       {(views[view] ?? views.people)?.page()}
       <ShownOnce title="Pass this link on" text="It works once, for seven days, and is not shown again. Send it only to the person it is for." label="Link" value={link} onClose={() => setLink(undefined)} />
     </>

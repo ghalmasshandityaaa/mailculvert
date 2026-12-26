@@ -61,7 +61,8 @@ pub struct AlertChannelKind {
 impl From<&Field> for ChannelSetting {
     fn from(field: &Field) -> Self {
         let (kind, options) = match field.kind {
-            FieldKind::Text => (ChannelSettingKind::Text, &[][..]),
+            // No channel asks for certificates.
+            FieldKind::Text | FieldKind::Certificates => (ChannelSettingKind::Text, &[][..]),
             FieldKind::Port => (ChannelSettingKind::Port, &[][..]),
             FieldKind::Select(options) => (ChannelSettingKind::Select, options),
         };

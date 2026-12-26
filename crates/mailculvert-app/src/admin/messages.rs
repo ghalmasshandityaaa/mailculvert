@@ -23,6 +23,10 @@ use crate::{
 };
 
 const MAX_TEST_SIZE: u64 = 16 * 1024;
+/// All of them are in memory at once.
+const MAX_EXPORT: usize = 10_000;
+/// Read in parts, so that no thread is kept for long.
+const EXPORT_PAGE: u32 = 500;
 
 pub struct TestDraft {
     pub account: AccountId,
@@ -46,6 +50,56 @@ impl Administration {
     ) -> Result<Vec<MessageSummary>, Refusal> {
         let messages = self.store.messages(reach.scopes(), filter, after, limit);
         Ok(messages.await?)
+    }
+
+    /// Every message that fits, newest first, and an entry about it in the trail. An export leaves nothing out,
+    /// so it refuses what it could not hold.
+    pub async fn export_messages(
+        &self,
+        reach: &Reach<'_, right::MessageRead>,
+        export: &Reach<'_, right::ExportCreate>,
+        filter: &MessageFilter,
+        within: Scope,
+    ) -> Result<Vec<MessageSummary>, Refusal> {
+        let scopes = reach.also(export)?;
+        let mut found = Vec::new();
+        loop {
+            let after = found.last().map(|last: &MessageSummary| MessageCursor {
+                created_at: last.created_at,
+                id: last.id,
+            });
+            let page = self.store.messages(&scopes, filter, after, EXPORT_PAGE);
+            let page = page.await?;
+            let is_last = page.len() < EXPORT_PAGE as usize;
+            found.extend(page);
+            if found.len() > MAX_EXPORT {
+                return Err(Refusal::Invalid(vec![FieldError::new(
+                    "filter",
+                    "too_many",
+                    "An export holds at most 10,000 messages. Choose a shorter time or another filter.",
+                )]));
+            }
+            if is_last {
+                break;
+            }
+        }
+        // The trail must not hold an address, and the other texts are free enough to be one.
+        let what = json!({
+            "messages": found.len(), "state": filter.state, "class": filter.class, "account": filter.account,
+            "outcome": filter.outcome, "from": filter.from.map(Timestamp::as_micros),
+            "to": filter.to.map(Timestamp::as_micros), "by_domain": filter.domain.is_some(),
+            "by_recipient": filter.recipient.is_some(), "by_identifier": filter.query.is_some(),
+        });
+        let audit = AuditEntry::by(
+            reach.caller(),
+            &*self.entropy,
+            within,
+            "message.export",
+            "messages".to_owned(),
+            (None, Some(what)),
+        );
+        self.store.record(vec![audit]).await?;
+        Ok(found)
     }
 
     pub async fn message(

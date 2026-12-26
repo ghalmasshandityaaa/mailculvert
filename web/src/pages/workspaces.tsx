@@ -10,7 +10,7 @@ import { useAcknowledged } from '@/lib/acknowledge'
 import { api } from '@/lib/api'
 import { formatDateTime, humanize } from '@/lib/format'
 import { projectsQuery, useMay, workspacesQuery } from '@/lib/queries'
-import type { Environment, Project, Workspace } from '@/lib/types'
+import type { Environment, Project, Security, Workspace } from '@/lib/types'
 
 const environments: Environment[] = ['production', 'staging', 'development']
 
@@ -68,9 +68,25 @@ const State = ({ archivedAt }: { archivedAt: string | null }) => (
   <span className="inline-flex flex-wrap items-center gap-x-2">{archivedAt ? <><StateLabel state="archived" /><span className="text-xs text-muted-foreground">since {formatDateTime(archivedAt)}</span></> : <StateLabel state="active" />}</span>
 )
 
+function SecondFactor({ workspace: w }: { workspace: Workspace }) {
+  const security = useQuery({ queryKey: ['workspace-security', w.id], queryFn: () => api<Pick<Security, 'require_second_factor'>>(`/workspaces/${w.id}/security`) })
+  if (!security.data) return security.isError && <p className="text-xs text-warning">Whether a second factor is required could not be loaded.</p>
+  const isRequired = security.data.require_second_factor
+  const save = (require_second_factor: boolean) => () => api(`/workspaces/${w.id}/security`, { method: 'PUT', body: { require_second_factor } })
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
+      {isRequired ? 'Everybody with access needs a second factor.' : 'This workspace does not require a second factor.'}
+      {isRequired
+        ? <ActionDialog trigger="Stop requiring it" about={`in ${w.name}`} title={`Stop requiring a second factor in ${w.name}`} confirm="Stop requiring" destructive description="Members keep the one they have, but can remove it. If the whole installation requires one, that still counts." run={save(false)} done={() => `${w.name} no longer requires a second factor`} />
+        : <ActionDialog trigger="Require it" about={`in ${w.name}`} title={`Require a second factor in ${w.name}`} confirm="Require it" description="Whoever has none loses access to this workspace at once, until they set one up. This also counts for administrators of the whole installation, so set up your own first." run={save(true)} done={() => `${w.name} now requires a second factor`} />}
+    </div>
+  )
+}
+
 function WorkspaceSection({ workspace: w, projects }: { workspace: Workspace; projects: Project[] }) {
   const canRename = useMay('project.manage')
   const canArchive = useMay('settings.manage')({})
+  const canSecure = useMay('member.manage')({ workspace_id: w.id })
   const path = `/workspaces/${w.id}`
   const columns: Column<Project>[] = [
     { name: 'Project', width: 'minmax(0,1fr)', cell: (p) => <Link to="/messages" search={{ project: p.id, env: p.environments.at(-1) }} className="font-medium text-primary underline underline-offset-2">{p.name}<span className="sr-only"> in {w.name}, messages</span></Link> },
@@ -85,7 +101,7 @@ function WorkspaceSection({ workspace: w, projects }: { workspace: Workspace; pr
   return (
     <section aria-labelledby={w.id} className="pt-5">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 pb-2 md:px-6">
-        <div className="min-w-0"><h2 id={w.id} className="text-sm font-semibold break-words">{w.name}</h2>{w.archived_at && <div className="text-sm"><State archivedAt={w.archived_at} /></div>}</div>
+        <div className="min-w-0"><h2 id={w.id} className="text-sm font-semibold break-words">{w.name}</h2>{w.archived_at && <div className="text-sm"><State archivedAt={w.archived_at} /></div>}{canSecure && <SecondFactor workspace={w} />}</div>
         <div className="flex flex-wrap gap-1">
           {canRename({ workspace_id: w.id }) && <WorkspaceDialog workspace={w} />}
           {canArchive && (w.archived_at

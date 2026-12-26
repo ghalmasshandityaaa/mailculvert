@@ -1104,6 +1104,7 @@ impl Site {
             name: format!("canary-{n}"),
             lookup: issued.lookup,
             allowed_senders: vec!["@example.com".parse().unwrap()],
+            null_sender: false,
             allowed_classes: MessageClass::ALL.to_vec(),
             allowed_networks: Vec::new(),
             delivery_mode: DeliveryMode::Durable,

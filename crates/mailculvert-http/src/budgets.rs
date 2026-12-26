@@ -5,11 +5,15 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use mailculvert_app::{
-    identity::{Caller, right},
+    identity::{Caller, Refusal, right},
     operate::{BudgetDraft, BudgetUse},
 };
 use mailculvert_domain::{
-    id::LimitId, permission::Scope, quota::Zone, routing::Cost, submission::MessageClass,
+    id::LimitId,
+    permission::Scope,
+    quota::Zone,
+    routing::{Cost, Currency},
+    submission::MessageClass,
 };
 use serde::Deserialize;
 use utoipa::ToSchema;
@@ -17,7 +21,7 @@ use utoipa::ToSchema;
 use crate::{
     App,
     access::SignedIn,
-    extract::{Id, Json, Query, required_if_match},
+    extract::{Id, Json, Loose, Query, required_if_match},
     limits::LimitQuery,
     page::{Page, Paging},
     problem::{Failure, Problem},
@@ -48,16 +52,23 @@ pub async fn list(
     Ok(axum::Json(page))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Amount {
+    micros: Loose<u64>,
+    currency: Loose<Currency>,
+}
+
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateBudget {
     owner: views::operate::BudgetOwnerRef,
     /// For each calendar month. Only accounts with a price in this currency count.
     #[schema(value_type = views::Money)]
-    amount: Cost,
+    amount: Amount,
     /// IANA name of the time zone in which months begin.
     #[schema(value_type = String)]
-    zone: Zone,
+    zone: Loose<Zone>,
     /// Mail of these classes waits when the money is spent, until the next month. Empty to only watch.
     #[schema(value_type = Vec<code::MessageClass>)]
     stops: Vec<MessageClass>,
@@ -81,9 +92,16 @@ pub async fn create(
         .ok_or_else(|| Failure::field("owner.id", "invalid", "This is not a valid identifier."))?;
     let scope = app.operations.locate_owner(&session.caller, &owner).await?;
     let proof = session.caller.authorize(right::QuotaManage, scope)?;
+    let mut errors = Vec::new();
+    let micros = body.amount.micros.at("amount.micros", &mut errors);
+    let currency = body.amount.currency.at("amount.currency", &mut errors);
+    let zone = body.zone.at("zone", &mut errors);
+    let (Some(micros), Some(currency), Some(zone)) = (micros, currency, zone) else {
+        return Err(Refusal::Invalid(errors).into());
+    };
     let draft = BudgetDraft {
-        amount: body.amount,
-        zone: body.zone,
+        amount: Cost { micros, currency },
+        zone,
         stops: body.stops,
         spent_before: body.spent_before_micros,
     };

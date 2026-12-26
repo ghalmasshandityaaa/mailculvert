@@ -53,9 +53,9 @@ The last two failed while they were being set up, so they say nothing against th
 | 12 | Quota windows | yes | yes | no | parts have no page in the dashboard |
 | 13 | Unified gateway | yes | yes | does not apply | examples are not run |
 | 14 | Hierarchical routing | yes | yes | no | new policies only over the API |
-| 15 | SmartRelay parity | yes | mostly | does not apply | three differences were planned and not built |
-| 16 | Structured logging | partly | partly | does not apply | one stream; mail events have no name to filter by |
-| 17 | Correlation | partly | yes | does not apply | an attempt or job in the log does not lead to its message |
+| 15 | SmartRelay parity | yes | mostly | does not apply | one difference was planned and not built |
+| 16 | Structured logging | partly | partly | does not apply | one stream for all categories |
+| 17 | Correlation | yes | yes | does not apply | no distributed tracing |
 | 18 | Privacy | yes | yes | does not apply | none |
 | 19 | Shared errors | yes | yes | does not apply | none |
 | 20 | Alerting | yes | yes | no | no channel was tried for real |
@@ -75,7 +75,7 @@ The last two failed while they were being set up, so they say nothing against th
 | 34 | Priority classes | yes | yes | does not apply | none |
 | 35 | Rule editor and simulator | partly | yes | does not apply | the form covers 5 of 14 conditions |
 | 36 | Providers | yes | yes, against stand-ins | **no** | no provider was tried for real |
-| 37 | SMTP and MIME | partly | yes | Let's Encrypt: no | no null sender for applications, no own authority for an SMTP account |
+| 37 | SMTP and MIME | yes | yes | Let's Encrypt: no | certificates over HTTP-01 only |
 | 38 | Deliverability | partly | yes | no | no unsubscribe handling of its own |
 | 39 | Tenants and shared pools | yes | yes | does not apply | none |
 | 40 | Identity | yes | yes | no | invitations are not mailed |
@@ -83,9 +83,9 @@ The last two failed while they were being set up, so they say nothing against th
 | 42 | Analytics | partly | yes | does not apply | no custom widgets, no full-text search |
 | 43 | Storage boundaries | partly | yes | does not apply | no choice of log destination |
 | 44 | Resilience | yes | yes | does not apply | none |
-| 45 | Deployment | partly | partly | no | the upgrade test fails, no offline bundle, arm64 not tried |
+| 45 | Deployment | partly | partly | no | the upgrade test fails, arm64 not tried |
 | 46 | Verification | partly | partly | no | no visual regression, soak or fuzz runs |
-| 47 | Release quality | partly | partly | no | no license notices of third parties, workflows not run |
+| 47 | Release quality | partly | partly | no | workflows not run |
 | 48 | Three ways to install | partly | partly | no | nothing is published |
 | 49 | Email sources | yes | yes, real brokers in containers | AWS SQS: no | none |
 
@@ -146,7 +146,7 @@ The last two failed while they were being set up, so they say nothing against th
 - **Tests:** `totals_equal_a_direct_count`, `quantiles_of_merged_ranges_stay_within_one_percent`, `more_values_than_allowed_are_folded_and_counted`, `unknown_times_are_absent_and_not_zero`, `a_consumer_killed_at_any_step_counts_every_event_once`, `a_tenant_sees_only_its_own_traffic`, `days_follow_the_clock_changes`.
 - **Run:** `cargo nextest run -p mailculvert-metrics --all-features`
 - **State:** implemented, tested locally on SQLite, PostgreSQL and MySQL.
-- **Missing or different:** there is no endpoint in the Prometheus format, which was not asked for. CI runs these tests on SQLite only, because it does not turn on the feature `containers` of this crate.
+- **Missing or different:** there is no endpoint in the Prometheus format, which was not asked for.
 
 ## 7. Switchable storage
 
@@ -212,14 +212,14 @@ The last two failed while they were being set up, so they say nothing against th
 - **Tests:** `providers_by_priority_with_a_strategy_of_their_own` (the example of the order), `one_of_two_operators_saves_a_policy`, `a_policy_is_checked_for_every_environment_it_serves`, `recheck_sees_revocation_suppression_and_orders`, `changed_account_and_foreign_account_are_refused`.
 - **Run:** `cargo nextest run -p mailculvert-domain -E 'test(providers_by_priority)'`
 - **State:** implemented, tested locally.
-- **Missing or different:** the page `web/src/pages/routing.tsx` edits the policy that serves the chosen environment, and goes back to older versions. A new policy (`POST /api/v1/policies`) and the choice of a policy for a project (`/bind`) exist only in the API. `docs/operations.md` tells the reader to choose the policy after an import and does not say that this needs the API.
+- **Missing or different:** the page `web/src/pages/routing.tsx` edits the policy that serves the chosen environment, and goes back to older versions. A new policy (`POST /api/v1/policies`) and the choice of a policy for a project (`/bind`) exist only in the API. `docs/operations.md` names the request for it.
 
 ## 15. SmartRelay parity
 
 - **Implemented:** `docs/smartrelay-parity.md`: 55 behaviors at commit `0a9531036895d7148ceba2cf3cb08da94fb3a16c`, each with the place in this code, the test and the difference.
 - **Tests:** named there for each row.
 - **State:** implemented, tested locally.
-- **Missing or different:** three improvements that the first version of that document recommended do not exist: an authority of its own for the certificate of an SMTP account (SR-31), a switch for the `Received` field (SR-19), and the null sender for applications (SR-22). SR-43, SR-44, SR-53, SR-54 and SR-55 have no test of their own, SR-06 and SR-26 only for a part.
+- **Missing or different:** one improvement that the first version of that document recommended does not exist: a switch for the `Received` field (SR-19). SR-43, SR-44, SR-53, SR-54 and SR-55 have no test of their own, SR-06 and SR-26 only for a part.
 
 ## 16. Structured logging
 
@@ -229,16 +229,15 @@ The last two failed while they were being set up, so they say nothing against th
 - **State:** implemented in part, tested in part.
 - **Missing or different:**
   - Categories are the first part of the event name in one stream. There are no separate files or levels for them.
-  - Events of the SMTP server, of the SMTP client, of the provider adapters and of the spool carry their name as the message and not in the field `event`. So the log page shows them without a name, and its filter does not find `smtp.` or `provider.`.
   - With several gateways, the log page shows only the one that answers.
 
 ## 17. Correlation
 
 - **Implemented:** identifiers for request, SMTP session, submission, message, job, attempt and upstream: `domain/src/id.rs`. Search: `store/src/read.rs`, `search_parts`. Timeline: `app/src/admin/timeline.rs`. A replay is a new message with a link, a retry another attempt.
-- **Tests:** `searches_find_domains_sessions_and_hidden_addresses`, `a_fallback_reads_as_a_story_without_internal_states`, `the_timeline_names_the_source`, `twenty_requests_at_once_create_one_replay`.
+- **Tests:** `message_list_pages_and_filters`, `searches_find_domains_sessions_and_hidden_addresses`, `a_fallback_reads_as_a_story_without_internal_states`, `the_timeline_names_the_source`, `twenty_requests_at_once_create_one_replay`.
 - **Run:** `cargo nextest run -p mailculvert-store -E 'test(searches_find) or test(the_timeline_names) or test(one_replay)'`
 - **State:** implemented, tested locally.
-- **Missing or different:** the search takes the ID of a message, submission, request, SMTP session or upstream. The log names an attempt by its job and attempt ID only (`attempt.settled` in `app/src/job.rs`), and neither can be searched for. There is no distributed tracing (OpenTelemetry).
+- **Missing or different:** there is no distributed tracing (OpenTelemetry). The search takes the ID of a message, submission, request, SMTP session, job, attempt or upstream, always the complete one.
 
 ## 18. Privacy
 
@@ -277,15 +276,15 @@ The last two failed while they were being set up, so they say nothing against th
 
 ## 22. Monitoring workflows
 
-- **Implemented:** `web/src/pages/overview.tsx` begins with trouble, `web/src/pages/analytics.tsx` compares periods and keeps its filters in the address, `web/src/pages/incidents.tsx` leads to the messages of an account. CPU, memory, disk, network, pools, sessions and workers, each marked process, container or host: `metrics/src/runtime.rs`.
-- **Tests:** `reads_the_control_group_and_says_why_a_value_is_missing`, `the_overview_counts_only_the_own_messages`; in the browser `trouble with an account leads to its messages, and the period is in the address`, `an incident about an account leads to the mail of that account`, `a saved search is applied, and the address of the view can be shared`, `an export asks for what is on the screen`.
+- **Implemented:** `web/src/pages/overview.tsx` begins with trouble, `web/src/pages/analytics.tsx` compares periods and keeps its filters in the address, `web/src/pages/incidents.tsx` leads to the messages of an account. CPU, memory, disk, network, pools, sessions and workers, each marked process, container or host: `metrics/src/runtime.rs`. The list of messages as CSV or JSON, with its filters: `app/src/admin/messages.rs`, `export_messages`.
+- **Tests:** `reads_the_control_group_and_says_why_a_value_is_missing`, `the_overview_counts_only_the_own_messages`, `an_export_has_the_filters_of_the_list_and_no_address`; in the browser `trouble with an account leads to its messages, and the period is in the address`, `an incident about an account leads to the mail of that account`, `a saved search is applied, and the address of the view can be shared`, `an export asks for what is on the screen`.
 - **Run:** `pnpm --dir web e2e analytics operating sources`
 - **State:** implemented in part, tested in part.
 - **Missing or different:**
   - The readings of the machine show the present and are not stored. There is no chart of memory or CPU over a day, and no alert on them except for the disk.
   - Saved filters exist for messages only. Analytics has a shareable address instead.
   - Latencies cover queue, attempt, hand-over and delivery. Those of the database and of HTTP requests are not measures; a request's time is only in the log.
-  - The list of messages cannot be exported.
+  - An export of messages holds at most 10,000, always with masked addresses. More are refused, and have to be taken in parts by time.
 
 ## 23. Design patterns
 
@@ -404,13 +403,13 @@ The last two failed while they were being set up, so they say nothing against th
 ## 37. SMTP and MIME
 
 - **Implemented:** server with STARTTLS and TLS from the start in `smtp/src/server/`, client in `smtp/src/client/`, rendering in `app/src/render.rs`, `Received` in `smtp/src/server/received.rs`. Certificates: generated, own files, or ordered and renewed over ACME in `mailculvert/src/tls.rs` and `mailculvert/src/acme.rs`.
-- **Tests:** `a_message_passes_through_both_sides_byte_for_byte`, `random_bodies_arrive_unchanged`, `only_crlf_dot_crlf_ends_the_data`, `each_recipient_gets_its_own_result`, `starttls_is_never_skipped`, `a_reader_gets_back_what_was_submitted`, `openssl_can_submit_a_message`, `a_certificate_is_ordered_and_renewed_for_smtp_and_https` (with Pebble, the test authority of Let's Encrypt).
+- **Tests:** `a_message_passes_through_both_sides_byte_for_byte`, `random_bodies_arrive_unchanged`, `only_crlf_dot_crlf_ends_the_data`, `each_recipient_gets_its_own_result`, `starttls_is_never_skipped`, `a_reader_gets_back_what_was_submitted`, `openssl_can_submit_a_message`, `a_credential_that_allows_less_by_now_is_refused` (also the null sender), `an_smtp_account_trusts_the_authorities_it_names`, `certificate_authorities_are_whole_certificates_and_nothing_else`, `a_certificate_is_ordered_and_renewed_for_smtp_and_https` (with Pebble, the test authority of Let's Encrypt).
 - **Run:** `cargo nextest run -p mailculvert-smtp`, `cargo nextest run -p mailculvert --test certificates`
-- **State:** implemented in part, tested locally. No certificate was ordered from Let's Encrypt itself.
+- **State:** implemented, tested locally. No certificate was ordered from Let's Encrypt itself.
 - **Missing or different:**
-  - **An application cannot send with the null sender `<>`**, so bounces and automatic replies of applications are refused. `mailculvert/src/smtp.rs` and `app/src/admin/credentials.rs` fix this to "not allowed", and `store/src/admin.rs` stores 0. Only sources can allow it. `docs/architecture.md` says that a credential can, which is wrong.
-  - **An SMTP account cannot name its own certificate authority.** The client can do it, but `providers/src/providers/smtp.rs` always passes an empty list. A private mail server needs its authority in the trust store of the system or container.
-  - `docs/architecture.md` says that a project can turn on the client address and the user in `Received`. No setting for it exists; both are always left out.
+  - The null sender `<>` is chosen when a credential is made, and a credential cannot be edited later. A structured message over REST cannot use it, only raw MIME.
+  - An account that names its own certificate authorities trusts only these. Accounts of the other kinds always use the public ones.
+  - `Received` always leaves out the client address and the user. There is no setting for it.
   - Not offered, by decision: `SMTPUTF8`, `DSN`, `CHUNKING`. Addresses with letters outside of ASCII before the `@` are refused.
   - ACME checks over HTTP on port 80 only. Wildcard names and authorities with an account of their own need files.
 
@@ -482,12 +481,12 @@ The last two failed while they were being set up, so they say nothing against th
 
 ## 45. Deployment
 
-- **Implemented:** one program with the dashboard inside: `http/build.rs`. Image without root for amd64 and arm64: `Dockerfile`. Backups on a schedule, encrypted: `store/src/keeper.rs`. Restore, keys and recovery as commands: `mailculvert/src/custody.rs`. A backup before a schema change, or a refusal: `mailculvert/src/custody.rs`, `migrate`. Several gateways, what can be lost, going back: `docs/operations.md`, `docs/backup.md`.
+- **Implemented:** one program with the dashboard inside: `http/build.rs`. Image without root for amd64 and arm64: `Dockerfile`. Backups on a schedule, encrypted: `store/src/keeper.rs`. Restore, keys and recovery as commands: `mailculvert/src/custody.rs`. A backup before a schema change, or a refusal: `mailculvert/src/custody.rs`, `migrate`. Several gateways, what can be lost, going back: `docs/operations.md`, `docs/backup.md`. One archive for a machine without internet: `deploy/offline.sh`.
 - **Tests:** `a_backup_is_restored_on_a_clean_host`, `a_backup_is_restored_into_postgres`, `a_backup_is_restored_into_mysql`, `a_damaged_cut_or_foreign_backup_changes_nothing`, `an_administrator_comes_back_through_the_host_while_the_server_runs`, and at night `a_newer_version_changes_the_schema`.
 - **Run:** `cargo nextest run -p mailculvert --test custody --test gateway`
 - **State:** implemented in part, tested in part.
 - **Missing or different:**
-  - **No offline bundle.** Nothing packs image, Compose file and documents for a machine without internet, and no document shows `docker save` and `docker load`. The program itself loads nothing from the internet to show the dashboard.
+  - No test runs `deploy/offline.sh`. It was tried once by hand on amd64: packed, checked, unpacked and loaded, on the machine that packed it and not on one without internet. The release workflow does not make the archive.
   - **arm64 is written and not tried.** The cross build is in `Dockerfile` and `.github/workflows/release.yml`. Nothing in this tree shows that it was built or started.
   - **The test of an upgrade that changes the schema failed** (see the top). There is no released version yet, so nobody depends on it, but the first real upgrade will.
   - Backups go to a directory. There is no copy to S3 or another host; `docs/backup.md` tells the operator to make one.
@@ -506,7 +505,7 @@ The last two failed while they were being set up, so they say nothing against th
 | Concurrency, crashes | yes | `store/src/tests/crash.rs`, `mailculvert/tests/crash.rs` |
 | Faults of disks and servers | **partly**, at night | `mailculvert/tests/faults.rs`: 3 of 8 failed, see the top |
 | Migration, backup | yes | `store/src/tests/custody.rs`, `store/src/tests/backup.rs` |
-| Fuzzing | **partly** | two targets in `smtp/fuzz/fuzz_targets/`. A normal test runs their properties on 4,096 random inputs (`smtp/src/fuzzing.rs`). Nothing shows a run of cargo-fuzz, and CI does not even compile the targets. No target covers the MIME parser of the preview or the provider webhooks |
+| Fuzzing | **partly** | two targets in `smtp/fuzz/fuzz_targets/`. A normal test runs their properties on 4,096 random inputs (`smtp/src/fuzzing.rs`). CI compiles the targets. Nothing shows a run of cargo-fuzz. No target covers the MIME parser of the preview or the provider webhooks |
 | Load | **partly** | 10,000 messages for each broker with crashes, such as `kafka_ten_thousand_with_crashes`. No load test of SMTP and REST with a target |
 | Visual regression | **no** | screenshots are taken and never compared |
 | Soak | **no** | nothing runs for hours. The longest test takes some minutes |
@@ -517,14 +516,13 @@ The last two failed while they were being set up, so they say nothing against th
 
 ## 47. Release quality
 
-- **Implemented:** `.github/workflows/ci.yml` with format, clippy, tests, browser tests, `cargo deny`, `pnpm audit`, gitleaks and Trivy. `.github/workflows/nightly.yml` for faults. SBOM, signature and provenance in `.github/workflows/release.yml`. Documents: `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`, `docs/versioning.md`, `docs/operations.md` with troubleshooting, nine decisions in `docs/adr`.
+- **Implemented:** `.github/workflows/ci.yml` with format, clippy, tests, browser tests, `cargo deny`, `pnpm audit`, gitleaks and Trivy. `.github/workflows/nightly.yml` for faults. SBOM, signature and provenance in `.github/workflows/release.yml`. License notices of all crates and packages in `THIRD-PARTY-NOTICES.md`, written by `deploy/notices.mjs`, in the image and in the release archives; CI checks that they are current. Documents: `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`, `docs/versioning.md`, `docs/operations.md` with troubleshooting, nine decisions in `docs/adr`.
 - **Tests of examples:** `the_published_examples_are_accepted_and_use_every_field` (messages for brokers), `the example accepts what the gateway signs, and nothing else` (webhook receiver), the tables of `docs/outbox/` in `connectors/tests/guarantees/outbox.rs`.
 - **Run:** the commands in `CONTRIBUTING.md`
 - **State:** implemented in part, tested in part.
 - **Missing or different:**
-  - **The notices of third parties are missing.** ADR 0005 says that a release must hold the license notices of the MPL crates and say where their source is. No file, build step or workflow makes them. This must be solved before anything is published.
+  - 21 crates and one package of the dashboard come without the text of their license, among them the MPL crates of `webauthn-rs`. `THIRD-PARTY-NOTICES.md` names their license and source and marks them with "none".
   - Nothing shows that the workflows ran. The release workflow has not.
-  - CI tests the metrics on SQLite only, although this crate has the same container tests as the store.
   - Restore drills: the tests restore on a clean host, and `docs/operations.md` tells the operator to practice. There is no drill on a schedule, no command for one, and no record of one by a person.
   - Not run by any test: the examples in curl, Node and Python in `web/src/pages/developers.tsx`, the Python receiver in `docs/alerts.md`, and the commands of `README.md` except Compose from a clone, which CI is meant to run.
   - Base images and tools are fixed by digest, but nobody built twice and compared. The arm64 compiler from Debian has no fixed version.

@@ -202,6 +202,7 @@ fn responses_fit_the_types_of_the_dashboard() {
         ("post", "/api/v1/credentials", "Web.IssuedCredential"),
         ("post", "/api/v1/messages/test", "{ message_id: string }"),
         ("get", "/api/v1/messages", "Web.Page<Web.MessageSummary>"),
+        ("get", "/api/v1/messages/export", "Web.MessageSummary[]"),
         ("get", "/api/v1/messages/{id}", "Web.Message"),
         (
             "get",

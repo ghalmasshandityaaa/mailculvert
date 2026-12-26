@@ -261,6 +261,8 @@ impl Store {
                     "SELECT m.id AS message_id FROM submissions s JOIN messages m ON m.submission_id = s.id
                      WHERE s.request_id = ?"
                 }
+                "job" => "SELECT message_id FROM jobs WHERE id = ?",
+                "att" => "SELECT message_id FROM attempts WHERE id = ?",
                 "smx" => {
                     "SELECT m.id AS message_id FROM submissions s JOIN messages m ON m.submission_id = s.id
                      WHERE s.smtp_session_id = ?"

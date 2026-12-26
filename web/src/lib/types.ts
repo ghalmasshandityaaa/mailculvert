@@ -166,7 +166,8 @@ export type AccountRemoval = { outcome: 'deleted' | 'archived' }
 export type ProviderField = {
   name: string
   label: string
-  kind: 'text' | 'number' | 'select'
+  // `certificates` is PEM, with more than one line.
+  kind: 'text' | 'number' | 'select' | 'certificates'
   required: boolean
   secret: boolean
   // The choice of the field `transport` that this one exists for. Null for every choice.
@@ -218,6 +219,8 @@ export type Credential = {
   environment: Environment
   kind: 'api' | 'smtp'
   name: string
+  // May send with the empty sender `<>`.
+  null_sender: boolean
   created_at: string
   expires_at: string | null
   revoked_at: string | null

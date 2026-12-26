@@ -86,7 +86,7 @@ impl<'a> Fields<'a> {
         };
         let options = match self.field(name)?.kind {
             FieldKind::Select(options) => Some(options),
-            FieldKind::Text | FieldKind::Port => None,
+            FieldKind::Text | FieldKind::Port | FieldKind::Certificates => None,
         };
         let text = value.as_str().filter(|text| match options {
             Some(options) => options.iter().any(|(option, _)| option == text),

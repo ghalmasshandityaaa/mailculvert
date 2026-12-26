@@ -37,7 +37,7 @@ pub use catalogue::{
     Count, Dimension, Ingress, Measure, Quantile, Ratio, Timing, Unit, UnknownCode,
 };
 pub use database::{MetricsStore, Retention};
-pub use export::Format;
+pub use export::{Format, cell};
 pub use mailculvert_app::metrics::{
     Activation, Backlog, BacklogLimit, Confirmation, DatabaseId, InvalidDatabaseId, Outbox,
     OutboxEvent,

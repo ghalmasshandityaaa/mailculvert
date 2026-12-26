@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { getRouteApi, Link } from '@tanstack/react-router'
 import { useVirtualizer } from '@tanstack/react-virtual'
+import { FormDialog, FormField } from '@/components/change-dialog'
 import { NativeSelect } from '@/components/native-select'
 import { EmptyState, ErrorState, PageHeader, RowsSkeleton } from '@/components/page'
 import { SavedFilters } from '@/components/saved-filters'
@@ -9,6 +10,7 @@ import { StateLabel } from '@/components/state'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { api, query } from '@/lib/api'
+import { saveFile } from '@/lib/download'
 import { formatAge, formatDateTime, humanize, startOfDay } from '@/lib/format'
 import { accountsQuery, useCan } from '@/lib/queries'
 import { messageFilters, useScope, type MessageFilters } from '@/lib/scope'
@@ -21,7 +23,9 @@ const states = ['queued', 'sending', 'deferred', 'provider_accepted', 'delivered
 const columns = 'grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 md:grid-cols-[11rem_minmax(0,1.4fr)_minmax(0,1fr)_7rem_8rem]'
 
 export function Messages() {
-  const search = route.useSearch()
+  // Without the project and environment of the address, which the API knows by other names and refuses.
+  const address = route.useSearch()
+  const search: MessageFilters = Object.fromEntries(messageFilters.map((name) => [name, address[name]]))
   const navigate = route.useNavigate()
   const { projectId, environment } = useScope()
   // A complete address stays out of the browser's address bar and history.
@@ -29,6 +33,7 @@ export function Messages() {
   const [more, setMore] = useState(false)
   const accounts = useQuery({ ...accountsQuery, enabled: useCan('provider.read') })
   const filters = { ...search, from: startOfDay(search.from), to: startOfDay(search.to, 1), recipient }
+  const canExport = useCan('export.create')
   const scroller = useRef<HTMLDivElement>(null)
 
   const list = useInfiniteQuery({
@@ -75,7 +80,17 @@ export function Messages() {
   const clear = () => { setRecipient(undefined); void navigate({ search: {} }) }
   return (
     <div className="flex h-full flex-col">
-      <PageHeader title="Messages" />
+      <PageHeader title="Messages" actions={canExport && projectId && (
+        <FormDialog<Blob> size="default" trigger="Export" title="Export this list" confirm="Export" description="All messages that the filters find now, up to 10,000. Addresses are masked, and the content is not in the file."
+          run={async (form) => {
+            const format = String(form.get('format'))
+            const file = await api<Blob>(`/messages/export${query({ project_id: projectId, environment, ...filters, format })}`, { blob: true })
+            saveFile(`messages.${format}`, file)
+            return file
+          }} done={() => 'The file is saved'}>
+          <FormField name="format" label="Format">{(c) => <NativeSelect {...c}><option value="csv">CSV, for a spreadsheet</option><option value="json">JSON</option></NativeSelect>}</FormField>
+        </FormDialog>
+      )} />
       <div className="space-y-2 border-b px-4 py-2 md:px-6">
         <form role="search" className="flex flex-wrap gap-2" onSubmit={(event) => {
           event.preventDefault()

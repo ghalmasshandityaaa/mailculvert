@@ -17,6 +17,7 @@ mod smtp2go;
 use mailculvert_crypto::Secret;
 use mailculvert_domain::routing::AccountKind;
 use serde_json::{Map, Value};
+use x509_parser::pem::Pem;
 
 use super::SecretSettings;
 use crate::identity::FieldError;
@@ -24,6 +25,7 @@ use crate::identity::FieldError;
 /// Room for a list of ARNs.
 const MAX_TEXT: usize = 1000;
 const MAX_SECRET: usize = 4096;
+const MAX_CERTIFICATES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldKind {
@@ -32,6 +34,8 @@ pub enum FieldKind {
     Port,
     /// Value and label.
     Select(&'static [(&'static str, &'static str)]),
+    /// PEM, the only value with more than one line.
+    Certificates,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -221,6 +225,15 @@ fn missing(path: String) -> FieldError {
     FieldError::new(path, "required", "This is required.")
 }
 
+/// At least one certificate, and nothing else in PEM form, such as a private key.
+fn are_certificates(text: &str) -> bool {
+    let mut blocks = Pem::iter_from_buffer(text.as_bytes()).peekable();
+    blocks.peek().is_some()
+        && blocks.all(|block| {
+            block.is_ok_and(|block| block.label == "CERTIFICATE" && block.parse_x509().is_ok())
+        })
+}
+
 impl Field {
     fn accepts(&self, value: &Value) -> bool {
         match self.kind {
@@ -231,6 +244,9 @@ impl Field {
             FieldKind::Text => value.as_str().is_some_and(|text| {
                 (1..=MAX_TEXT).contains(&text.len()) && !text.contains(char::is_control)
             }),
+            FieldKind::Certificates => value
+                .as_str()
+                .is_some_and(|text| text.len() <= MAX_CERTIFICATES && are_certificates(text)),
         }
     }
 
@@ -239,6 +255,9 @@ impl Field {
             FieldKind::Port => "A port is a number from 1 to 65535.",
             FieldKind::Select(_) => "This is not one of the options.",
             FieldKind::Text => "This has 1 to 1000 characters, without control characters.",
+            FieldKind::Certificates => {
+                "This is a list of valid certificates in PEM form, without a private key."
+            }
         }
     }
 }
@@ -299,6 +318,51 @@ mod tests {
             check("smtp", &good, &[("token", "x")]),
             Err(vec!["secrets".to_owned()])
         );
+    }
+
+    /// Of nobody, and valid until 2126.
+    const AUTHORITY: &str = "-----BEGIN CERTIFICATE-----
+MIIBezCCASGgAwIBAgIUPvCLZPMx6XP4fo4o/WUJC9w6gIcwCgYIKoZIzj0EAwIw
+EjEQMA4GA1UEAwwHVGVzdCBDQTAgFw0yNjEyMjYwODQ1MjVaGA8yMTI2MTIwMjA4
+NDUyNVowEjEQMA4GA1UEAwwHVGVzdCBDQTBZMBMGByqGSM49AgEGCCqGSM49AwEH
+A0IABKpjrbaDLv92nZAIxmPvVOwk/F1i9OdJLRTpS7mjjx1u9JH7Jg+g+/SfFk63
+Lox7DqPl2ryJIKzs05KebmWF7WijUzBRMB0GA1UdDgQWBBRsYDosMCPCorqXwRhq
+2+2ugx15uDAfBgNVHSMEGDAWgBRsYDosMCPCorqXwRhq2+2ugx15uDAPBgNVHRMB
+Af8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIG2knPeSdJ3T/IYG08AR1Mm6BwLs
+svfzAWPOT9paPM+eAiEAyyHdKBEC6LxOmTMaC+Cq5HHsgyggYSN/OJ1eTj/x7cI=
+-----END CERTIFICATE-----
+";
+
+    #[test]
+    fn certificate_authorities_are_whole_certificates_and_nothing_else() {
+        let with = |pem: &str| {
+            let settings = json!({ "host": "mx.example.com", "port": 465, "tls": "implicit",
+                "certificate_authorities": pem });
+            check("smtp", &settings, &[])
+        };
+        for good in [
+            AUTHORITY.to_owned(),
+            AUTHORITY.replace('\n', "\r\n"),
+            format!("The office\n{AUTHORITY}{AUTHORITY}"),
+        ] {
+            assert!(with(&good).is_ok(), "{good}");
+        }
+        let block = |label: &str, body: &str| {
+            format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
+        };
+        for bad in [
+            String::new(),
+            "canary".to_owned(),
+            AUTHORITY.replace("MIIB", "M!IB"),
+            AUTHORITY.replace("-----END CERTIFICATE-----", ""),
+            block("CERTIFICATE", "Y2FuYXJ5"),
+            format!("{AUTHORITY}{}", block("CERTIFICATE", "Y2FuYXJ5")),
+            format!("{AUTHORITY}{}", block("PRIVATE KEY", "Y2FuYXJ5")),
+            AUTHORITY.repeat(MAX_CERTIFICATES / AUTHORITY.len() + 1),
+        ] {
+            let paths = Err(vec!["settings.certificate_authorities".to_owned()]);
+            assert_eq!(with(&bad), paths, "{bad}");
+        }
     }
 
     #[test]

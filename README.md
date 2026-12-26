@@ -44,6 +44,10 @@ Or take [deploy/compose.image.yaml](deploy/compose.image.yaml), which is one fil
 MAILCULVERT_IMAGE=docker.io/<namespace>/mailculvert:0.1.0 docker compose -f compose.image.yaml up -d
 ```
 
+### On a machine without internet
+
+`deploy/offline.sh <image>:<version>` packs the image, a compose file and the documentation into one archive, and says how to load it. See [docs/operations.md](docs/operations.md#without-internet).
+
 ### From source, without Docker
 
 Needs the Rust version in `rust-toolchain.toml`, a C compiler, Node.js 24 and pnpm 12.
@@ -91,4 +95,4 @@ To try it without sending mail to anybody, start the test mailbox with `docker c
 | How it works, and why | [architecture](docs/architecture.md), [decisions](docs/adr) |
 | Changing it | [CONTRIBUTING.md](CONTRIBUTING.md) |
 
-Licensed under [Apache-2.0](LICENSE).
+Licensed under [Apache-2.0](LICENSE). [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) has the licenses of what it contains.

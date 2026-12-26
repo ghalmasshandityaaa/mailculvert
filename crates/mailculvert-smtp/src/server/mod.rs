@@ -295,7 +295,7 @@ impl<A: Authenticator, S: SubmissionSink> Server<A, S> {
                 () = shutdown.cancelled() => break,
                 Some(ended) = sessions.join_next() => {
                     if ended.is_err() {
-                        tracing::error!("smtp.server.session_failed");
+                        tracing::error!(event = "smtp.server.session_failed");
                     }
                     continue;
                 }
@@ -305,7 +305,7 @@ impl<A: Authenticator, S: SubmissionSink> Server<A, S> {
                 Ok((stream, peer)) => self.admit(stream, peer, mode, &shutdown, &mut sessions),
                 Err(error) => {
                     // Out of file descriptors, most likely: closing sessions will free some.
-                    tracing::error!(kind = %error.kind(), "smtp.server.accept_failed");
+                    tracing::error!(event = "smtp.server.accept_failed", kind = %error.kind());
                     sleep(Duration::from_millis(100)).await;
                 }
             }
@@ -316,7 +316,10 @@ impl<A: Authenticator, S: SubmissionSink> Server<A, S> {
             .await
             .is_err()
         {
-            tracing::warn!(sessions = sessions.len(), "smtp.server.sessions_aborted");
+            tracing::warn!(
+                event = "smtp.server.sessions_aborted",
+                sessions = sessions.len()
+            );
             sessions.shutdown().await;
         }
     }
@@ -331,7 +334,7 @@ impl<A: Authenticator, S: SubmissionSink> Server<A, S> {
     ) {
         let client = peer.ip().to_canonical();
         let Some(slot) = self.gate.enter(client) else {
-            tracing::warn!("smtp.server.connection_refused");
+            tracing::warn!(event = "smtp.server.connection_refused");
             // Inside implicit TLS there is nobody to tell yet.
             if mode == TlsMode::StartTls {
                 // These tasks end within a second, so they need no slot.
@@ -365,8 +368,8 @@ impl<A: Authenticator, S: SubmissionSink> Server<A, S> {
         let mut random = [0; 10];
         self.entropy.fill(&mut random);
         let id = SmtpSessionId::new(self.clock.now(), random);
-        tracing::debug!(session = %id, "smtp.server.session_opened");
+        tracing::debug!(event = "smtp.server.session_opened", session = %id);
         let end = session::run(self, &self.config(), stream, client, id, mode, shutdown).await;
-        tracing::debug!(session = %id, end = ?end, "smtp.server.session_closed");
+        tracing::debug!(event = "smtp.server.session_closed", session = %id, end = ?end);
     }
 }

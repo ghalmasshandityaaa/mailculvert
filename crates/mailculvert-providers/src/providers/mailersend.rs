@@ -477,7 +477,7 @@ impl Transport for KeepsHeaders {
                     ),
                 ),
             };
-            tracing::info!(attempt = %message.attempt, reason, "provider.smtp.not_sent");
+            tracing::info!(event = "provider.smtp.not_sent", attempt = %message.attempt, reason);
             SendReport {
                 recipients: vec![(outcome, None); message.recipients.len()],
                 level,

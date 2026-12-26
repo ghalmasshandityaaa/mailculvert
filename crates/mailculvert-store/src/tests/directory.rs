@@ -1582,6 +1582,7 @@ pub async fn a_rotated_secret_overlaps_and_then_ends(backend: &Backend) {
         kind: CredentialKind::Smtp,
         name: "app".to_owned(),
         allowed_senders: vec!["@example.com".to_owned()],
+        null_sender: false,
         allowed_classes: vec![MessageClass::Transactional],
         allowed_networks: vec!["192.0.2.0/24".to_owned()],
         delivery_mode: DeliveryMode::Durable,

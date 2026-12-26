@@ -20,3 +20,6 @@ The first version.
 - Settings that change without a restart, with versions, export and import
 - Removes old messages after 90 days by default, and finds, exports and erases what is stored about an address
 - Orders and renews its TLS certificate over ACME, and can serve the dashboard over HTTPS itself
+- Credentials that may send with the empty sender of bounces, and SMTP accounts with certificate authorities of their own
+- Exports the list of messages as CSV or JSON, and finds a message by the attempt or job that the log names
+- An archive for machines without internet, and the license notices of everything that is in the program

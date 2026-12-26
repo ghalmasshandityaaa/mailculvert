@@ -265,7 +265,7 @@ impl Attempt<'_> {
                 }
             }
             Err(failure) => {
-                tracing::warn!(attempt = %self.message.attempt, reason = failure.reason(), "smtp.client.outcome_unknown");
+                tracing::warn!(event = "smtp.client.outcome_unknown", attempt = %self.message.attempt, reason = failure.reason());
                 Rest {
                     outcome: RecipientOutcome::Unknown,
                     level: RejectionLevel::Account,
@@ -317,7 +317,7 @@ impl Attempt<'_> {
     }
 
     fn explain(&self, failure: Failure) -> Rest {
-        tracing::info!(attempt = %self.message.attempt, reason = failure.reason(), "smtp.client.not_sent");
+        tracing::info!(event = "smtp.client.not_sent", attempt = %self.message.attempt, reason = failure.reason());
         let (outcome, level, reply) = match failure {
             Failure::Refused(stage, reply) => {
                 let reply = reply.sanitized(&self.secrets);

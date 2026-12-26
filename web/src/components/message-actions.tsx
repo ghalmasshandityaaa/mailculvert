@@ -45,7 +45,7 @@ export function MessageActions({ message: m, account }: { message: Message; acco
       {control && waiting.includes(m.state) && <ActionDialog size="default" trigger="Pause" title="Pause this message" confirm="Pause" description="It stays stored and is not sent until you resume it. It can still expire." run={order('pause')} done={outcome('Paused')} />}
       {control && m.state === 'paused' && <ActionDialog size="default" trigger="Resume" title="Resume this message" confirm="Resume" description="It goes back into the queue." run={order('resume')} done={() => 'Resumed'} />}
       {control && (waiting.includes(m.state) || m.state === 'paused') && <ActionDialog size="default" trigger="Cancel" about="this message" title="Cancel this message" confirm="Cancel the message" destructive description="Recipients who have not got it never will. An attempt that is running cannot be taken back." run={order('cancel')} done={outcome('Cancelled')} />}
-      {replay && isOver && <ReplayDialog trigger="Send again" ids={[m.id]} />}
+      {replay && isOver && <ReplayDialog trigger="Send again" what={{ message_ids: [m.id] }} />}
       {reveal && (
         <Dialog>
           <DialogTrigger render={<Button variant="outline" />}>Show content</DialogTrigger>

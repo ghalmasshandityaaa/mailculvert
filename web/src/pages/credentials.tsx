@@ -4,6 +4,7 @@ import { Link } from '@tanstack/react-router'
 import { ActionDialog } from '@/components/action-dialog'
 import { CredentialForm, IssuedSecret } from '@/components/credential-form'
 import { PagedList, type Column } from '@/components/data-list'
+import { Expiring } from '@/components/expiring'
 import { NativeSelect } from '@/components/native-select'
 import { Field, PageHeader } from '@/components/page'
 import { StateLabel } from '@/components/state'
@@ -27,7 +28,7 @@ export function Credentials() {
   const add = canManage && !closed && <Button onClick={() => setOpen(true)}>Create credential</Button>
   const columns: Column<Credential>[] = [
     { name: 'Name', width: 'minmax(0,1fr)', cell: (c) => <span className="font-medium">{c.name}</span> },
-    { name: 'Used for', width: '9rem', cell: (c) => (c.kind === 'smtp' ? 'SMTP' : 'REST') },
+    { name: 'Used for', width: '9rem', cell: (c) => <>{c.kind === 'smtp' ? 'SMTP' : 'REST'}{c.null_sender && <span className="block text-xs text-muted-foreground">Also an empty sender</span>}</> },
     { name: 'State', width: '9rem', cell: (c) => <StateLabel state={closed && !c.revoked_at ? 'refused_while_closed' : c.revoked_at ? 'revoked' : c.expires_at && new Date(c.expires_at) < new Date() ? 'expired' : 'enabled'} /> },
     { name: 'Created', width: '13rem', cell: (c) => formatDateTime(c.created_at) },
     { name: 'Expires', width: '13rem', cell: (c) => (c.expires_at ? formatDateTime(c.expires_at) : 'Never') },
@@ -48,6 +49,7 @@ export function Credentials() {
           <Link to="/workspaces" search={{}} className="font-medium text-primary underline underline-offset-2">Go to workspaces</Link>
         </p>
       )}
+      <Expiring kinds={['api', 'smtp', 'previous_secret']} />
       <PagedList query={list} label="Credentials" columns={columns} rowKey={(c) => c.id} empty={{ title: 'No credentials', text: closed ? 'None was created in this project and environment.' : 'Create one for each application, so that you can revoke it without stopping the others.', action: add }} />
       <Dialog open={rotated !== undefined} onOpenChange={() => setRotated(undefined)}><DialogContent><DialogHeader><DialogTitle>New secret for {rotated?.credential.name}</DialogTitle><DialogDescription>{rotated?.credential.previous_expires_at ? `The old one works until ${formatDateTime(rotated.credential.previous_expires_at)}.` : 'The old one has stopped working.'}</DialogDescription></DialogHeader>{rotated && <IssuedSecret issued={rotated} onDone={() => setRotated(undefined)} />}</DialogContent></Dialog>
       <Sheet open={open} onOpenChange={setOpen}>

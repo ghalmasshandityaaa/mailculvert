@@ -22,7 +22,7 @@ checkViews([
   { name: 'accounts', path: '/accounts', ready: (p) => expect(p.getByText('Primary SES').first()).toBeVisible() },
   { name: 'queue', path: '/queue', ready: (p) => expect(p.getByText('Waiting for the new footer')).toBeVisible() },
   { name: 'unknown', path: '/queue?view=unknown', ready: (p) => expect(p.getByRole('button', { name: /Decide/ })).toBeVisible() },
-  { name: 'dead', path: '/queue?view=dead', ready: (p) => expect(p.getByText('Attempts exhausted').first()).toBeVisible() },
+  { name: 'dead', path: '/queue?view=dead', ready: (p) => expect(p.getByRole('cell').filter({ hasText: 'Attempts exhausted' }).first()).toBeVisible() },
   { name: 'routing', path: '/routing', ready: (p) => expect(p.getByText('Try a message')).toBeVisible() },
   { name: 'quotas', path: '/quotas', ready: (p) => expect(p.getByText('9,200 left of 50,000')).toBeVisible() },
   { name: 'suppressions', path: '/suppressions', ready: (p) => expect(p.getByText('j***@example.net').first()).toBeVisible() },

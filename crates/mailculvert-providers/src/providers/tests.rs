@@ -6,10 +6,10 @@ use mailculvert_domain::state::RecipientOutcome;
 use serde_json::json;
 
 use super::{
-    conformance::{account_id, registry, stored, stored as stored_account},
+    conformance::{account_id, registry, smtp_server, stored, stored as stored_account},
     *,
 };
-use crate::testing::{Script, Stored, addresses};
+use crate::testing::{Script, Stored, World, addresses};
 
 async fn connect(account: StoredAccount, egress: Egress) -> Result<Arc<dyn Transport>, ErrorCode> {
     let registry = registry(account, egress, &[]);
@@ -177,6 +177,35 @@ async fn every_form_that_can_be_filled_in_makes_a_transport() {
     }
 }
 
+fn pem(certificate: &CertificateDer<'_>) -> String {
+    let body = mailculvert_smtp::base64::encode(certificate);
+    format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n")
+}
+
+/// The certificate of the server is from no public authority.
+#[tokio::test]
+async fn an_smtp_account_trusts_the_authorities_it_names() {
+    let world = World::new(&[("smtp.example", "8.8.8.8")]);
+    let other = World::new(&[("smtp.example", "8.8.8.8")]);
+    let _talk = smtp_server(&world, |_| None).await;
+    for (authorities, is_trusted) in [
+        (Some(pem(&world.authority)), true),
+        (Some(pem(&other.authority) + &pem(&world.authority)), true),
+        (Some(pem(&other.authority)), false),
+        (None, false),
+    ] {
+        let mut settings = json!({ "host": "smtp.example", "port": 465, "tls": "implicit" });
+        if let Some(authorities) = authorities {
+            settings["certificate_authorities"] = authorities.into();
+        }
+        let account = stored("smtp", settings, &[]);
+        let transport = connect(account, world.script.egress()).await.unwrap();
+        let steps: Vec<TestStep> = transport.test().await;
+        let failed = steps.iter().any(|step| step.status == TestStatus::Failed);
+        assert_eq!(!failed, is_trusted, "{steps:?}");
+    }
+}
+
 /// The form with every combination of options, without or with what is optional.
 fn filled(form: &ProviderManifest, transport: &str, optional: bool) -> Vec<StoredAccount> {
     let mut all = vec![stored(form.kind, json!({ ALLOW_INTERNAL: true }), &[])];
@@ -202,6 +231,7 @@ fn filled(form: &ProviderManifest, transport: &str, optional: bool) -> Vec<Store
             ("transport", _) => vec![json!(transport)],
             ("host" | "domain", _) => vec![json!("mx.example.com")],
             ("sns_topics", _) => vec![json!("arn:aws:sns:us-east-1:123456789012:events")],
+            (_, FieldKind::Certificates) => vec![json!(pem(&World::new(&[]).authority))],
             (_, FieldKind::Text) => vec![json!("Sample1")],
             (_, FieldKind::Port) => vec![json!(2525)],
             (_, FieldKind::Select(options)) => options.iter().map(|(v, _)| json!(v)).collect(),
@@ -273,6 +303,12 @@ fn problems_name_the_field_and_never_a_value() {
             with(ALLOW_INTERNAL, json!("canary")),
             &[],
             "settings.allow_internal_destination",
+        ),
+        (
+            "smtp",
+            with("certificate_authorities", json!("canary")),
+            &[],
+            "settings.certificate_authorities",
         ),
         ("smtp", with("canary", json!(1)), &[], "settings"),
         ("smtp", with("password", json!("canary")), &[], "settings"),

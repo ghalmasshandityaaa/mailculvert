@@ -1,7 +1,7 @@
 import { createRootRoute, createRoute, createRouter, redirect, retainSearchParams } from '@tanstack/react-router'
 import { Gate } from '@/app/gate'
 import { EmptyState } from '@/components/page'
-import { messageFilters, parseScope, type MessageFilters, type ScopeSearch } from '@/lib/scope'
+import { messageFilters, parseScope, type DeadFilters, type MessageFilters, type ScopeSearch } from '@/lib/scope'
 import { OwnAccount } from '@/pages/account'
 import { Accounts } from '@/pages/accounts'
 import { Analytics } from '@/pages/analytics'
@@ -35,6 +35,8 @@ const root = createRootRoute({
 })
 const queueViews = ['waiting', 'unknown', 'dead'] as const
 const text = (value: unknown) => (typeof value === 'string' && value ? value : undefined)
+/** What a `datetime-local` control holds. */
+const localTime = (value: unknown) => (Number.isNaN(Date.parse(`${text(value)}Z`)) ? undefined : text(value))
 
 // Each route needs its own constant: written inline, their types are inferred as any.
 const index = createRoute({ getParentRoute: () => root, path: '/', beforeLoad: () => { throw redirect({ to: '/overview' }) } })
@@ -51,7 +53,7 @@ const queue = createRoute({
   getParentRoute: () => root,
   path: '/queue',
   component: Queue,
-  validateSearch: (search: Record<string, unknown>): { view?: (typeof queueViews)[number] } => ({ view: queueViews.find((v) => v === search.view) }),
+  validateSearch: (search: Record<string, unknown>): { view?: (typeof queueViews)[number] } & DeadFilters => ({ view: queueViews.find((v) => v === search.view), reason: text(search.reason), class: text(search.class), from: localTime(search.from), to: localTime(search.to) }),
 })
 const routing = createRoute({ getParentRoute: () => root, path: '/routing', component: Routing })
 const limits = createRoute({ getParentRoute: () => root, path: '/quotas', component: Limits, validateSearch: (search: Record<string, unknown>): { view?: string } => ({ view: text(search.view) }) })

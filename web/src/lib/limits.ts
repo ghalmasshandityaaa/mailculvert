@@ -1,4 +1,4 @@
-import { formatBytes } from './format'
+import { formatBytes, humanize } from './format'
 import type { Account, Period, ProviderManifest, QuotaGroup, QuotaLimit } from './types'
 
 export const periodNames: Record<Period['kind'], string> = {
@@ -8,7 +8,12 @@ export const periodNames: Record<Period['kind'], string> = {
 export const amount = (limit: QuotaLimit, value: number) => (limit.unit === 'bytes' ? formatBytes(value) : value.toLocaleString())
 
 export function describePeriod(period: Period): string {
-  if (period.kind === 'sliding') return `in any ${period.length / 60} minutes`
+  if (period.kind === 'sliding') return period.length % 60 ? `in any ${period.length} seconds` : `in any ${period.length / 60} minutes`
+  if (period.kind === 'week') return `per week from ${humanize(period.starts_on)}, ${period.zone} time`
+  if (period.kind === 'custom') {
+    const [unit, number] = Object.entries(period.every)[0] ?? []
+    return `every ${number} ${unit}, counted from ${period.first}, ${period.zone} time`
+  }
   return 'zone' in period ? `${periodNames[period.kind]}, ${period.zone} time` : periodNames[period.kind]
 }
 export const describeLimit = (l: QuotaLimit) => `${amount(l, l.cap)} ${l.unit === 'bytes' ? '' : `${l.unit} `}${describePeriod(l.period)}`

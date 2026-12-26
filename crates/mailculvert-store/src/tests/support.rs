@@ -351,6 +351,7 @@ pub fn new_credential(tenant: TenantScope) -> NewCredential {
             name: "credential".to_owned(),
             lookup: format!("lookup-{id}"),
             allowed_senders: vec!["@sender.example".parse().unwrap()],
+            null_sender: false,
             allowed_classes: MessageClass::ALL.to_vec(),
             allowed_networks: vec!["192.0.2.0/24".parse().unwrap()],
             delivery_mode: DeliveryMode::Durable,
