@@ -1,5 +1,6 @@
-# syntax=docker/dockerfile:1
-# Everything that ends up in a signed image is pinned by digest. Dependabot proposes newer ones.
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+# Images and tools are pinned by digest. Dependabot proposes newer images. The arm64 cross compiler comes
+# from Debian without a version.
 
 FROM --platform=$BUILDPLATFORM node:24-trixie-slim@sha256:fc3d17e5f2086c620cceb5410af6a7b1e44e6e3079865fbd991101784c896fe6 AS web
 WORKDIR /src/web

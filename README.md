@@ -32,7 +32,7 @@ No image is published yet. Once there is one, replace `<namespace>` and the vers
 
 ```sh
 docker run -d --name mailculvert --restart unless-stopped --stop-timeout 45 \
-  --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+  --read-only --cap-drop ALL --security-opt no-new-privileges:true --ulimit core=0 \
   -p 127.0.0.1:8080:8080 -p 127.0.0.1:2525:2525 -p 127.0.0.1:4650:4650 \
   -v mailculvert_data:/data -v mailculvert_keys:/keys \
   docker.io/<namespace>/mailculvert:0.1.0
