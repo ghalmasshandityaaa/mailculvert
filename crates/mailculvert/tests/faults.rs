@@ -54,6 +54,8 @@ async fn finish(
 // Disk --------------------------------------------------------------------------------------------------
 
 /// Small file systems that only the gateway sees, because mounting needs a namespace.
+/// They have room for more than a fast machine submits: bodies stay after the delivery, backups hold them too, and the
+/// WAL of the database grows while a backup reads.
 struct Disks {
     holder: Child,
     data: PathBuf,
@@ -65,7 +67,7 @@ impl Disks {
         fs::create_dir(&data).unwrap();
         let script = r#"
             small() { mkdir -p "$1" && mount -t tmpfs -o "size=$2,mode=700" tmpfs "$1"; }
-            small "$0" 60m && small "$0/spool" 12m && small "$0/logs" 4m && small "$0/backups" 12m &&
+            small "$0" 256m && small "$0/spool" 64m && small "$0/logs" 4m && small "$0/backups" 64m &&
             touch "$0/mounted" && exec sleep infinity"#;
         let holder = Command::new("unshare")
             .args(["-rm", "sh", "-c", script])

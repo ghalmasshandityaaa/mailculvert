@@ -24,7 +24,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y strace
       # Lets a test mount small file systems of its own.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - run: cargo nextest run -p mailculvert --test faults --run-ignored all --locked -j 1
+      - run: cargo nextest run -p mailculvert --test faults --run-ignored all --locked -j 1 --no-fail-fast
 
   # The image as it is released: read-only, without a temporary directory, with more mail than it can send at once.
   load:
