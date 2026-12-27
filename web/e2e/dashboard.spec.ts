@@ -52,6 +52,8 @@ test('dismiss a dropdown without changing scope, then choose with the keyboard',
   await expect(field).toHaveText('Production')
   await field.press('Enter')
   await expect(page.getByRole('option', { name: 'Production' })).toBeFocused()
+  // The content policy of the gateway blocks styles that a component inserts.
+  await expect(page.locator('style[data-href*="base-ui"]')).toHaveCount(0)
   await page.keyboard.press('Home')
   await expect(page.getByRole('option', { name: 'Development' })).toBeFocused()
   await page.keyboard.press('Escape')
