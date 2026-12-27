@@ -1,3 +1,4 @@
+import { choose } from './choose'
 import { execFileSync } from 'node:child_process'
 import AxeBuilder from '@axe-core/playwright'
 import { expect, test } from '@playwright/test'
@@ -27,7 +28,7 @@ test('a fresh installation sends its first message from the browser', async ({ p
   await page.getByRole('button', { name: 'Create administrator' }).click()
 
   await page.getByRole('link', { name: 'Continue setup' }).click()
-  await page.getByLabel('Provider').selectOption('mailpit')
+  await choose(page.getByLabel('Provider'), /Mailpit/i)
   await page.getByLabel('Allowed senders').fill('@example.com')
   await page.getByRole('checkbox', { name: /Allow a private network address/ }).click()
   await page.getByRole('button', { name: 'Save account' }).click()

@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { CheckField, FormField, FormGroup, InputsDialog } from '@/components/change-dialog'
 import { KindFields } from '@/components/kind-fields'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { humanize } from '@/lib/format'
@@ -79,7 +79,7 @@ function NewSourceFields({ kinds, scope }: { kinds: SourceKind[]; scope: Record<
   const kind = kinds.find((k) => k.kind === code)
   return (
     <>
-      <FormField name="kind" label="Kind">{(c) => <NativeSelect {...c} value={code} onChange={(e) => setCode(e.target.value)}>{kinds.map((k) => <option key={k.kind} value={k.kind}>{k.name}</option>)}</NativeSelect>}</FormField>
+      <FormField name="kind" label="Kind">{(c) => <ChoiceField {...c} value={code} onValueChange={(selected) => setCode(selected)}>{kinds.map((k) => <option key={k.kind} value={k.kind}>{k.name}</option>)}</ChoiceField>}</FormField>
       {kind && <SourceFields key={kind.kind} kind={kind} scope={scope} />}
       <CheckField name="enabled" label="Turn it on at once" hint="Leave this off to test the connection first." />
     </>

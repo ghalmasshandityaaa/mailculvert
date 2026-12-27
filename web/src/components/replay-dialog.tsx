@@ -1,6 +1,6 @@
 import { FormDialog, FormField } from '@/components/change-dialog'
-import { NativeSelect } from '@/components/native-select'
-import { Input } from '@/components/ui/input'
+import { ChoiceField } from '@/components/choice-field'
+import { DateField } from '@/components/date-field'
 import { api } from '@/lib/api'
 import { formatDateTime, humanize, readLocalTime } from '@/lib/format'
 import type { Page, ReplayResult } from '@/lib/types'
@@ -73,8 +73,8 @@ export function ReplayDialog({ what, trigger, onDone }: { what: Asked; trigger: 
         return items
       }}
       done={(items) => `${possible(items).toLocaleString()} of ${items.length.toLocaleString()} replayed`}>
-      <FormField name="send_at" label="Send at (optional)" hint="Without a time, they are sent at once.">{(c) => <Input {...c} type="datetime-local" />}</FormField>
-      <FormField name="expires_at" label="Try for how long">{(c) => <NativeSelect {...c} defaultValue="24"><option value="1">1 hour</option><option value="24">1 day</option><option value="96">4 days</option></NativeSelect>}</FormField>
+      <FormField name="send_at" label="Send at (optional)" hint="Without a time, they are sent at once.">{(c) => <DateField {...c} type="datetime-local" />}</FormField>
+      <FormField name="expires_at" label="Try for how long">{(c) => <ChoiceField {...c} defaultValue="24"><option value="1">1 hour</option><option value="24">1 day</option><option value="96">4 days</option></ChoiceField>}</FormField>
     </FormDialog>
   )
 }

@@ -1,31 +1,33 @@
-import { createRootRoute, createRoute, createRouter, redirect, retainSearchParams } from '@tanstack/react-router'
+import { createRootRoute, createRoute, createRouter, lazyRouteComponent, redirect, retainSearchParams } from '@tanstack/react-router'
 import { Gate } from '@/app/gate'
-import { EmptyState } from '@/components/page'
+import { EmptyState, RowsSkeleton } from '@/components/page'
 import { messageFilters, parseScope, type DeadFilters, type MessageFilters, type ScopeSearch } from '@/lib/scope'
-import { OwnAccount } from '@/pages/account'
-import { Accounts } from '@/pages/accounts'
-import { Analytics } from '@/pages/analytics'
-import { Audit } from '@/pages/audit'
-import { Credentials } from '@/pages/credentials'
-import { Limits } from '@/pages/limits'
-import { Members } from '@/pages/members'
-import { Data } from '@/pages/data'
-import { Developers } from '@/pages/developers'
-import { Domains } from '@/pages/domains'
-import { Incidents } from '@/pages/incidents'
-import { Inputs } from '@/pages/inputs'
-import { Logs } from '@/pages/logs'
-import { MessageDetail } from '@/pages/message'
-import { Messages } from '@/pages/messages'
-import { Overview } from '@/pages/overview'
-import { PersonalData } from '@/pages/personal-data'
-import { Queue } from '@/pages/queue'
-import { Routing } from '@/pages/routing'
-import { Settings } from '@/pages/gateway-settings'
-import { Setup } from '@/pages/setup'
 import { Invited, ProviderReturn, Recovery } from '@/pages/sign-in'
-import { Suppressions } from '@/pages/suppressions'
-import { Workspaces } from '@/pages/workspaces'
+
+// Each page is a file of its own, so that a visit loads only what it shows.
+const OwnAccount = lazyRouteComponent(() => import('@/pages/account'), 'OwnAccount')
+const Accounts = lazyRouteComponent(() => import('@/pages/accounts'), 'Accounts')
+const Analytics = lazyRouteComponent(() => import('@/pages/analytics'), 'Analytics')
+const Audit = lazyRouteComponent(() => import('@/pages/audit'), 'Audit')
+const Credentials = lazyRouteComponent(() => import('@/pages/credentials'), 'Credentials')
+const Limits = lazyRouteComponent(() => import('@/pages/limits'), 'Limits')
+const Members = lazyRouteComponent(() => import('@/pages/members'), 'Members')
+const Data = lazyRouteComponent(() => import('@/pages/data'), 'Data')
+const Developers = lazyRouteComponent(() => import('@/pages/developers'), 'Developers')
+const Domains = lazyRouteComponent(() => import('@/pages/domains'), 'Domains')
+const Incidents = lazyRouteComponent(() => import('@/pages/incidents'), 'Incidents')
+const Inputs = lazyRouteComponent(() => import('@/pages/inputs'), 'Inputs')
+const Logs = lazyRouteComponent(() => import('@/pages/logs'), 'Logs')
+const MessageDetail = lazyRouteComponent(() => import('@/pages/message'), 'MessageDetail')
+const Messages = lazyRouteComponent(() => import('@/pages/messages'), 'Messages')
+const Overview = lazyRouteComponent(() => import('@/pages/overview'), 'Overview')
+const PersonalData = lazyRouteComponent(() => import('@/pages/personal-data'), 'PersonalData')
+const Queue = lazyRouteComponent(() => import('@/pages/queue'), 'Queue')
+const Routing = lazyRouteComponent(() => import('@/pages/routing'), 'Routing')
+const Settings = lazyRouteComponent(() => import('@/pages/gateway-settings'), 'Settings')
+const Setup = lazyRouteComponent(() => import('@/pages/setup'), 'Setup')
+const Suppressions = lazyRouteComponent(() => import('@/pages/suppressions'), 'Suppressions')
+const Workspaces = lazyRouteComponent(() => import('@/pages/workspaces'), 'Workspaces')
 
 const root = createRootRoute({
   component: Gate,
@@ -90,7 +92,7 @@ const developers = createRoute({ getParentRoute: () => root, path: '/developers'
 const workspaces = createRoute({ getParentRoute: () => root, path: '/workspaces', component: Workspaces })
 const routes = root.addChildren([personalData, workspaces, developers, overview, analytics, inputs, incidents, audit, logs, domains, data, settings, invitation, recovery, providerReturn, account, members, index, setup, messages, message, queue, accounts, routing, limits, suppressions, credentials])
 
-export const router = createRouter({ routeTree: routes })
+export const router = createRouter({ routeTree: routes, defaultPreload: 'intent', defaultPendingComponent: RowsSkeleton })
 
 declare module '@tanstack/react-router' {
   interface Register {

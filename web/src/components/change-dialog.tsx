@@ -134,7 +134,7 @@ export function FormDialog<T, R = never>({ version, review, run, confirm, childr
             <ReasonField />
             {children && <Button type="button" variant="outline" className="mr-2" onClick={({ currentTarget: { form } }) => {
               flushSync(() => setReviewed(undefined))
-              form?.querySelector<HTMLElement>('input:not([type=hidden]), select')?.focus()
+              form?.querySelector<HTMLElement>('input:not([type=hidden], [aria-hidden=true]), [role=combobox]')?.focus()
             }}>Back</Button>}
           </>
         )}

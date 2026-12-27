@@ -27,6 +27,7 @@ async function shorten(page: Page) {
 async function chooseFile(page: Page) {
   await page.getByRole('button', { name: 'Import' }).click()
   await page.getByLabel('File').setInputFiles(file(exported))
+  await expect(page.getByText('configuration.json', { exact: true })).toBeVisible()
   await page.getByRole('button', { name: 'Check the file' }).click()
   await settled(page)
 }

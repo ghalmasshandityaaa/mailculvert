@@ -4,7 +4,7 @@ import { CheckField, InputsDialog } from '@/components/change-dialog'
 import { CopyValue } from '@/components/copy'
 import { DataList, PagedList, type Column } from '@/components/data-list'
 import { Facts } from '@/components/facts'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
 import { EmptyState, ErrorState, FormError, PageHeader, RowsSkeleton, StaleNotice } from '@/components/page'
 import { AddSource, EditSource } from '@/components/source-form'
 import { StateLabel } from '@/components/state'
@@ -80,7 +80,7 @@ function SourceList({ inputs, kinds }: { inputs: InputSet; kinds: SourceKind[] }
   ]
   return (
     <>
-      <DataList label="Email sources" columns={columns} rows={rows} rowKey={(r) => r.key} />
+      <DataList layout="cards" label="Email sources" columns={columns} rows={rows} rowKey={(r) => r.key} />
       <p className="max-w-3xl px-4 py-3 text-xs text-muted-foreground md:px-6">Numbers count from the last start of the gateway that answered. With several gateways, each one counts what it handled itself.</p>
     </>
   )
@@ -181,11 +181,11 @@ function Quarantine({ sources }: { sources: Source[] }) {
     <>
       <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-2 md:px-6">
         <p className="min-w-0 flex-1 basis-72 text-sm text-muted-foreground">Messages that a source delivered and the gateway refused for good. The reason is kept for as long as the settings of the gateway say, and nothing of the message. Correct the cause and submit the message again. A source with its own place for refused messages keeps them there.</p>
-        <NativeSelect aria-label="Source" className="w-full sm:w-56" value={source_id ?? ''} onChange={(e) => void navigate({ search: { view: 'quarantine', source_id: e.target.value || undefined } })}>
+        <ChoiceField aria-label="Source" className="w-full sm:w-56" value={source_id ?? ''} onValueChange={(selected) => void navigate({ search: { view: 'quarantine', source_id: selected || undefined } })}>
           <option value="">Any source</option>
           {here.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
           {source_id && !here.some((s) => s.id === source_id) && <option value={source_id}>Another source</option>}
-        </NativeSelect>
+        </ChoiceField>
       </div>
       <PagedList query={list} label="Quarantine" columns={columns} rowKey={(m) => m.id} empty={{ title: 'Nothing was refused', text: source_id ? 'No refused message of this source is kept.' : 'No refused message from a source is kept for this project and environment.' }} />
     </>

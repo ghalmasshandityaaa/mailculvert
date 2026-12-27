@@ -76,19 +76,19 @@ export function Setup() {
         description="You can leave and finish later. The dashboard works without a sending account."
         actions={<Button variant="outline" nativeButton={false} render={<Link to="/messages" />}>Go to dashboard</Button>}
       />
-      <ol className="max-w-xl px-4 py-5 md:px-6">
+      <ol className="steps">
         {steps.map((step, index) => {
           const done = current === -1 || index < current
           return (
-            <li key={step.state} aria-current={index === current ? 'step' : undefined} className="relative border-l pb-6 pl-6 last:border-transparent">
-              <span className={cn('absolute top-0 -left-2.5 grid size-5 place-items-center rounded-full border bg-background text-xs', index === current && 'border-primary text-primary', done && 'border-success text-success')}>
+            <li key={step.state} aria-current={index === current ? 'step' : undefined}>
+              <span className={cn(done && 'text-success')}>
                 {done ? <Check aria-hidden className="size-3" /> : index + 1}
               </span>
               <h2 className={cn('text-sm font-medium', index > current && !done && 'text-muted-foreground')}>
                 {step.title}{done && <span className="sr-only"> (done)</span>}
               </h2>
               {index === current && (
-                <div className="mt-4">
+                <div className="col-span-2 mt-2 min-w-0 border-t pt-5">
                   {step.state === 'needs_account' && (pending ? <AccountTestPanel account={pending} onEnabled={refresh} /> : <AccountForm onCreated={setDraft} />)}
                   {step.state === 'needs_credential' && scope.projectId && <CredentialForm projectId={scope.projectId} environment={environment} onDone={refresh} />}
                   {step.state === 'needs_test' && <TestSend account={enabled} environment={environment} />}

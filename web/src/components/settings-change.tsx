@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { FormDialog, FormField } from '@/components/change-dialog'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
 import { Input } from '@/components/ui/input'
 import { api, ApiError } from '@/lib/api'
 import { localZone } from '@/lib/period'
@@ -68,7 +68,7 @@ function SettingInput({ field, current }: { field: SettingField; current: Curren
   if (isZoneField(field)) {
     // The browser leaves UTC out of its list.
     const zones = [...new Set(['UTC', localZone, String(value), ...Intl.supportedValuesOf('timeZone')])]
-    return <FormField name={field.path} label={field.label} hint={`Default: ${field.usual}. This browser is in ${localZone}.`}>{(c) => <NativeSelect {...c} defaultValue={String(value)}>{zones.map((z) => <option key={z} value={z}>{z}</option>)}</NativeSelect>}</FormField>
+    return <FormField name={field.path} label={field.label} hint={`Default: ${field.usual}. This browser is in ${localZone}.`}>{(c) => <ChoiceField {...c} defaultValue={String(value)}>{zones.map((z) => <option key={z} value={z}>{z}</option>)}</ChoiceField>}</FormField>
   }
   const say = (number: number) => saySetting(field, number)
   return (

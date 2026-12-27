@@ -1,5 +1,6 @@
 import { CheckField, FormDialog, FormField, ReasonField } from '@/components/change-dialog'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
+import { DateField } from '@/components/date-field'
 import { Input } from '@/components/ui/input'
 import { api } from '@/lib/api'
 import { formatAge, readLocalTime } from '@/lib/format'
@@ -60,9 +61,9 @@ export function EnterUsage({ limit: l, about }: { limit: QuotaLimit; about: stri
         return api<QuotaLimit>(`/limits/${l.id}/readings`, { method: 'POST', body: { [String(form.get('shows'))]: Number(form.get('used')), ...(readAt && { read_at: readLocalTime(readAt) }), reason: form.get('reason') } })
       }}
       done={(saved) => `Saved. Others used ${amount(saved, saved.elsewhere ?? 0)} besides what was sent here.`}>
-      <FormField name="shows" label="The provider shows what is">{(c) => <NativeSelect {...c}><option value="used">Used</option><option value="remaining">Left</option></NativeSelect>}</FormField>
+      <FormField name="shows" label="The provider shows what is">{(c) => <ChoiceField {...c}><option value="used">Used</option><option value="remaining">Left</option></ChoiceField>}</FormField>
       <FormField name="used" label={`Number (${l.unit})`}>{(c) => <Input {...c} type="number" min={0} required />}</FormField>
-      <FormField name="read_at" label="Seen at (optional)" hint="At most a day ago. Leave it empty if you look at it now.">{(c) => <Input {...c} type="datetime-local" />}</FormField>
+      <FormField name="read_at" label="Seen at (optional)" hint="At most a day ago. Leave it empty if you look at it now.">{(c) => <DateField {...c} type="datetime-local" />}</FormField>
       <ReasonField />
     </FormDialog>
   )

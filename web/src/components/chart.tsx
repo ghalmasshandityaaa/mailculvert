@@ -1,9 +1,11 @@
-import { useId } from 'react'
-import { CartesianGrid, Line, LineChart, ReferenceArea, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
+import { useId, useState } from 'react'
+import { Bar, CartesianGrid, ComposedChart, Line, ReferenceArea, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
+import { ChartColumn, ChartLine } from 'lucide-react'
+import { Button } from '@/components/ui/button'
 import { describeNote } from '@/lib/measures'
 import type { MetricAnswer, MetricPoint } from '@/lib/types'
 
-const colors = ['var(--chart-1)', 'var(--chart-2)', 'var(--chart-3)', 'var(--chart-4)', 'var(--chart-5)']
+const colors = ['var(--chart-2)', 'var(--chart-1)', 'var(--chart-3)', 'var(--chart-4)', 'var(--chart-5)']
 // Lines differ in their pattern too, so nobody has to tell them apart by color.
 const dashes = ['', '7 3', '2 3', '10 3 2 3', '4 6']
 const bands = [
@@ -34,7 +36,7 @@ function Pattern({ note, id }: { note: string; id: string }) {
       {note === 'gap' && <><rect width="6" height="6" fill="var(--warning)" opacity="0.12" /><rect width="1.5" height="6" fill="var(--warning)" /></>}
       {note === 'partial' && <rect width="6" height="6" fill="var(--muted-foreground)" opacity="0.18" />}
       {note === 'missing' && <rect width="6" height="1" fill="var(--muted-foreground)" opacity="0.7" />}
-      {note === 'too_few' && <circle cx="3" cy="3" r="1" fill="var(--muted-foreground)" />}
+      {note === 'too_few' && <path d="M3 0v6" stroke="var(--muted-foreground)" />}
     </pattern>
   )
 }
@@ -49,6 +51,8 @@ type Props = {
 
 export default function SeriesChart({ answer, label, name, format, formatTime }: Props) {
   const id = useId()
+  const [bars, setBars] = useState(false)
+  const [selection, setFocus] = useState<string>()
   const points = answer.series[0]?.points ?? []
   // Twice as many lines would be hard to read; the table has both periods of every group.
   const earlier = answer.series.length === 1 ? answer.comparison?.series[0]?.points : undefined
@@ -75,33 +79,54 @@ export default function SeriesChart({ answer, label, name, format, formatTime }:
     ...(earlier ? [{ key: 'earlier', label: 'Earlier period', color: 'var(--muted-foreground)', dash: '3 4' }] : []),
     ...answer.series.map((s, i) => ({ key: `s${i}`, label: answer.group_by.length ? name(s.key) : label, color: colors[i % 5]!, dash: dashes[i % 5]! })),
   ]
+  const focus = lines.find((line) => line.label === selection)?.key
   return (
     <figure aria-label={`${label} over time. The table below has the same numbers.`} className="min-w-0 px-2 pt-3 md:px-4 [&_.recharts-surface]:rounded-sm [&_.recharts-surface:focus-visible]:outline-2 [&_.recharts-surface:focus-visible]:outline-ring">
-      <ResponsiveContainer width="100%" height={260}>
-        <LineChart data={rows} title={`${label}. Move through it with the arrow keys.`} margin={{ top: 8, right: 16, bottom: 0, left: 0 }}>
+      <div className="chart-tools">
+        <div role="group" aria-label="Chart type">
+          <Button variant="ghost" size="icon-sm" aria-label="Line chart" aria-pressed={!bars} onClick={() => setBars(false)}><ChartLine /></Button>
+          <Button variant="ghost" size="icon-sm" aria-label="Bar chart" aria-pressed={bars} onClick={() => setBars(true)}><ChartColumn /></Button>
+        </div>
+      </div>
+      <ResponsiveContainer width="100%" height={300}>
+        <ComposedChart data={rows} title={`${label}. Move through it with the arrow keys.`} margin={{ top: 8, right: 16, bottom: 0, left: 0 }}>
           <defs>{bands.map((band) => <Pattern key={band.note} note={band.note} id={`${id}${band.note}`} />)}</defs>
-          <CartesianGrid vertical={false} stroke="var(--border)" />
-          <XAxis dataKey="at" type="number" scale="time" domain={[time(answer.from), time(answer.to)]} ticks={ticks} tickFormatter={(at: number) => formatTime(new Date(at).toISOString(), tickFormat)} tick={{ fontSize: 12, fill: 'var(--muted-foreground)' }} stroke="var(--border)" minTickGap={16} />
-          <YAxis width="auto" domain={[0, 'auto']} tickFormatter={format} tick={{ fontSize: 12, fill: 'var(--muted-foreground)' }} stroke="var(--border)" />
+          <CartesianGrid vertical={false} stroke="var(--border)" strokeDasharray="3 3" />
+          <XAxis dataKey="at" type="number" scale="time" domain={[time(answer.from), time(answer.to)]} ticks={ticks} tickFormatter={(at: number) => formatTime(new Date(at).toISOString(), tickFormat)} tick={{ fontSize: 11, fill: 'var(--muted-foreground)' }} stroke="var(--border)" tickLine={false} tickMargin={11} minTickGap={20} />
+          <YAxis width="auto" axisLine={false} tickLine={false} tickMargin={12} domain={[0, 'auto']} tickFormatter={format} tick={{ fontSize: 11, fill: 'var(--muted-foreground)' }} stroke="var(--border)" />
           {marks.map((mark) => <ReferenceArea key={mark.from} x1={mark.from} x2={mark.to} fill={`url(#${id}${mark.note})`} fillOpacity={1} ifOverflow="hidden" />)}
-          <Tooltip isAnimationActive={false} cursor={{ stroke: 'var(--muted-foreground)' }} content={({ active, label: at }) => {
+          <Tooltip isAnimationActive={false} cursor={{ stroke: 'var(--input)', fill: 'transparent' }} content={({ active, label: at }) => {
             const i = rows.findIndex((row) => row.at === at)
             const point = points[i]
             if (!active || !point) return null
             return (
-              <div data-chart-tooltip className="max-w-64 rounded-md border bg-popover px-3 py-2 text-xs text-popover-foreground shadow-md">
+              <div data-chart-tooltip className="max-w-64 space-y-1 rounded-lg border bg-popover px-4 py-3 text-xs text-popover-foreground shadow-sm">
                 <p className="mb-1 font-medium">{formatTime(point.from, { dateStyle: 'medium', timeStyle: 'short' })}</p>
-                {answer.series.map((s, n) => <p key={n}>{answer.group_by.length > 0 && `${name(s.key)}: `}<span className="tabular-nums">{said(s.points[i])}</span></p>)}
+                {answer.series.map((s, n) => <p key={n} className="flex items-baseline gap-2"><span aria-hidden className="h-2 w-1.5 shrink-0 rounded-xs" style={{ background: colors[n % colors.length] }} />{answer.group_by.length > 0 && name(s.key)}<span className="ml-auto font-medium tabular-nums">{said(s.points[i])}</span></p>)}
                 {earlier && <p className="text-muted-foreground">Earlier: {said(earlier[i])}</p>}
               </div>
             )
           }} />
-          {lines.map((line) => <Line key={line.key} dataKey={line.key} stroke={line.color} strokeDasharray={line.dash} strokeWidth={2} style={{ color: line.color }} dot={alone(line.key)} activeDot={{ r: 3 }} connectNulls={false} isAnimationActive={false} />)}
-        </LineChart>
+          {lines.map((line) => {
+            const opacity = focus && focus !== line.key ? 0.22 : 1
+            return bars ? (
+              <Bar key={line.key} dataKey={line.key} fill={line.color} opacity={opacity} maxBarSize={44} radius={[3, 3, 0, 0]} isAnimationActive={false} />
+            ) : (
+              <Line key={line.key} dataKey={line.key} stroke={line.color} strokeDasharray={line.dash} strokeOpacity={opacity} strokeWidth={line.key === 'earlier' ? 1.6 : 2.35} strokeLinejoin="round" style={{ color: line.color }} dot={alone(line.key)} activeDot={{ r: 4, strokeWidth: 2, stroke: 'var(--card)' }} connectNulls={false} isAnimationActive={false} />
+            )
+          })}
+        </ComposedChart>
       </ResponsiveContainer>
       <figcaption>
-        <ul className="flex flex-wrap gap-x-4 gap-y-1 px-2 pt-1 pb-3 text-xs text-muted-foreground">
-          {lines.map((line) => <li key={line.key} className="flex min-w-0 items-center gap-1.5"><svg aria-hidden width="22" height="8" className="shrink-0"><line x1="0" x2="22" y1="4" y2="4" stroke={line.color} strokeWidth="2" strokeDasharray={line.dash} /></svg><span className="truncate">{line.label}</span></li>)}
+        <ul className="chart-key">
+          {lines.map((line) => (
+            <li key={line.key}>
+              <button type="button" aria-pressed={focus === line.key} disabled={lines.length < 2} onClick={() => setFocus(focus === line.key ? undefined : line.label)}>
+                <svg aria-hidden width="22" height="8" className="shrink-0"><line x1="0" x2="22" y1="4" y2="4" stroke={line.color} strokeWidth={bars ? 7 : 2.5} strokeDasharray={bars ? undefined : line.dash} /></svg>
+                <span className="truncate">{line.label}</span>
+              </button>
+            </li>
+          ))}
           {bands.filter((band) => marks.some((mark) => mark.note === band.note)).map((band) => <li key={band.note} className="flex items-center gap-1.5"><svg aria-hidden width="18" height="12" className="shrink-0"><rect width="18" height="12" fill={`url(#${id}${band.note})`} /></svg>{band.label}</li>)}
         </ul>
       </figcaption>

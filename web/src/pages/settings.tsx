@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { ActionDialog } from '@/components/action-dialog'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
 import { ErrorState, Field, RowsSkeleton } from '@/components/page'
 import { StateLabel } from '@/components/state'
 import { Input } from '@/components/ui/input'
@@ -12,12 +12,12 @@ import type { IdentityProvider, Page, Security } from '@/lib/types'
 
 export function SettingsSection({ title, text, action, children }: { title: string; text?: ReactNode; action?: ReactNode; children?: ReactNode }) {
   return (
-    <section className="border-b px-4 py-5 last:border-0 md:px-6">
-      <div className="flex max-w-3xl flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0 flex-1 basis-72"><h2 className="text-sm font-semibold">{title}</h2>{text && <p className="mt-0.5 text-sm text-muted-foreground">{text}</p>}</div>
-        {action}
+    <section className="setting">
+      <div><h2>{title}</h2>{text && <p>{text}</p>}</div>
+      <div className="panel">
+        {children && <div className="p-5">{children}</div>}
+        {action && <div className="flex flex-wrap justify-end gap-2 bg-muted/40 px-5 py-3 not-first:border-t">{action}</div>}
       </div>
-      {children && <div className="mt-3 max-w-3xl">{children}</div>}
     </section>
   )
 }
@@ -49,7 +49,7 @@ function ProviderDialog({ provider }: { provider?: IdentityProvider }) {
       <Field id="client_id" label="Client ID"><Input id="client_id" name="client_id" required defaultValue={provider?.client_id} autoComplete="off" /></Field>
       <Field id="client_secret" label="Client secret" hint={provider?.client_secret_set ? 'Leave empty to keep the one that is set.' : undefined}><Input id="client_secret" name="client_secret" type="password" required={!provider} autoComplete="new-password" /></Field>
       <Field id="domains" label="Let in new people with addresses in (optional)" hint="Domains such as example.com. Without one, only invited or linked members get in."><Textarea id="domains" name="domains" rows={2} defaultValue={provider?.domains.join('\n')} aria-describedby="domains-hint" /></Field>
-      <Field id="role" label="Everyone from this provider gets"><NativeSelect id="role" name="role" defaultValue={everybody?.role ?? ''}><option value="">No access until somebody gives it</option>{builtinRoles.map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}{everybody && !builtinRoles.some((r) => r.value === everybody.role) && <option value={everybody.role}>The role that is set now</option>}</NativeSelect></Field>
+      <Field id="role" label="Everyone from this provider gets"><ChoiceField id="role" name="role" defaultValue={everybody?.role ?? ''}><option value="">No access until somebody gives it</option>{builtinRoles.map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}{everybody && !builtinRoles.some((r) => r.value === everybody.role) && <option value={everybody.role}>The role that is set now</option>}</ChoiceField></Field>
       {others.length > 0 && <p className="text-sm text-muted-foreground">{others.length} rules for groups are kept. Change them through the API.</p>}
       <Field id="groups_claim" label="Name of the groups claim"><Input id="groups_claim" name="groups_claim" required defaultValue={provider?.groups_claim ?? 'groups'} /></Field>
       <label className={check}><input type="checkbox" name="second" defaultChecked={provider?.satisfies_second_factor} className="mt-1 accent-primary" /> This provider already checks a second factor</label>

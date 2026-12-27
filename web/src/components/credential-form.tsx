@@ -3,8 +3,9 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { CopyValue } from '@/components/copy'
 import { CheckField } from '@/components/change-dialog'
 import { Field, FormError } from '@/components/page'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
 import { Button } from '@/components/ui/button'
+import { DateField } from '@/components/date-field'
 import { Input } from '@/components/ui/input'
 import { api } from '@/lib/api'
 import { humanize, startOfDay } from '@/lib/format'
@@ -60,10 +61,10 @@ export function CredentialForm({ projectId, environment, onDone }: { projectId: 
   return (
     <form onSubmit={submit} className="space-y-4">
       <Field id="kind" label="Used for">
-        <NativeSelect id="kind" name="kind">
+        <ChoiceField id="kind" name="kind">
           <option value="smtp">SMTP submission</option>
           <option value="api">REST submission</option>
-        </NativeSelect>
+        </ChoiceField>
       </Field>
       <Field id="name" label="Name" hint="The application that will use it.">
         <Input id="name" name="name" required maxLength={80} />
@@ -79,8 +80,8 @@ export function CredentialForm({ projectId, environment, onDone }: { projectId: 
       <details className="space-y-4 text-sm">
         <summary className="cursor-pointer text-muted-foreground">Limits and delivery</summary>
         <Field id="networks" label="Allowed networks" hint="Such as 203.0.113.0/24. Empty means any."><Input id="networks" name="networks" autoComplete="off" aria-describedby="networks-hint" /></Field>
-        <Field id="expires" label="Works until the end of"><Input id="expires" name="expires" type="date" /></Field>
-        <Field id="mode" label="When the application gets its answer"><NativeSelect id="mode" name="mode"><option value="durable">As soon as the message is stored</option><option value="synchronous">After the first delivery attempt</option></NativeSelect></Field>
+        <Field id="expires" label="Works until the end of"><DateField id="expires" name="expires" type="date" /></Field>
+        <Field id="mode" label="When the application gets its answer"><ChoiceField id="mode" name="mode"><option value="durable">As soon as the message is stored</option><option value="synchronous">After the first delivery attempt</option></ChoiceField></Field>
       </details>
       <FormError error={create.error} />
       <Button type="submit" disabled={create.isPending}>Create credential</Button>

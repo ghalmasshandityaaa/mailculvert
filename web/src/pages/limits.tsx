@@ -6,9 +6,10 @@ import { CheckField, FormDialog, FormField, FormGroup } from '@/components/chang
 import { DataList, PagedList, type Column } from '@/components/data-list'
 import { CorrectLimit, LimitHistory } from '@/components/limit-history'
 import { LimitUse } from '@/components/limit-use'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
 import { EmptyState, ErrorState, Field, PageHeader, RowsSkeleton, StaleNotice } from '@/components/page'
 import { EnterUsage, ProviderFields, ProviderUsage } from '@/components/provider-usage'
+import { DateField } from '@/components/date-field'
 import { Input } from '@/components/ui/input'
 import { ViewLinks } from '@/components/view-links'
 import { all, api } from '@/lib/api'
@@ -35,24 +36,24 @@ function PeriodFields({ initial }: { initial?: Period }) {
   return (
     <>
       <FormField name="period" label="Period" hint={kind === 'sliding' || kind === 'rolling_24_hours' ? 'It never starts over. What was used comes back bit by bit, as it gets older than this.' : undefined}>
-        {(c) => <NativeSelect {...c} value={kind} onChange={(e) => setKind(e.target.value as Period['kind'])}>
+        {(c) => <ChoiceField {...c} value={kind} onValueChange={(selected) => setKind(selected as Period['kind'])}>
           {periodKinds.map((k) => <option key={k} value={k}>{humanize(periodNames[k])}</option>)}
-        </NativeSelect>}
+        </ChoiceField>}
       </FormField>
       {kind === 'custom' && (
         <>
           <div className="grid grid-cols-2 gap-3">
             <Field id="every" label="Starts over every"><Input id="every" name="every" type="number" min={1} max={65535} required defaultValue={number} /></Field>
-            <Field id="every_unit" label="Unit"><NativeSelect id="every_unit" name="every_unit" defaultValue={unit}><option value="days">Days</option><option value="months">Months</option></NativeSelect></Field>
+            <Field id="every_unit" label="Unit"><ChoiceField id="every_unit" name="every_unit" defaultValue={unit}><option value="days">Days</option><option value="months">Months</option></ChoiceField></Field>
           </div>
-          <Field id="first" label="Counted from" hint="Any day on which it starts over."><Input id="first" name="first" type="date" required defaultValue={custom?.first} aria-describedby="first-hint" /></Field>
+          <Field id="first" label="Counted from" hint="Any day on which it starts over."><DateField id="first" name="first" type="date" required defaultValue={custom?.first} aria-describedby="first-hint" /></Field>
         </>
       )}
-      {kind === 'week' && <Field id="starts_on" label="Resets on"><NativeSelect id="starts_on" name="starts_on" defaultValue={initial?.kind === 'week' ? initial.starts_on : 'monday'}>{weekdays.map((d) => <option key={d} value={d}>{humanize(d)}</option>)}</NativeSelect></Field>}
+      {kind === 'week' && <Field id="starts_on" label="Resets on"><ChoiceField id="starts_on" name="starts_on" defaultValue={initial?.kind === 'week' ? initial.starts_on : 'monday'}>{weekdays.map((d) => <option key={d} value={d}>{humanize(d)}</option>)}</ChoiceField></Field>}
       {(kind === 'day' || kind === 'week' || kind === 'month' || kind === 'custom') && (
         <div className="grid grid-cols-2 gap-3">
           <Field id="zone" label="Time zone"><Input id="zone" name="zone" required defaultValue={initial && 'zone' in initial ? initial.zone : localZone} /></Field>
-          <Field id="at" label="Resets at"><Input id="at" name="at" type="time" step={hasSeconds ? 'any' : undefined} required defaultValue={hasSeconds ? at : at.slice(0, 5)} /></Field>
+          <Field id="at" label="Resets at"><DateField id="at" name="at" type="time" step={hasSeconds ? 'any' : undefined} required defaultValue={hasSeconds ? at : at.slice(0, 5)} /></Field>
         </div>
       )}
       {kind === 'month' && <Field id="day" label="Day of the month" hint="In shorter months the last day is used."><Input id="day" name="day" type="number" min={1} max={31} required defaultValue={initial?.kind === 'month' ? initial.day : 1} /></Field>}
@@ -88,15 +89,15 @@ function LimitFields({ owners, about }: { owners: [string, string][]; about?: st
     <>
       {about
         ? <input type="hidden" name="owner" value={owner} />
-        : <FormField name="owner" label="Applies to">{(c) => <NativeSelect {...c} value={owner} onChange={(e) => setOwner(e.target.value)}>{owners.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</NativeSelect>}</FormField>}
+        : <FormField name="owner" label="Applies to">{(c) => <ChoiceField {...c} value={owner} onValueChange={(selected) => setOwner(selected)}>{owners.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</ChoiceField>}</FormField>}
       {canBeFree && (
         <FormField name="purpose" label="When it is used up" hint={isFree ? 'The free allowance of the provider is only counted. The routing strategy “Free tier first” uses such accounts until their free messages are used up.' : undefined}>
-          {(c) => <NativeSelect {...c} value={purpose} onChange={(e) => setPurpose(e.target.value as QuotaLimit['purpose'])}><option value="cap">Nothing more is sent</option><option value="free_allowance">It was free, and sending goes on</option></NativeSelect>}
+          {(c) => <ChoiceField {...c} value={purpose} onValueChange={(selected) => setPurpose(selected as QuotaLimit['purpose'])}><option value="cap">Nothing more is sent</option><option value="free_allowance">It was free, and sending goes on</option></ChoiceField>}
         </FormField>
       )}
       <div className="grid grid-cols-2 gap-3">
         <FormField name="cap" label="Amount">{(c) => <Input {...c} type="number" min={0} required />}</FormField>
-        <FormField name="unit" label="Of">{(c) => <NativeSelect key={String(isFree)} {...c}>{!isFree && <option value="recipients">Recipients</option>}<option value="messages">Messages</option>{!isFree && <option value="bytes">Bytes</option>}</NativeSelect>}</FormField>
+        <FormField name="unit" label="Of">{(c) => <ChoiceField key={String(isFree)} {...c}>{!isFree && <option value="recipients">Recipients</option>}<option value="messages">Messages</option>{!isFree && <option value="bytes">Bytes</option>}</ChoiceField>}</FormField>
       </div>
       <PeriodFields />
     </>
@@ -153,7 +154,7 @@ function GroupFields({ group, groups, accounts }: { group?: QuotaGroup; groups: 
   return (
     <>
       <FormField name="name" label="Name">{(c) => <Input {...c} required maxLength={100} autoComplete="off" defaultValue={group?.name} />}</FormField>
-      {!group && <FormField name="provider" label="Provider" hint="This cannot change later.">{(c) => <NativeSelect {...c} value={provider} onChange={(e) => setProvider(e.target.value)}>{kinds.map((k) => <option key={k} value={k}>{providers.find((p) => p.kind === k)?.name ?? humanize(k)}</option>)}</NativeSelect>}</FormField>}
+      {!group && <FormField name="provider" label="Provider" hint="This cannot change later.">{(c) => <ChoiceField {...c} value={provider} onValueChange={(selected) => setProvider(selected)}>{kinds.map((k) => <option key={k} value={k}>{providers.find((p) => p.kind === k)?.name ?? humanize(k)}</option>)}</ChoiceField>}</FormField>}
       <FormGroup name="account_ids" label="Accounts of the same organization at the provider">
         {accounts.filter((a) => a.provider === provider).map((a) => {
           const taken = other(a)
@@ -215,7 +216,7 @@ function Groups({ accounts }: { accounts: Account[] }) {
         {add}
       </div>
       <StaleNotice query={groups} />
-      {items.length === 0 ? <EmptyState title="No quota groups">You need one only when two or more accounts share an allowance at their provider.</EmptyState> : <DataList label="Quota groups" columns={columns} rows={items} rowKey={(g) => g.id} />}
+      {items.length === 0 ? <EmptyState title="No quota groups">You need one only when two or more accounts share an allowance at their provider.</EmptyState> : <DataList layout="cards" label="Quota groups" columns={columns} rows={items} rowKey={(g) => g.id} />}
     </section>
   )
 }

@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { CheckField, FormDialog, FormField } from '@/components/change-dialog'
 import { KindFields } from '@/components/kind-fields'
 import { ErrorState, Field, FormError, RowsSkeleton } from '@/components/page'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
 import { TestSteps } from '@/components/test-steps'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -20,9 +20,9 @@ function AccountFields({ manifest, account }: { manifest: ProviderManifest; acco
   const [transport, setTransport] = useState(account?.settings.transport ?? manifest.fields.find((f) => f.name === 'transport')?.options[0]?.value)
   const isAllowed = account?.settings.allow_internal_destination === true
   return (
-    <div className="space-y-4" onChange={(event) => { const { name, value } = event.target as HTMLInputElement; if (name === 'settings.transport') setTransport(value) }}>
+    <div className="space-y-4">
       <FormField name="name" label="Name">{(c) => <Input {...c} required maxLength={100} autoComplete="off" defaultValue={account?.name ?? manifest.name} />}</FormField>
-      <KindFields fields={fieldsFor(manifest, transport)} stored={account} />
+      <KindFields fields={fieldsFor(manifest, transport)} stored={account} onTransportChange={setTransport} />
       <FormField name="senders" label="Allowed senders" hint={`Addresses, or whole domains written as @example.com.${several && account?.workspace_id === null ? ' While several workspaces may use this account, a new sender belongs to none of them until you choose under Sharing.' : ''}`}>
         {(c) => <Textarea {...c} required rows={2} placeholder="@example.com" defaultValue={account?.senders.map((s) => s.pattern).join('\n')} />}
       </FormField>
@@ -71,14 +71,14 @@ export function AccountForm({ onCreated }: { onCreated: (account: Account) => vo
   return (
     <form onSubmit={submit} className="space-y-4">
       <Field id="provider" label="Provider" hint={manifest.verification}>
-        <NativeSelect id="provider" value={manifest.kind} onChange={(e) => setKind(e.target.value)}>
+        <ChoiceField id="provider" value={manifest.kind} onValueChange={(selected) => setKind(selected)}>
           {providers.data.items.map((p) => (
             <option key={p.kind} value={p.kind}>{p.name}{p.capture_only ? ' (test capture only)' : ''}</option>
           ))}
-        </NativeSelect>
+        </ChoiceField>
       </Field>
       {owners.length > 1
-        ? <Field id="workspace_id" label="Belongs to"><NativeSelect id="workspace_id" name="workspace_id">{owners.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}</NativeSelect></Field>
+        ? <Field id="workspace_id" label="Belongs to"><ChoiceField id="workspace_id" name="workspace_id">{owners.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}</ChoiceField></Field>
         : <input type="hidden" name="workspace_id" value={owners[0]?.id ?? ''} />}
       <AccountFields key={manifest.kind} manifest={manifest} />
       <FormError error={create.error} />

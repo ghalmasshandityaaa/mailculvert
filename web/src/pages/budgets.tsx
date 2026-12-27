@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { FormDialog, FormField, FormGroup } from '@/components/change-dialog'
 import { PagedList, type Column } from '@/components/data-list'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
 import { Input } from '@/components/ui/input'
 import { api } from '@/lib/api'
 import { formatAge, formatDateTime, formatMoney, humanize } from '@/lib/format'
@@ -65,7 +65,7 @@ export function AddBudget() {
         } })
       }}
       done={() => 'Budget added'}>
-      <FormField name="owner" label="Applies to">{(c) => <NativeSelect {...c}>{owners.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</NativeSelect>}</FormField>
+      <FormField name="owner" label="Applies to">{(c) => <ChoiceField {...c}>{owners.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</ChoiceField>}</FormField>
       <div className="grid grid-cols-2 items-start gap-3">
         {amountField('amount.micros', 'Amount for a month')}
         <FormField name="amount.currency" label="Currency" hint="Only accounts with a price in it count.">{(c) => <Input {...c} required pattern="[A-Za-z]{3}" maxLength={3} autoComplete="off" defaultValue="USD" />}</FormField>

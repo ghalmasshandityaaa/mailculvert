@@ -1,3 +1,4 @@
+import { choose } from './choose'
 import { spawn } from 'node:child_process'
 import { createHmac } from 'node:crypto'
 import { once } from 'node:events'
@@ -211,7 +212,7 @@ test('a budget holds nothing back unless somebody chooses it, and warns about on
   await expect(dialog.getByRole('status')).toContainText('This also stops one-time codes.')
   await dialog.getByLabel('OTP').uncheck()
   await expect(dialog.getByRole('status')).toBeEmpty()
-  await dialog.getByLabel('Applies to').selectOption({ label: 'Account Brevo main' })
+  await choose(dialog.getByLabel('Applies to'), 'Account Brevo main')
   await dialog.getByLabel('Amount for a month').fill('12.5')
   await dialog.getByLabel('Currency').fill('eur')
   await dialog.getByLabel('Time zone').fill('UTC')
@@ -259,7 +260,7 @@ test.describe('usage at the provider', () => {
     }
     expect(await send(async () => { await page.getByLabel('Number (recipients)').fill('39200'); await page.getByLabel('Seen at').fill('2026-12-26T08:30') })).toEqual({ used: 39_200, read_at: '2026-12-26T01:30:00.000Z', reason: 'Seen in the console' })
     await expect(page.getByText('Others used 1,200 besides what was sent here.')).toBeVisible()
-    expect(await send(async () => { await page.getByLabel('The provider shows what is').selectOption('Left'); await page.getByLabel('Number (recipients)').fill('800') })).toEqual({ remaining: 800, reason: 'Seen in the console' })
+    expect(await send(async () => { await choose(page.getByLabel('The provider shows what is'), 'Left'); await page.getByLabel('Number (recipients)').fill('800') })).toEqual({ remaining: 800, reason: 'Seen in the console' })
   })
 
   test('asking the provider is turned on where it needs more permission, and only where it is possible', async ({ page }) => {

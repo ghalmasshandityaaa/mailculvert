@@ -36,17 +36,19 @@ export function Accounts() {
       {accounts.isPending ? <RowsSkeleton /> : accounts.isError ? <ErrorState error={accounts.error} retry={() => void accounts.refetch()} /> : accounts.data.items.length === 0 ? (
         <EmptyState title="No sending accounts" action={add}>Mail is accepted and queued only when at least one account can carry it.</EmptyState>
       ) : (
-        <ul className="text-sm">
+        <ul className="account-grid providers">
           {accounts.data.items.map((account) => (
-            <li key={account.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 border-b px-4 py-2.5 lg:grid-cols-[minmax(0,1.2fr)_11rem_9rem_minmax(0,1.4fr)_5rem] md:px-6">
-              <div className="min-w-0">
-                <div className="truncate font-medium">{account.name}</div>
-                <div className="text-xs text-muted-foreground">{humanize(account.provider)}{account.capture_only && ', test capture only'}{ownerOf(account)}</div>
+            <li key={account.id} className="panel flex flex-col p-5 text-[13px]">
+              <div className="flex items-start justify-between gap-3">
+                <span className="provider-mark" aria-hidden>{account.provider.slice(0, 1).toUpperCase()}</span>
+                <div className="min-w-0 flex-1">
+                  <h2 className="text-[15px] wrap-anywhere">{account.name}</h2>
+                  <p className="mt-1 text-muted-foreground">{humanize(account.provider)}{account.capture_only && ', test capture only'}{ownerOf(account)}</p>
+                </div>
+                <div className="text-right">{(account.details_hidden || mayManage(account)) && <Button variant="outline" size="sm" onClick={() => { setTestingId(account.id); setOpen(true) }}>{account.details_hidden ? 'Details' : 'Manage'}<span className="sr-only"> {account.name}</span></Button>}</div>
               </div>
-              <div className="order-last col-span-2 flex flex-wrap gap-x-4 lg:order-none lg:col-span-1"><StateLabel state={account.state} /><span className="lg:hidden"><Health account={account} /></span></div>
-              <div className="hidden lg:block"><Health account={account} /></div>
-              <div className="order-last col-span-2 text-muted-foreground empty:hidden lg:order-none lg:col-span-1 lg:empty:block">{account.blocked_reasons.length > 0 && `Not usable: ${account.blocked_reasons.map(humanize).join(', ').toLowerCase()}`}</div>
-              <div className="text-right">{(account.details_hidden || mayManage(account)) && <Button variant="outline" size="sm" onClick={() => { setTestingId(account.id); setOpen(true) }}>{account.details_hidden ? 'Details' : 'Manage'}<span className="sr-only"> {account.name}</span></Button>}</div>
+              <div className="mt-1 flex flex-wrap items-center gap-2 pt-6"><StateLabel state={account.state} /><Health account={account} /></div>
+              <div className="mt-4 border-t pt-3 text-muted-foreground empty:hidden">{account.blocked_reasons.length > 0 && `Not usable: ${account.blocked_reasons.map(humanize).join(', ').toLowerCase()}`}</div>
             </li>
           ))}
         </ul>

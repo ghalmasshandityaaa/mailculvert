@@ -84,7 +84,7 @@ export function StateLabel({ state, className }: { state: string; className?: st
   const look = looks[state] ?? { icon: CircleHelp, tone: muted }
   const Icon = look.icon
   return (
-    <span className={cn('inline-flex items-center gap-1.5 whitespace-nowrap', look.tone, className)}>
+    <span className={cn('state', look.tone, className)}>
       <Icon aria-hidden className={cn('size-3.5 shrink-0', Icon === Loader2 && 'animate-spin')} />
       {look.label ?? humanize(state)}
     </span>

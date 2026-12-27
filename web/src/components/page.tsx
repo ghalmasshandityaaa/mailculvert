@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { RefreshCw } from 'lucide-react'
+import { FileWarning, Inbox, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ApiError } from '@/lib/api'
@@ -7,20 +7,21 @@ import { formatDateTime } from '@/lib/format'
 
 export function PageHeader({ title, description, actions }: { title: ReactNode; description?: ReactNode; actions?: ReactNode }) {
   return (
-    <header className="flex flex-wrap items-start justify-between gap-3 border-b px-4 py-3 md:px-6">
+    <header className="page-heading">
       <div className="min-w-0">
-        <h1 className="truncate text-base font-semibold">{title}</h1>
-        {description && <div className="mt-0.5 text-sm text-muted-foreground">{description}</div>}
+        <h1>{title}</h1>
+        {description && <div className="mt-1.5 max-w-2xl text-sm text-muted-foreground">{description}</div>}
       </div>
-      {actions && <div className="flex shrink-0 flex-wrap gap-2">{actions}</div>}
+      {actions && <div className="flex min-w-0 flex-wrap items-center gap-2">{actions}</div>}
     </header>
   )
 }
 
 export function EmptyState({ title, children, action }: { title: string; children: ReactNode; action?: ReactNode }) {
   return (
-    <div className="mx-auto max-w-md px-6 py-16 text-center">
-      <h2 className="text-sm font-medium">{title}</h2>
+    <div className="vacant">
+      <Inbox aria-hidden className="mb-3 size-6 text-muted-foreground" strokeWidth={1.4} />
+      <h2 className="text-base font-medium">{title}</h2>
       <p className="mt-1 text-sm text-muted-foreground">{children}</p>
       {action && <div className="mt-4 flex justify-center">{action}</div>}
     </div>
@@ -32,8 +33,9 @@ export function ErrorState({ error, retry }: { error: unknown; retry?: () => voi
   const title =
     problem?.status === 403 ? 'You do not have access to this' : problem?.status === 404 ? 'Not found in this scope' : 'This could not be loaded'
   return (
-    <div role="alert" className="mx-auto max-w-md px-6 py-16 text-center">
-      <h2 className="text-sm font-medium">{title}</h2>
+    <div role="alert" className="vacant">
+      <FileWarning aria-hidden className="mb-3 size-6 text-destructive" strokeWidth={1.4} />
+      <h2 className="text-base font-medium">{title}</h2>
       <p className="mt-1 text-sm text-muted-foreground">{problem?.message ?? 'The dashboard hit an unexpected error.'}</p>
       {problem?.requestId && <p className="mt-2 font-mono text-xs text-muted-foreground">Request {problem.requestId}</p>}
       {retry && problem?.status !== 403 && (
@@ -78,7 +80,7 @@ export function FormError({ error }: { error: unknown }) {
 
 export function Field({ id, label, hint, children }: { id: string; label: string; hint?: ReactNode; children: ReactNode }) {
   return (
-    <div className="space-y-1.5">
+    <div className="field">
       <label htmlFor={id} className="text-sm font-medium">{label}</label>
       {children}
       {hint && <p id={`${id}-hint`} className="text-xs text-muted-foreground">{hint}</p>}

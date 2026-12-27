@@ -70,7 +70,7 @@ function Notices({ answer, isGrouped, time }: { answer: MetricAnswer; isGrouped:
     isGrouped && comparison !== null && answer.series.length > 1 && <>The chart shows only the current period. The tables have the earlier one too.</>,
   ].filter(Boolean)
   if (notices.length === 0) return null
-  return <div role="status" className="space-y-1 border-b px-4 py-2 text-sm md:px-6">{notices.map((notice, i) => <p key={i}>{notice}</p>)}</div>
+  return <div role="status" className="chart-notes">{notices.map((notice, i) => <p key={i}>{notice}</p>)}</div>
 }
 
 function Value({ point, unit }: { point: MetricPoint | undefined; unit: string }) {
@@ -127,36 +127,44 @@ function Answer({ answer, props }: { answer: MetricAnswer; props: Props }) {
   const file = (format: string) => `/api/v1/metrics/export${query({ measure: answer.measure, ...props.filter, from: answer.from, to: answer.to, step: props.step, group_by: props.group, format })}`
   const isUnfinished = comparison !== null && props.finish && answer.series.some((s) => s.change === null && s.total.note === 'partial')
 
+  const empty = answer.series.length === 0 || (answer.total.note === 'missing' && answer.total.value === null)
   return (
     <>
-      <div className="flex flex-wrap items-start justify-between gap-3 px-4 pt-4 md:px-6">
+      <section className="panel trend">
+      <div className="trend-summary">
         <div className="min-w-0 text-sm">
           <h2 className="font-semibold">{label}</h2>
-          {hint && <p className="max-w-2xl">{hint}</p>}
-          <p className="mt-1 text-muted-foreground">
-            {time(answer.from)} to {time(answer.to)}, {zone.replaceAll('_', ' ')} time. {answer.complete_to ? `Counted up to ${formatIn(answer.complete_to, { dateStyle: 'medium', timeStyle: 'medium' }, zone)}.` : 'Nothing is counted yet.'}
-          </p>
-          {isCount(unit) && <div className="mt-1 max-w-2xl"><Anomaly unit={unit} measure={props.measure} filter={props.filter} range={props.range} /></div>}
+          {answer.total.value !== null && <div className="my-1 flex flex-wrap items-baseline gap-2 text-4xl font-medium tracking-[-.05em]"><Value point={answer.total} unit={unit} />{suffix && <span className="text-sm font-medium tracking-normal text-muted-foreground">{suffix}</span>}{answer.total.note && <span className="text-sm font-medium tracking-normal text-warning">{describeNote(answer.total.note)}</span>}</div>}
         </div>
         {canExport && (
-          <div className="flex gap-2">
+          <div className="exports">
             {['csv', 'json'].map((format) => <Button key={format} variant="outline" size="sm" nativeButton={false} render={<a href={file(format)} download={`metrics.${format}`} />}><Download aria-hidden /> Export {format.toUpperCase()}</Button>)}
           </div>
         )}
       </div>
-      {answer.series.length === 0 || (answer.total.note === 'missing' && answer.total.value === null) ? (
+      {!empty && (
+        <Suspense fallback={<div className="p-4 md:px-6"><Skeleton className="h-64 w-full" /></div>}>
+          <SeriesChart answer={answer} label={label} name={seriesName} format={(value) => formatMetric(value, unit)} formatTime={(iso, options) => formatIn(iso, options, zone)} />
+        </Suspense>
+      )}
+      <div className="space-y-1.5 border-t bg-muted/40 px-4 py-4 text-[13px] leading-relaxed md:px-6">
+        {hint && <p>{hint}</p>}
+        <p className="text-muted-foreground">
+          {time(answer.from)} to {time(answer.to)}, {zone.replaceAll('_', ' ')} time. {answer.complete_to ? `Counted up to ${formatIn(answer.complete_to, { dateStyle: 'medium', timeStyle: 'medium' }, zone)}.` : 'Nothing is counted yet.'}
+        </p>
+        {isCount(unit) && <Anomaly unit={unit} measure={props.measure} filter={props.filter} range={props.range} />}
+      </div>
+      </section>
+      {empty ? (
         <EmptyState title="No numbers for this view">{answer.total.note === 'missing' ? 'Nothing was counted yet, or the numbers of this time are not kept any more. Try a longer step or a later period.' : 'No mail in this period fits these filters.'}</EmptyState>
       ) : (
         <>
-          <Suspense fallback={<div className="p-4 md:px-6"><Skeleton className="h-64 w-full" /></div>}>
-            <SeriesChart answer={answer} label={label} name={seriesName} format={(value) => formatMetric(value, unit)} formatTime={(iso, options) => formatIn(iso, options, zone)} />
-          </Suspense>
           <Notices answer={answer} isGrouped={isGrouped} time={time} />
-          <h3 className="px-4 pt-5 pb-1 text-sm font-semibold md:px-6">Total</h3>
+          <h3 className="mt-6 mb-3 text-[15px]">Total</h3>
           <DataList label="Total" columns={totalColumns} rows={totals} rowKey={({ series }) => series.key.join(' ')} />
           {isGrouped && <p className="border-b px-4 py-2 text-sm md:px-6">All groups together: <span className="font-medium"><Value point={answer.total} unit={unit} />{answer.total.value !== null && suffix && ` ${suffix}`}</span>{answer.total.note && `. ${describeNote(answer.total.note)}`}</p>}
           {isUnfinished && <p className="flex flex-wrap items-center gap-2 px-4 py-2 text-sm md:px-6">A change is given only between complete periods. <Button variant="outline" size="sm" onClick={props.finish}>Leave out the unfinished step</Button></p>}
-          <h3 className="px-4 pt-5 pb-1 text-sm font-semibold md:px-6">Every point</h3>
+          <h3 className="mt-6 mb-3 text-[15px]">Every point</h3>
           <DataList label="Every point" columns={columns} rows={rows.slice(0, shown)} rowKey={(row) => row.id} />
           {rows.length > shown && <div className="p-4 text-center"><Button variant="outline" onClick={() => setShown(shown + 100)}>Show more of {rows.length.toLocaleString()}</Button></div>}
         </>

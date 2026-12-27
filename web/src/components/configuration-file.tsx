@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ComponentProps } from 'react'
+import { FileUp } from 'lucide-react'
 import { ActionDialog } from '@/components/action-dialog'
 import { FormDialog, FormField } from '@/components/change-dialog'
 import { Differences, Effects } from '@/components/settings-change'
-import { Input } from '@/components/ui/input'
 import { api, ApiError, type FieldError } from '@/lib/api'
 import { saveJson } from '@/lib/download'
 import { findSetting } from '@/lib/settings'
@@ -73,6 +73,21 @@ function Plan({ plan }: { plan: ImportedConfiguration }) {
   )
 }
 
+/** The real input lies invisibly on top, so that dropping a file, the keyboard and the required check stay native. */
+function FileField({ onChoose, ...input }: ComponentProps<'input'> & { onChoose: () => void }) {
+  const [name, setName] = useState<string>()
+  return (
+    <div className="relative flex items-center gap-3 rounded-lg border border-dashed border-input bg-muted/40 p-4 text-[13px] hover:bg-muted has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-ring has-aria-invalid:border-destructive">
+      <FileUp aria-hidden className="size-5 shrink-0 text-muted-foreground" />
+      <span aria-hidden className="min-w-0 truncate font-medium">{name ?? 'Choose a file or drop it here'}</span>
+      {/* Emptied first, so that the same file can be chosen again after a correction. */}
+      <input {...input} type="file" className="absolute inset-0 size-full cursor-pointer opacity-0"
+        onClick={(e) => { e.currentTarget.value = ''; setName(undefined) }}
+        onChange={(e) => { setName(e.target.files?.[0]?.name); onChoose() }} />
+    </div>
+  )
+}
+
 function ImportDialog() {
   const [wrong, setWrong] = useState<Wrong>()
   return (
@@ -97,8 +112,7 @@ function ImportDialog() {
       }}
       run={(form, reviewed) => api<ImportedConfiguration>('/configuration/import', { method: 'POST', body: { file: reviewed?.file, fingerprint: reviewed?.plan.fingerprint, reason: form.get('reason') } })}
       done={({ items }) => `Imported: ${items.filter((i) => i.action === 'create').length} created, ${items.filter((i) => i.action === 'change').length} changed`}>
-      {/* Emptied first, so that the same file can be chosen again after a correction. */}
-      <FormField name="file" label="File" hint="The JSON file that a gateway has exported.">{(c) => <Input {...c} type="file" accept=".json,application/json" required onClick={(e) => { e.currentTarget.value = '' }} onChange={() => setWrong(undefined)} />}</FormField>
+      <FormField name="file" label="File" hint="The JSON file that a gateway has exported.">{(c) => <FileField {...c} accept=".json,application/json" required onChoose={() => setWrong(undefined)} />}</FormField>
       <WrongEntries wrong={wrong} onClose={setWrong} />
     </FormDialog>
   )

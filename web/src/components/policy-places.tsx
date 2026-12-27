@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { CheckField, FormDialog, FormField, FormGroup } from '@/components/change-dialog'
 import { DataList, type Column } from '@/components/data-list'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
 import { ErrorState, RowsSkeleton, StaleNotice } from '@/components/page'
 import { Input } from '@/components/ui/input'
 import { all, api } from '@/lib/api'
@@ -42,7 +42,7 @@ function PolicyChoice({ place: { project, environment, policy: current }, polici
   return (
     <>
       <FormField name="policy" label="Policy">
-        {(c) => <NativeSelect {...c} required value={id} onChange={(e) => setId(e.target.value)}>{!current && <option value="" disabled>Choose one</option>}{policies.map((p) => <option key={p.id} value={p.id}>{p.name}{p.id === current?.id && ' (in use)'}</option>)}</NativeSelect>}
+        {(c) => <ChoiceField {...c} required value={id} onValueChange={(selected) => setId(selected)}>{!current && <option value="" disabled>Choose one</option>}{policies.map((p) => <option key={p.id} value={p.id}>{p.name}{p.id === current?.id && ' (in use)'}</option>)}</ChoiceField>}
       </FormField>
       <p role="status" className="text-sm empty:hidden">{id && (others.length > 0 ? `It is also used by ${others.map(nameOf).join('; ')}. When somebody edits it, the change applies to all of them.` : 'It is used nowhere else, so editing it changes nothing for other mail.')}</p>
     </>

@@ -3,7 +3,7 @@ import { useMutation, useQuery } from '@tanstack/react-query'
 import { Choices, CheckField, FormDialog, ReasonField } from '@/components/change-dialog'
 import { DataList } from '@/components/data-list'
 import { Facts } from '@/components/facts'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
 import { ErrorState, Field, FormError, PageHeader, RowsSkeleton } from '@/components/page'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -176,7 +176,7 @@ export function PersonalData() {
             <Input id="address" name="address" inputMode="email" autoCapitalize="none" autoComplete="off" spellCheck={false} required aria-invalid={isWrong || undefined} aria-describedby="address-hint" />
           </Field>
           {own.length > 1
-            ? <Field id="workspace_id" label="Workspace" hint="Repeat the search in each workspace that may have sent mail to the person."><NativeSelect id="workspace_id" name="workspace_id" defaultValue={own.some((w) => w.id === here) ? here : undefined} aria-describedby="workspace_id-hint">{own.map((w) => <option key={w.id} value={w.id}>{w.name}{w.archived_at && ' (archived)'}</option>)}</NativeSelect></Field>
+            ? <Field id="workspace_id" label="Workspace" hint="Repeat the search in each workspace that may have sent mail to the person."><ChoiceField id="workspace_id" name="workspace_id" defaultValue={own.some((w) => w.id === here) ? here : undefined} aria-describedby="workspace_id-hint">{own.map((w) => <option key={w.id} value={w.id}>{w.name}{w.archived_at && ' (archived)'}</option>)}</ChoiceField></Field>
             : <input type="hidden" name="workspace_id" value={own[0]?.id} />}
         </div>
         <FormError error={find.error} />

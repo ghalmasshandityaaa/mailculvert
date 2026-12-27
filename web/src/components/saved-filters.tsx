@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { ActionDialog } from '@/components/action-dialog'
-import { NativeSelect } from '@/components/native-select'
+import { ChoiceField } from '@/components/choice-field'
 import { Field } from '@/components/page'
 import { Input } from '@/components/ui/input'
 import { api } from '@/lib/api'
@@ -17,7 +17,7 @@ export function SavedFilters({ filter, apply }: { filter: Filter; apply: (filter
   const used = Object.fromEntries(Object.entries(filter).filter(([, value]) => value))
   return (
     <>
-      {(saved.data?.items.length ?? 0) > 0 && <div className="w-40"><NativeSelect aria-label="Saved search" value={chosen} onChange={(e) => { setChosen(e.target.value); const next = saved.data?.items.find((s) => s.id === e.target.value); if (next) apply(next.filter) }}><option value="">Saved searches</option>{saved.data?.items.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</NativeSelect></div>}
+      {(saved.data?.items.length ?? 0) > 0 && <div className="w-40"><ChoiceField aria-label="Saved search" value={chosen} onValueChange={(selected) => { setChosen(selected); const next = saved.data?.items.find((s) => s.id === selected); if (next) apply(next.filter) }}><option value="">Saved searches</option>{saved.data?.items.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</ChoiceField></div>}
       {current && <ActionDialog size="default" trigger="Delete search" title={`Delete ${current.name}`} confirm="Delete" destructive description="Only the saved search is deleted, no messages." run={async () => { await api(`/session/filters/${current.id}`, { method: 'DELETE' }); setChosen('') }} done={() => `${current.name} deleted`} />}
       {!current && Object.keys(used).length > 0 && (
         <ActionDialog size="default" trigger="Save search" title="Save this search" confirm="Save" description="Only you see it." run={(form) => api('/session/filters', { method: 'POST', body: { name: form.get('name'), filter: used } })} done={() => 'Search saved'}>
