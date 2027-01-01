@@ -20,8 +20,8 @@ export function Entry({ title, children }: { title: string; children: ReactNode 
           <g transform="rotate(9 97 47)">
             <path d="M62 11h70v72H62z" stroke="var(--post)" strokeDasharray="3 3" strokeWidth="4" />
             <path fill="var(--post)" d="M62 11h70v72H62z" />
-            <path stroke="white" d="M67 16h60v62H67z" />
-            <path stroke="white" strokeWidth="2" strokeLinejoin="round" d="m76 46 41-17-12 36-10-9-7 6v-11L117 29M95 56l-7-5" />
+            <path stroke="var(--post-ink)" d="M67 16h60v62H67z" />
+            <path stroke="var(--post-ink)" strokeWidth="2" strokeLinejoin="round" d="m76 46 41-17-12 36-10-9-7 6v-11L117 29M95 56l-7-5" />
           </g>
           <g stroke="currentColor" strokeWidth="1.5" opacity=".7">
             <circle cx="55" cy="58" r="26" /><circle cx="55" cy="58" r="21" />

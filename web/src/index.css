@@ -68,12 +68,14 @@
   --ring: #416bc3;
   --destructive: #bc2e39;
   --success: #06704f;
-  --warning: #975000;
+  --warning: #776000;
   --info: #215bbe;
-  --post: #ed5126;
+  --post: #3be524;
+  --post-text: #12750a; /* --post is too light for text and icons on white */
+  --post-ink: #0c1a08;
   --chart-1: #416ce4;
   --chart-2: #0e9c78;
-  --chart-3: #d78714;
+  --chart-3: #b08c00;
   --chart-4: #dd4851;
   --chart-5: #9576c9;
   --radius: .5rem;
@@ -99,12 +101,13 @@
   --ring: #81b3ff;
   --destructive: #ff8e87;
   --success: #57dcb1;
-  --warning: #f2ba6d;
+  --warning: #f2d45c;
   --info: #8ab7ff;
-  --post: #ff7248;
+  --post: #4dff33;
+  --post-text: #7dff68;
   --chart-1: #87acff;
   --chart-2: #47d2ac;
-  --chart-3: #f4b45c;
+  --chart-3: #f0d050;
   --chart-4: #ff7a84;
   --chart-5: #be98ff;
 }
@@ -156,7 +159,7 @@
 .menu-link svg { color: var(--muted-foreground); flex: none; }
 .menu-link:hover { background: var(--secondary); color: var(--foreground); }
 .menu-link[aria-current=page] { font-weight: 610; color: var(--foreground); background: var(--card); box-shadow: 0 0 0 1px var(--border), 0 2px 3px #2221; }
-.menu-link[aria-current=page] svg { color: var(--post); stroke-width: 2; }
+.menu-link[aria-current=page] svg { color: var(--post-text); stroke-width: 2; }
 .masthead { border-bottom: 1px solid var(--border); }
 .topline, .workspace { width: min(calc(100% - 2 * var(--gutter)), var(--canvas)); margin-inline: auto; }
 .topline, .tools, .scope, .profile, .launcher, .rail-toggle { display: flex; align-items: center; }
@@ -182,7 +185,7 @@
 [data-slot=command-list] { max-height: min(50dvh,380px); }
 [data-slot=command-input-wrapper] { padding: 14px 12px; border-bottom: 1px solid var(--border); }
 [data-slot=command-item] { font-size: 14px; gap: 12px; padding: 10px; }
-[data-slot=command-item][aria-selected=true] svg { color: var(--post); }
+[data-slot=command-item][aria-selected=true] svg { color: var(--post-text); }
 .command-keys { display: flex; gap: 6px; font-size: 12px; color: var(--muted-foreground); padding: 12px 16px; border-top: 1px solid var(--border); background: var(--paper); }
 .command-keys kbd:nth-child(n+3) { margin-left: 8px; }
 .workspace { height: 100%; padding-bottom: 28px; }

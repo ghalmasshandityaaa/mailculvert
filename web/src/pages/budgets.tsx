@@ -78,7 +78,7 @@ export function AddBudget() {
 }
 
 function Spent({ budget: b }: { budget: Budget }) {
-  const tone = b.spent_percent >= 100 ? 'bg-destructive' : b.spent_percent >= 80 ? 'bg-warning' : 'bg-primary'
+  const tone = b.spent_percent >= 100 ? 'bg-destructive' : b.spent_percent >= 80 ? 'bg-chart-3' : 'bg-primary'
   // Otherwise the budget is older than the month, and no mail of it is missing.
   const isNew = Date.parse(b.resets_at) - Date.parse(b.counted_from) <= 31 * 86_400_000
   return (
