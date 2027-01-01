@@ -304,6 +304,52 @@ fn step() -> impl Strategy<Value = Step> {
     ]
 }
 
+/// Reaches every trigger and every state but `expired`, which the random sequences do only with luck.
+fn every_trigger_and_state() -> Vec<Step> {
+    let work = |first: [Outcome; 3], apart: bool, give_up: bool| Step::Work {
+        outcomes: [first[0], first[1], first[2], Outcome::Accepted],
+        apart,
+        other_account: true,
+        until: Until::Released,
+        give_up,
+    };
+    let report = |kind: EventKind| Step::Report {
+        message: 0,
+        recipient: 0,
+        kind,
+        again: false,
+    };
+    let submit = |recipients: usize, listed: bool| Step::Submit {
+        recipients,
+        listed,
+        later: false,
+    };
+    let mixed = [
+        Outcome::Accepted,
+        Outcome::Throttled,
+        Outcome::PermanentRejection,
+    ];
+    vec![
+        submit(3, true),
+        work(mixed, false, false),
+        report(EventKind::Delivered),
+        report(EventKind::Bounced(BounceClass::Permanent)),
+        report(EventKind::Complained),
+        work([Outcome::Throttled; 3], false, true),
+        submit(2, false),
+        // Each recipient alone, the second one through the other account.
+        work([Outcome::Throttled; 3], true, false),
+        // Both through the first account, which is a fallback for the second recipient.
+        work([Outcome::Unknown; 3], false, false),
+        Step::Resolve {
+            message: 0,
+            resend: true,
+        },
+        Step::Cancel { message: 0 },
+        Step::Replay { message: 1 },
+    ]
+}
+
 /// What stays from one sequence to the next.
 #[derive(Clone)]
 struct World {
@@ -587,13 +633,15 @@ pub async fn events_equal_a_count_over_the_tables(backend: &Backend) {
     let listed = address("listed@recipient.example".to_owned());
     site.suppress(&listed).await;
     let other = add_account(&site.store, Some(site.tenant.workspace), None).await;
-    let world = Arc::new(Mutex::new(World {
+    let mut world = World {
         site,
         other,
         clock: 1,
         batch: 0,
         taken: Vec::new(),
-    }));
+    };
+    world.play(&every_trigger_and_state()).await;
+    let world = Arc::new(Mutex::new(world));
     let config = ProptestConfig {
         cases: if backend.is_sqlite() { 48 } else { 24 },
         failure_persistence: None,
