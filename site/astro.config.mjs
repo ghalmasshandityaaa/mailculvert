@@ -60,6 +60,7 @@ export default defineConfig({
       editLink: { baseUrl: `${repository}/edit/main/site/` },
       disable404Route: true,
       components: {
+        Head: './src/components/docs/Head.astro',
         SiteTitle: './src/components/SiteTitle.astro',
         ThemeSelect: './src/components/ThemeSwitch.astro',
         Search: './src/components/docs/Search.astro',

@@ -17,7 +17,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     defaults: { run: { working-directory: site } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -28,6 +28,7 @@ jobs:
         with: { node-version: 24, cache: pnpm, cache-dependency-path: site/pnpm-lock.yaml }
       - run: pnpm install --frozen-lockfile
       - run: pnpm build # fails for links that lead nowhere
+      - run: pnpm lighthouse # fails for a page that does not score 100 in every category
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with: { path: site/dist }
 

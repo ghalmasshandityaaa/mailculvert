@@ -8,6 +8,7 @@
     "index": "test -e dist/pagefind/pagefind.js || astro build --force || echo 'The build failed, so the search has no index yet'",
     "dev": "pnpm sync && pnpm index && astro dev",
     "build": "pnpm sync && astro build --force && node scripts/check-links.mjs",
+    "lighthouse": "node scripts/lighthouse.mjs",
     "preview": "astro preview"
   },
   "dependencies": {
@@ -16,5 +17,9 @@
     "@fontsource/ibm-plex-mono": "^6.0.2",
     "astro": "^7.5.5",
     "sharp": "^0.35.6"
+  },
+  "devDependencies": {
+    "chrome-launcher": "^1.2.3",
+    "lighthouse": "^13.9.1"
   }
 }

@@ -1,0 +1,7 @@
+---
+// The head of Starlight, with the font of the first words. Otherwise the browser finds it only after the style sheets.
+import latin from '@fontsource-variable/public-sans/files/public-sans-latin-wght-normal.woff2?url'
+import Head from '@astrojs/starlight/components/Head.astro'
+---
+<Head />
+<link rel="preload" href={latin} as="font" type="font/woff2" crossorigin />

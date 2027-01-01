@@ -41,11 +41,11 @@ Read in the vendors' documentation on 2026-12-26. "Off until turned on" means th
 
 | Provider | Request | Needs | Source |
 |---|---|---|---|
-| Amazon SES | `GET /v2/email/account` | `ses:GetAccount` | <https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_SendQuota.html> |
-| Brevo | `GET /v3/account` | nothing more. When credits come back is not documented: a free plan is read as a day, a subscription as a month | <https://developers.brevo.com/reference/get-account> |
-| SMTP2GO | `POST /v3/stats/email_cycle` | a key that may call it | <https://developers.smtp2go.com/reference/email-cycle> |
-| SendGrid | `GET /v3/user/credits` | `user.credits.read` | <https://www.twilio.com/docs/sendgrid/api-reference/users-api/retrieve-your-credit-balance> |
-| MailerSend | `GET /v1/api-quota` | a scope that is not documented | <https://developers.mailersend.com/guides/checking-api-quota> |
+| Amazon SES | `GET /v2/email/account` | `ses:GetAccount` | [SendQuota](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_SendQuota.html) |
+| Brevo | `GET /v3/account` | nothing more. When credits come back is not documented: a free plan is read as a day, a subscription as a month | [Get your account](https://developers.brevo.com/reference/get-account) |
+| SMTP2GO | `POST /v3/stats/email_cycle` | a key that may call it | [Email cycle](https://developers.smtp2go.com/reference/email-cycle) |
+| SendGrid | `GET /v3/user/credits` | `user.credits.read` | [Retrieve your credit balance](https://www.twilio.com/docs/sendgrid/api-reference/users-api/retrieve-your-credit-balance) |
+| MailerSend | `GET /v1/api-quota` | a scope that is not documented | [Checking API quota](https://developers.mailersend.com/guides/checking-api-quota) |
 
 Rate limit headers of an answer lower what is left for Brevo, Resend, SendGrid, MailerSend and Mailgun, over HTTP. For the other providers no such count is read; state it by hand.
 
