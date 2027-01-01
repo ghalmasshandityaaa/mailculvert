@@ -12,7 +12,7 @@ COPY web/ ./
 RUN pnpm build
 
 # Always runs on the build machine's own architecture and cross-compiles, because emulation is far slower.
-FROM --platform=$BUILDPLATFORM rust:1.100.0-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS build
+FROM --platform=$BUILDPLATFORM rust:1.101.0-trixie@sha256:5acc77a1b13f4770295cabb9bec92ad15fea1f773af2e468a26af954b2fb31be AS build
 ARG TARGETARCH
 ARG BUILDARCH
 # Lower this on a machine with little memory: docker compose build --build-arg CARGO_BUILD_JOBS=2
