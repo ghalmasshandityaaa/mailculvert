@@ -1,5 +1,7 @@
 # Mailculvert
 
+**[Website](https://ghalmasshandityaaa.github.io/mailculvert/)** | **[Documentation](https://ghalmasshandityaaa.github.io/mailculvert/docs/)** | **[Quickstart](https://ghalmasshandityaaa.github.io/mailculvert/docs/start/quickstart/)**
+
 A self-hosted gateway for the email that your applications send. Applications hand it mail over SMTP, REST or a message broker. It stores each message, chooses one of your provider accounts by rules that you set, sends it, and records every step.
 
 - **Accepted mail is not lost.** The answer to your application comes after the message is stored. A crash, a restart or a full disk does not lose it.
@@ -83,6 +85,8 @@ To try it without sending mail to anybody, start the test mailbox with `docker c
 - **Set up delivery reports** for each account that has them. Without them you do not learn of bounces.
 
 ## Documentation
+
+Everything is at **[ghalmasshandityaaa.github.io/mailculvert/docs](https://ghalmasshandityaaa.github.io/mailculvert/docs/)**, with a search. It also covers the [libraries](https://ghalmasshandityaaa.github.io/mailculvert/docs/libraries/) for Node, NestJS, Python, Go and Rust, which send from inside an application without a gateway. The files in this repository:
 
 | For | Read |
 |---|---|
