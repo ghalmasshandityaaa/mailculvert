@@ -16,7 +16,7 @@ The export opens only with its passphrase, which must have at least 12 character
 
 ## Making backups
 
-The gateway makes a backup every 24 hours and keeps 7. Change both, or start one now, under Backups in the dashboard. The page shows the last good backup and its age, whether the latest one failed, and whether one is overdue.
+The gateway makes a backup every 24 hours and keeps 7. Change both, or start one now, under **Data and recovery** in the dashboard. The page shows the last good backup and its age, whether the latest one failed, and whether one is overdue.
 
 The files go to `backup_dir`, which is `backups` in the data directory. Point it at another disk, or copy the files away: a backup on the disk that fails is lost too. Only the configuration sets the directory.
 
@@ -39,7 +39,7 @@ The command reads the whole file before it writes. A changed byte, a missing end
 
 ### What to decide afterwards
 
-**Unfinished mail.** Mail that waited at the time of the backup may have been sent since, and nobody can tell. So the restore pauses all of it, and says how many messages that are. Under Backups in the dashboard, release or cancel them together. Releasing sends again what was sent after the backup. Messages that an operator had paused, and messages with an unknown outcome, keep that state.
+**Unfinished mail.** Mail that waited at the time of the backup may have been sent since, and nobody can tell. So the restore pauses all of it, and says how many messages that are. Under **Data and recovery** in the dashboard, release or cancel them together. Releasing sends again what was sent after the backup. Messages that an operator had paused, and messages with an unknown outcome, keep that state.
 
 **Limits.** What was sent since the backup is not in the counts, so a provider may refuse mail that the gateway believes to be free. The same page can mark the current window of every limit as used. Sending then goes on with the next window.
 

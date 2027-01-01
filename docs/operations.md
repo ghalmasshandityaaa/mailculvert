@@ -50,7 +50,7 @@ The gateway serves the dashboard and REST over HTTPS itself, with the same certi
 ```yaml
 services:
   mailculvert:
-    ports:
+    ports: !override
       - "80:8080"
       - "443:8443"
       - "2525:2525"
@@ -76,7 +76,7 @@ Every setting can be a key in a TOML file or a variable. `mailculvert serve --he
 | Ask | Means |
 |---|---|
 | `GET /healthz` | the process runs. Restart it when this fails |
-| `GET /readyz` | it can accept and store mail. Take it out of a load balancer when this fails |
+| `GET /readyz` | it is not stopping and can read its database. Take it out of a load balancer when this fails. It does not check disk space: below the reserve, new mail is refused while this still answers 200 |
 | `mailculvert healthcheck` | the same from inside the container; Docker uses it |
 
 The metrics database does not count for either: mail goes on without it, and the dashboard says so.
