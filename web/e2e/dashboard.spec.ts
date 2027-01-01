@@ -45,6 +45,30 @@ test('the command menu works with the sidebar collapsed and returns keyboard foc
   await expect(page.getByRole('heading', { name: 'Routing', exact: true })).toBeVisible()
 })
 
+test('the content and the menu scroll by themselves, and the page around them does not', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 420 })
+  await mockApi(page)
+  const top = (selector: string) => page.locator(selector).evaluate((node) => node.scrollTop)
+  for (const path of ['/overview', '/quotas', '/accounts', '/messages']) {
+    await page.goto(path)
+    await expect(page.getByRole('row').or(page.getByRole('listitem')).nth(3)).toBeAttached()
+    expect(await page.evaluate(() => document.documentElement.scrollHeight - innerHeight), path).toBe(0)
+  }
+  await page.goto('/quotas')
+  await expect(page.getByText('9,200 left of 50,000')).toBeVisible()
+  await page.mouse.move(800, 300)
+  await page.mouse.wheel(0, 9000)
+  await expect.poll(() => top('.scroller')).toBeGreaterThan(0)
+  expect(await top('.rail-links')).toBe(0)
+  const content = await top('.scroller')
+  await page.mouse.move(100, 300)
+  await page.mouse.wheel(0, 9000)
+  await expect.poll(() => top('.rail-links')).toBeGreaterThan(0)
+  await page.mouse.wheel(0, 9000)
+  expect(await top('.scroller')).toBe(content)
+  expect(await page.evaluate(() => scrollY)).toBe(0)
+})
+
 test('dismiss a dropdown without changing scope, then choose with the keyboard', async ({ page }) => {
   await mockApi(page)
   await page.goto('/messages')

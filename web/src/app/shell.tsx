@@ -212,7 +212,7 @@ export function Shell() {
           <p className="border-b px-4 py-1.5 text-sm md:px-6">Sending is not set up yet. <Link to="/setup" className="font-medium text-primary underline underline-offset-2">Continue setup</Link></p>
         )}
         {/* The key draws every time on the page again when the zone changes. */}
-        <div className="min-h-0 flex-1 overflow-auto"><div className="workspace" data-view={pathname.split('/')[1]}>{session?.second_factor === 'enroll' && pathname !== '/account' ? <Navigate to="/account" /> : <Outlet key={session?.time_zone} />}</div></div>
+        <div className="scroller"><div className="workspace" data-view={pathname.split('/')[1]}>{session?.second_factor === 'enroll' && pathname !== '/account' ? <Navigate to="/account" /> : <Outlet key={session?.time_zone} />}</div></div>
       </main>
       <CommandDialog open={palette} onOpenChange={setPalette} title="Search" description="Go to a page or change the theme">
         <Command>

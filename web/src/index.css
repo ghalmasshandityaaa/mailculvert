@@ -142,6 +142,9 @@
 .studio[data-compact=true] .rail { visibility: hidden; }
 .rail-brand { display: flex; align-items: center; min-height: 64px; padding-left: 22px; }
 .brand { display: inline-flex; align-items: center; gap: 9px; font-size: 20px; line-height: 1; font-weight: 740; letter-spacing: -.058em; white-space: nowrap; }
+/* Each of these scrolls by itself. Without a position, hidden labels inside them would make the whole page longer. */
+.rail-links, .scroller, .inbox { position: relative; overscroll-behavior: contain; }
+.scroller { flex: 1; min-height: 0; overflow: auto; }
 .rail-links { flex: 1; min-height: 0; padding: 8px 12px 24px; overflow-y: auto; }
 .rail-links details { margin-top: 15px; }
 .rail-links summary { list-style: none; padding: 6px 11px; font-size: 12px; color: var(--muted-foreground); font-weight: 530; display: flex; align-items: center; justify-content: space-between; }
