@@ -1,0 +1,194 @@
+---
+title: Command line
+description: Every command of the program, when the gateway must be stopped, and what each one prints.
+---
+
+After this page you can run any command of `mailculvert`, with Docker Compose or without it.
+
+## How to run a command
+
+While the gateway runs, run the command inside its container:
+
+```sh
+docker compose exec mailculvert mailculvert version
+```
+
+When the gateway must be stopped, or was never started, use a container of its own. It has the same volumes and settings:
+
+```sh
+docker compose stop mailculvert
+docker compose run --rm mailculvert storage status
+```
+
+Without Docker, run the program with the same variables, such as `MAILCULVERT_DATA_DIR`. Every command accepts `--config FILE` (or `MAILCULVERT_CONFIG`), and `--help`. A command that fails prints `mailculvert: <reason>` and ends with status 1.
+
+The image has no shell, and its file system is read-only. Write files to `/data` or to a folder that you mount. Add `-T` to `exec` or `run` when you feed a command from a file or a pipe.
+
+| Command | Gateway |
+|---|---|
+| [`serve`](#serve) | it is the gateway |
+| [`setup-code`](#setup-code), [`recover-admin`](#recover-admin) | running or stopped, after the first start |
+| [`storage status`](#storage-status) | running or stopped |
+| [`storage undo`](#storage-undo) | stopped |
+| [`backup create`](#backup-create), [`backup verify`](#backup-verify) | running or stopped |
+| [`restore`](#restore) | stopped, on an empty database |
+| [`keys list`, `add`, `activate`, `export`](#keys) | running or stopped |
+| [`keys wrap`](#keys) | stopped; a running gateway does it by itself |
+| [`keys retire`](#keys) | every gateway stopped, or use the dashboard |
+| [`keys import`](#keys) | before the first start |
+| [`healthcheck`](#healthcheck) | running |
+| [`version`](#version) | does not matter |
+
+## serve
+
+Runs the gateway. This is what the container does by default.
+
+```sh
+docker compose up -d
+docker compose run --rm mailculvert serve --help
+```
+
+`serve --help` lists all startup settings; see [configuration](../configuration/).
+
+## setup-code
+
+Prints a code that creates the first administrator. It works once, for 15 minutes. Enter it in the dashboard at your public address.
+
+```sh
+docker compose exec mailculvert mailculvert setup-code
+```
+
+It prints one line that begins with `mc_setup_`. When an administrator exists, it prints `an administrator exists already; sign in instead`.
+
+## recover-admin
+
+Lets a super administrator back in when the password or the second factor is lost. It ends all sessions of that person at once.
+
+```sh
+docker compose exec mailculvert mailculvert recover-admin ann@example.com
+```
+
+It prints an explanation with the address `<public_url>/recovery`, then a code that begins with `mc_recover_`. The code works once, for 15 minutes. Using it sets a new password and removes the second factor. If no super administrator is left, the code creates one with the address you give. The address must otherwise belong to an enabled super administrator.
+
+## storage status
+
+Shows which database is in use.
+
+```sh
+docker compose exec mailculvert mailculvert storage status
+```
+
+It prints `In use: SQLite, as configured.` After a move, it says which database the configuration should now name.
+
+## storage undo
+
+Takes back a [move to another database](../../reference/storage/) whose new database was never used. Stop the gateway first.
+
+```sh
+docker compose stop mailculvert
+docker compose run --rm mailculvert storage undo
+docker compose start mailculvert
+```
+
+It prints `Taken back. In use: ...`. Without a move, it prints `the configured database was not replaced by a move, so there is nothing to undo`.
+
+## backup create
+
+Writes a backup now, while mail flows.
+
+| Option | Meaning |
+|---|---|
+| `--directory DIR` | Write there instead of `backup_dir`. The clean-up of old backups never removes these files |
+
+```sh
+docker compose exec mailculvert mailculvert backup create
+```
+
+It prints the path and the size, such as `/data/backups/mailculvert-20270101-0900-bak_01example.mcbackup (39693 bytes)`.
+
+## backup verify
+
+Reads a whole backup file and checks it. It changes nothing and needs the keys of the backup.
+
+```sh
+docker compose exec mailculvert mailculvert backup verify /data/backups/<file>.mcbackup
+```
+
+```text
+The backup is complete.
+Made at: 2027-01-01 09:00 UTC
+From: Sqlite, version 0.1.0
+Messages: 3
+Bodies: 3, and 0 that the gateway did not have any more
+Key versions: [1]
+```
+
+## restore
+
+Restores a backup into an empty database. It takes one argument, the backup file. The keys must be in the key folder, so run [`keys import`](#keys) first. It never overwrites an installation.
+
+```sh
+docker compose run --rm -v "$PWD/restore:/restore:ro" mailculvert restore /restore/<file>.mcbackup
+```
+
+The file must be readable by user 65532. It prints the database, the time of the backup, the number of messages, how many are paused or have an unknown outcome, and what to check before you start. See [backup and keys](../../reference/backup/).
+
+## keys
+
+Master keys encrypt what the gateway stores. To replace one: `add`, export, `activate`, wait until everything is wrapped, restart every gateway, `retire`.
+
+| Command | Argument or option | What it does |
+|---|---|---|
+| `keys list` | | Shows each version and what needs it |
+| `keys add` | | Adds a version that is not used yet |
+| `keys activate` | `<VERSION>` | Seals new data with this version |
+| `keys wrap` | | Wraps all stored data with the active version |
+| `keys retire` | `<VERSION>` | Destroys a key that nothing needs |
+| `keys export` | `<FILE>`, `--passphrase-file FILE` | Writes all keys to one encrypted file |
+| `keys import` | `<FILE>`, `--passphrase-file FILE` | Fills an empty key folder from such a file |
+
+```sh
+docker compose exec mailculvert mailculvert keys add
+docker compose exec -T mailculvert mailculvert keys export /data/keys.export < passphrase.txt
+docker compose exec mailculvert mailculvert keys activate 2
+docker compose exec mailculvert mailculvert keys list
+```
+
+`keys add` prints `Added version 2. Export the keys, then activate it.` `keys activate` prints `Version 2 is active. A running gateway notices within 15 seconds.` It refuses until every running gateway has the new version, which takes up to 15 seconds. `keys list` prints one line per version:
+
+```text
+   1  available  0 values, 4 backup files
+   2  active     10 values, 0 backup files
+```
+
+For `export` and `import`, the passphrase comes from the first line of the file, or from standard input. It is never an argument. It needs at least 12 characters. `export` prints the file name and does not overwrite a file. `import` prints `Imported. Versions: [1]`.
+
+```sh
+docker compose run --rm -T -v "$PWD/restore:/restore:ro" mailculvert keys import /restore/keys.export < passphrase.txt
+```
+
+`keys wrap` prints how many values cannot be read. `keys retire` refuses the active version, and a version that a gateway used since it started:
+
+```sh
+docker compose stop mailculvert
+docker compose run --rm mailculvert keys retire 1
+docker compose start mailculvert
+```
+
+It prints `Version 1 is retired. Older backups open only with an export of the keys that has it.`
+
+## healthcheck
+
+Asks the gateway on this machine whether it runs, on the address of `http_listen`. It prints nothing and ends with status 0, or prints why not and ends with status 1. Docker uses it for the health of the container.
+
+```sh
+docker compose exec mailculvert mailculvert healthcheck && echo healthy
+```
+
+## version
+
+```sh
+docker compose exec mailculvert mailculvert version
+```
+
+It prints the version, such as `0.1.0`. `mailculvert --version` does the same with the program name.

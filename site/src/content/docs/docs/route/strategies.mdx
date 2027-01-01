@@ -1,0 +1,54 @@
+---
+title: Routing strategies
+description: The 13 ways in which a pool chooses among its accounts.
+---
+
+Each [pool](../routing/) orders its usable members by one strategy. After this page you know what each strategy optimises and what it needs before it works.
+
+Filters run first. Only accounts that are enabled, allowed, within quota and able to take the message are ranked. Ties go to the lower priority number, then to the account used least lately.
+
+## The strategies
+
+| Strategy | Dashboard name | Optimises | Use it when | Needs |
+|---|---|---|---|---|
+| `priority` | Priority | your order | one account is the main one | priorities |
+| `round_robin` | Round robin | equal turns | the accounts are alike | nothing |
+| `weighted_round_robin` | Weighted round robin | exact proportions | you want to split 3 to 1, evenly over time | weights |
+| `random` | Random | spread by chance | you want no fixed order; weights are ignored | nothing |
+| `weighted_random` | Weighted random | proportions by chance | you want shares without turns | weights |
+| `least_used` | Least used | fewest attempts in 24 hours | you want the load level over a day | nothing |
+| `least_active` | Least active | fewest sends running now | one account is slow | nothing |
+| `most_remaining_quota` | Most remaining quota | largest free share | allowances differ | [quotas](../quotas/) on the accounts |
+| `lowest_latency` | Lowest latency | speed | time matters, such as for codes | measurements |
+| `highest_success_rate` | Highest success rate | reliability | one provider fails sometimes | measurements |
+| `cost_based` | Lowest cost | price for this message | prices differ | [prices](../accounts/#price) in one currency |
+| `free_tier_first` | Free tier first | free allowances first | you have free tiers | a free allowance per account, then prices |
+| `adaptive` | Adaptive | success, speed, load and quota together | you do not want to tune | measurements |
+
+With weighted strategies, a member with weight 0 is used only when no weighted member can send.
+
+## Details
+
+**Quota.** `most_remaining_quota` looks at the tightest limit that the provider also counts: of the account, the provider or its quota group. An account without such a limit counts as fully free. Your own project and workspace limits are the same for all accounts, so they do not count here.
+
+**Cost.** `cost_based` puts members without a price last. There are no exchange rates: when usable members are priced in different currencies, price is ignored and ties decide. A policy whose members set `cost` in different currencies is refused. `free_tier_first` first uses members whose free allowance covers the next batch, then works like `cost_based`. Set the free allowance as a [limit](../quotas/#free-allowances).
+
+**Adaptive.** The score is `health * (0.40 success + 0.20 speed + 0.20 quota + 0.20 free connections)`. Health is 1 when healthy, 0.5 when degraded, and 0 when unhealthy.
+
+## Measurements
+
+`lowest_latency`, `highest_success_rate` and `adaptive` rank by what happened recently. By default an account needs at least 20 attempts in the last 15 minutes, and its newest one must be at most 2 minutes old. Latency is the median of the accepted attempts.
+
+An account with too few, old or no attempts takes the middle value of the others, and the simulator says so. So that new accounts can be measured, 5 percent of decisions go to an unmeasured account that is not unhealthy. One-time codes, sign-in mail and password resets never do this, and they use measured accounts first.
+
+To change the sample, add `sampling` to the policy document. The dashboard edits it in **Document view** only.
+
+```json
+"sampling": { "min_attempts": 20, "window_seconds": 900, "max_age_seconds": 120 }
+```
+
+Each gateway process keeps these measurements and the 24 hour use counts in memory, up to the newest 256 attempts per account. After a restart they start at zero, and each instance has its own.
+
+## Try it
+
+Use the [simulator](../routing/#try-a-message). It shows the value that each strategy compared for every member.

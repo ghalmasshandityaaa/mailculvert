@@ -1,0 +1,256 @@
+---
+// The search of Starlight does not work under `astro dev`. This one asks the same Pagefind index itself.
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/')
+const useful = [
+  ['start/quickstart', 'Quickstart', 'Run it and send a first message to a test mailbox'],
+  ['send/smtp', 'SMTP', 'Point a program that already sends mail at the gateway'],
+  ['route/routing', 'Routing policies', 'Choose which account sends which message'],
+  ['run/production', 'Before production', 'Certificates, secrets and a server that stays up'],
+  ['errors', 'Errors', 'What each error code means and what to do'],
+]
+---
+<button type="button" class="search-open" aria-haspopup="dialog" aria-keyshortcuts="Control+K">
+  <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4.5 4.5" /></svg>
+  <span>Search</span>
+  <kbd>Ctrl K</kbd>
+</button>
+<script is:inline>
+  // At once, so that nobody sees the key of another system.
+  if (/Mac|iPhone|iPad/.test(navigator.platform)) {
+    const button = document.querySelector('.search-open')
+    button.querySelector('kbd').textContent = '⌘ K'
+    button.setAttribute('aria-keyshortcuts', 'Meta+K')
+  }
+</script>
+
+<dialog class="search" aria-label="Search the documentation">
+  <div class="search-panel" data-state="start">
+    <div class="search-field">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4.5 4.5" /></svg>
+      <input
+        type="text" role="combobox" aria-label="Search the documentation" aria-autocomplete="list" aria-expanded="true" aria-controls="search-list"
+        placeholder="Search the documentation" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="search" enterkeyhint="go" autofocus
+      />
+      <button type="button" class="search-close" aria-label="Close the search"></button>
+    </div>
+    <p class="search-status" role="status"><strong></strong> <span></span></p>
+    <div class="search-list" id="search-list" role="listbox" aria-label="Pages">
+      <div role="group" aria-labelledby="search-useful">
+        <p class="search-label" id="search-useful" role="presentation">Often needed</p>
+        {useful.map(([page, title, text], i) => (
+          <a role="option" aria-selected="false" tabindex="-1" id={`search-useful-${i}`} href={`${base}docs/${page}/`}><b>{title}</b><span>{text}</span></a>
+        ))}
+      </div>
+    </div>
+  </div>
+</dialog>
+
+<script>
+  const SHOWN = 8
+  const SECTIONS = 3
+  interface Section { title: string; url: string; excerpt: string; locations: number[] }
+  interface Result { url: string; excerpt: string; meta: { title: string }; sub_results: Section[] }
+
+  const trigger = document.querySelector<HTMLButtonElement>('.search-open')!
+  const dialog = document.querySelector<HTMLDialogElement>('.search')!
+  const panel = dialog.querySelector<HTMLElement>('.search-panel')!
+  const input = dialog.querySelector('input')!
+  const list = dialog.querySelector<HTMLElement>('.search-list')!
+  const [headline, detail] = dialog.querySelectorAll<HTMLElement>('.search-status > *')
+  const start = [...list.children]
+  const base = import.meta.env.BASE_URL.replace(/\/?$/, '/')
+
+  // Pagefind loads when somebody is about to search, not with every page.
+  let pagefind: Promise<any> | undefined
+  const load = () =>
+    (pagefind ??= import(/* @vite-ignore */ `${base}pagefind/pagefind.js`)
+      .then(async (engine) => {
+        await engine.options({ excerptLength: 22, excerptEllipsis: ' …' })
+        await engine.init()
+        return engine
+      })
+      .catch((error) => {
+        pagefind = undefined
+        throw error
+      }))
+  const prepare = () => void load().catch(() => {})
+
+  let active: HTMLElement | undefined
+  const activate = (option?: HTMLElement) => {
+    active?.setAttribute('aria-selected', 'false')
+    active = option
+    active?.setAttribute('aria-selected', 'true')
+    if (active) input.setAttribute('aria-activedescendant', active.id)
+    else input.removeAttribute('aria-activedescendant')
+  }
+  const show = (state: 'start' | 'results' | 'none' | 'failed', rows: Element[], title = '', text = '') => {
+    panel.dataset.state = state
+    headline.textContent = title
+    detail.textContent = text
+    list.replaceChildren(...rows)
+    list.scrollTop = 0
+    input.setAttribute('aria-expanded', String(rows.length > 0))
+    activate(state === 'results' ? list.querySelector<HTMLElement>('[role=option]')! : undefined)
+  }
+
+  const option = (id: string, url: string, title: string, excerpt: string) => {
+    const link = document.createElement('a')
+    const name = document.createElement('b')
+    const text = document.createElement('span')
+    Object.assign(link, { id, href: url, role: 'option', ariaSelected: 'false', tabIndex: -1 })
+    name.textContent = title
+    // Pagefind escapes the text of the page and adds only <mark>.
+    text.innerHTML = excerpt
+    link.append(name, text)
+    return link
+  }
+  const group = (page: Result, i: number) => {
+    const box = document.createElement('div')
+    box.setAttribute('role', 'group')
+    box.setAttribute('aria-label', page.meta.title)
+    // The words above the first heading belong to the page itself.
+    const isSection = ({ url }: Section) => url.includes('#') && !url.endsWith('#_top')
+    const own = page.sub_results.find((section) => !isSection(section))
+    const sections = page.sub_results.filter(isSection).sort((a, b) => b.locations.length - a.locations.length)
+    box.append(
+      option(`search-${i}`, page.url, page.meta.title, own?.excerpt ?? (sections.length ? '' : page.excerpt)),
+      ...sections.slice(0, SECTIONS).map((section, j) => option(`search-${i}-${j}`, section.url, section.title, section.excerpt)),
+    )
+    return box
+  }
+
+  // For a word that it does not know, Pagefind finds the pages with its first letter.
+  const fits = ({ excerpt }: Result, term: string) => {
+    const marks = (excerpt.match(/<mark>.*?<\/mark>/g) ?? []).join(' ').toLowerCase()
+    return (term.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).some((word) => marks.includes(word.slice(0, 3)))
+  }
+
+  const search = async () => {
+    const term = input.value.trim()
+    if (!term) return show('start', start)
+    try {
+      const found = await (await load()).debouncedSearch(term, {}, 120)
+      if (!found) return
+      const best: Result[] = await Promise.all(found.results.slice(0, SHOWN).map((result: { data: () => Promise<Result> }) => result.data()))
+      // A newer word may have come in meanwhile.
+      if (term !== input.value.trim()) return
+      const pages = best.filter((page) => fits(page, term))
+      const count = pages.length < SHOWN ? pages.length : found.results.length
+      if (!count) return show('none', [], `No page matches “${term}”`, 'Check the spelling, or try one shorter word such as quota, smtp or backup.')
+      show('results', pages.map(group), `${count} ${count === 1 ? 'page' : 'pages'}${count > SHOWN ? `, the best ${SHOWN} are shown` : ''}`)
+    } catch {
+      const text = import.meta.env.DEV
+        ? 'The index is missing. Run "pnpm index" in the folder site, then type again.'
+        : 'Check your connection, then reload the page and try again.'
+      show('failed', [], 'The search could not load', text)
+    }
+  }
+
+  const open = () => {
+    prepare()
+    dialog.showModal()
+    input.select()
+  }
+  trigger.addEventListener('pointerenter', prepare, { once: true })
+  trigger.addEventListener('focus', prepare, { once: true })
+  trigger.addEventListener('click', open)
+  addEventListener('keydown', (event) => {
+    if (event.key.toLowerCase() !== 'k' || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return
+    event.preventDefault()
+    if (dialog.open) dialog.close()
+    else open()
+  })
+
+  input.addEventListener('input', search)
+  input.addEventListener('keydown', (event) => {
+    if (event.isComposing) return
+    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key]
+    if (step) {
+      event.preventDefault()
+      const options = [...list.querySelectorAll<HTMLElement>('[role=option]')]
+      const at = active ? options.indexOf(active) : step > 0 ? -1 : 0
+      activate(options.at((at + step) % options.length))
+      active?.scrollIntoView({ block: 'nearest' })
+    } else if (event.key === 'Enter') {
+      event.preventDefault()
+      active?.click()
+    }
+  })
+  list.addEventListener('pointermove', (event) => {
+    const option = (event.target as Element).closest<HTMLElement>('[role=option]')
+    if (option && option !== active) activate(option)
+  })
+  dialog.addEventListener('click', (event) => {
+    const target = event.target as Element
+    // A result on this page only moves it, so the dialog closes itself. A click on the dialog itself is one beside the panel.
+    if (target === dialog || target.closest('a, .search-close')) dialog.close()
+  })
+</script>
+
+<style is:global>
+  .search-open {
+    display: flex; align-items: center; justify-content: center; gap: 10px; width: 40px; height: 40px; padding: 0; border: 0; border-radius: 99px;
+    background: color-mix(in srgb, var(--foreground) 6%, transparent); color: var(--muted-foreground); font-size: .875rem; cursor: pointer;
+    transition: background-color .2s, color .2s;
+  }
+  .search-open:hover { background: color-mix(in srgb, var(--foreground) 10%, transparent); color: var(--foreground); }
+  .search-open svg, .search-field svg { flex: none; width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
+  .search-open span { position: absolute; width: 1px; height: 1px; overflow: clip; clip-path: inset(50%); }
+  .search-open kbd { display: none; }
+  .search-open kbd, .search-close {
+    padding: 3px 9px; border: 0; border-radius: 99px; background: var(--background); color: var(--muted-foreground);
+    font: 500 .75rem/1.4 var(--font-sans); box-shadow: var(--hair);
+  }
+  @media (min-width: 50rem) {
+    .search-open { justify-content: flex-start; width: 100%; padding: 0 8px 0 14px; }
+    .search-open span { position: static; width: auto; height: auto; clip-path: none; }
+    .search-open kbd { display: block; margin-left: auto; }
+  }
+
+  .search {
+    width: min(40rem, 100% - 24px); max-width: none; max-height: none; margin: 12px auto auto; padding: 0; border: 0; border-radius: 24px;
+    background: var(--popover); color: var(--foreground); overflow: clip;
+    box-shadow: var(--hair), 0 2px 6px #0000000f, 0 32px 80px -16px #00000047;
+    opacity: 0; transform: translateY(-10px) scale(.98);
+    transition: opacity .2s, transform .3s cubic-bezier(.2, .8, .3, 1), overlay .2s allow-discrete, display .2s allow-discrete;
+  }
+  .search[open] { opacity: 1; transform: none; }
+  .search::backdrop { background: color-mix(in srgb, var(--background) 62%, transparent); backdrop-filter: blur(10px); opacity: 0; transition: opacity .2s, overlay .2s allow-discrete, display .2s allow-discrete; }
+  .search[open]::backdrop { opacity: 1; }
+  @starting-style {
+    .search[open] { opacity: 0; transform: translateY(-10px) scale(.98); }
+    .search[open]::backdrop { opacity: 0; }
+  }
+  body:has(.search[open]) { overflow: hidden; }
+  @media (min-width: 50rem) { .search { margin-top: 11vh; } }
+
+  .search-panel { display: flex; flex-direction: column; max-height: min(38rem, 100dvh - 24px); }
+  @media (min-width: 50rem) { .search-panel { max-height: min(38rem, 80vh); } }
+  .search-field { display: flex; align-items: center; gap: 12px; padding: 8px 16px 8px 22px; color: var(--muted-foreground); }
+  .search-field input { flex: 1; min-width: 0; height: 52px; padding: 0; border: 0; outline: 0; background: none; color: var(--foreground); font-size: 1.125rem; letter-spacing: -.012em; caret-color: var(--post-text); }
+  .search-field input::placeholder { color: var(--muted-foreground); opacity: 1; }
+  .search-close { min-height: 28px; background: color-mix(in srgb, var(--foreground) 6%, transparent); box-shadow: none; cursor: pointer; transition: background-color .2s, color .2s; }
+  .search-close::before { content: 'Close'; }
+  @media (min-width: 50rem) { .search-close::before { content: 'Esc'; } }
+  .search-close:hover { background: color-mix(in srgb, var(--foreground) 11%, transparent); color: var(--foreground); }
+
+  .search-status { padding: 2px 24px 10px; color: var(--muted-foreground); font-size: .8125rem; line-height: 1.5; }
+  .search-status strong { font-weight: 560; }
+  [data-state='start'] .search-status { padding: 0; }
+  :is([data-state='none'], [data-state='failed']) .search-status { padding: 1.5rem 2rem 3rem; text-align: center; text-wrap: balance; font-size: .9375rem; }
+  :is([data-state='none'], [data-state='failed']) .search-status strong { display: block; margin-bottom: 4px; color: var(--foreground); font-size: 1.125rem; font-weight: 620; letter-spacing: -.02em; overflow-wrap: anywhere; }
+
+  .search-list { overflow-y: auto; overscroll-behavior: contain; padding: 0 12px 12px; scroll-padding-block: 12px; scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--foreground) 18%, transparent) transparent; }
+  .search-list:empty { display: none; }
+  .search-list [role='group'] + [role='group'] { margin-top: 10px; }
+  .search-label { padding: 2px 12px 6px; color: var(--muted-foreground); font-size: .8125rem; }
+  .search-list a { display: grid; gap: 2px; padding: 9px 14px; border-radius: 12px; color: var(--muted-foreground); font-size: .875rem; line-height: 1.5; text-decoration: none; }
+  .search-list b { color: var(--foreground); font-size: .9375rem; font-weight: 600; letter-spacing: -.012em; }
+  .search-list span { overflow-wrap: anywhere; }
+  .search-list span:empty { display: none; }
+  .search-list a[aria-selected='true'] { background: color-mix(in srgb, var(--foreground) 6%, transparent); }
+  .search-list a[href*='#'] { margin-left: 14px; }
+  .search-list a[href*='#'] b { font-size: .875rem; font-weight: 560; }
+  .search-list a[href*='#'] span { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+  .search-list mark { padding: .05em .2em; border-radius: 5px; background: var(--post); color: var(--post-ink); }
+</style>

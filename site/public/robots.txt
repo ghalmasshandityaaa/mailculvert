@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://ghalmasshandityaaa.github.io/mailculvert/sitemap-index.xml

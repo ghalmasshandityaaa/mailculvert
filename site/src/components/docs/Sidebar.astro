@@ -1,0 +1,43 @@
+---
+// The sidebar of Starlight with one button for all its groups.
+import Sidebar from '@astrojs/starlight/components/Sidebar.astro'
+---
+<button type="button" class="all-groups">
+  <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m8 9 4-4 4 4" /><path d="m8 15 4 4 4-4" /></svg>
+  <span>Expand all</span>
+</button>
+<Sidebar />
+<script is:inline>
+  // Somebody who comes from elsewhere sees where the page is.
+  document.querySelector('.sidebar-content [aria-current]')?.scrollIntoView({ block: 'nearest' })
+</script>
+
+<script>
+  const button = document.querySelector<HTMLButtonElement>('.all-groups')!
+  const label = button.querySelector('span')!
+  const groups = [...document.querySelectorAll<HTMLDetailsElement>('.sidebar-content details')]
+  const show = () => {
+    const all = groups.every((group) => group.open)
+    button.toggleAttribute('data-open', all)
+    label.textContent = all ? 'Collapse all' : 'Expand all'
+  }
+  button.addEventListener('click', () => {
+    const open = !button.hasAttribute('data-open')
+    // Starlight keeps the state of a group when its summary is clicked.
+    for (const group of groups) if (group.open !== open) group.querySelector('summary')!.click()
+  })
+  for (const group of groups) group.addEventListener('toggle', show)
+  show()
+</script>
+
+<style>
+  .all-groups {
+    display: inline-flex; align-items: center; gap: 6px; align-self: flex-start; min-height: 30px; padding: 0 12px 0 8px; border: 0; border-radius: 99px;
+    background: none; color: var(--muted-foreground); font-size: .8125rem; font-weight: 520; cursor: pointer; transition: background-color .2s, color .2s;
+  }
+  .all-groups:hover { background: color-mix(in srgb, var(--foreground) 7%, transparent); color: var(--foreground); }
+  svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  path { transform-origin: 12px 7px; transition: transform .3s cubic-bezier(.2, .8, .3, 1); }
+  path + path { transform-origin: 12px 17px; }
+  [data-open] path { transform: scaleY(-1); }
+</style>

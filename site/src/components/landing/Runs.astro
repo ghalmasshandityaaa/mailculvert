@@ -1,0 +1,19 @@
+---
+const facts = [
+  ['One program', 'with the dashboard, SMTP and REST inside.'],
+  ['SQLite, PostgreSQL or MySQL', 'and a move from one to another while mail flows.'],
+  ['Encrypted message bodies', 'with the keys in a place of their own.'],
+  ['Passkeys and single sign-on', 'for people, tokens for programs.'],
+  ['An audit trail', 'that shows when somebody changed or removed an entry.'],
+  ['Backups', 'on a schedule, encrypted, and checked with one command.'],
+  ['Apache-2.0', 'for all of it.'],
+]
+---
+<section class="act runs" data-form="pipe">
+  <div class="runs-body" data-bank="right">
+    <h2 data-quiet>What you run</h2>
+    <ul data-quiet>
+      {facts.map(([what, more]) => <li><strong>{what}</strong> {more}</li>)}
+    </ul>
+  </div>
+</section>

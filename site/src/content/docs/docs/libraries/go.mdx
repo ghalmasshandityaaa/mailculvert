@@ -1,0 +1,253 @@
+---
+title: Go library
+description: Send from Go without a gateway.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+The `mailculvert` package for Go sends through your own provider accounts, inside your program. It counts what each account sends, stays below its limits and goes on with the next account when one is full or fails. It needs only the standard library.
+
+## Install
+
+Needs Go 1.26 or newer.
+
+```sh
+go get github.com/ghalmasshandityaaa/mailculvert-go
+```
+
+The repository has no release yet, so this takes the latest commit of the main branch. `go.mod` records it. The package name in your code is `mailculvert`.
+
+## First message
+
+Start a local test mailbox. It takes mail on port 1025 and shows it at `http://localhost:8025`.
+
+```sh
+docker run --rm -p 127.0.0.1:1025:1025 -p 127.0.0.1:8025:8025 axllent/mailpit:v1.35.1
+```
+
+Save this as `main.go` in your module and run it with `go run .`.
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/ghalmasshandityaaa/mailculvert-go"
+)
+
+func main() {
+	client, err := mailculvert.New(mailculvert.Options{
+		Accounts: []mailculvert.Account{
+			{Provider: "smtp", Host: "localhost", Port: 1025, Security: mailculvert.SecurityNone, From: "My App <hi@example.com>"},
+		},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	result, err := client.Send(context.Background(), mailculvert.Message{
+		To: []string{"ann@example.net"}, Subject: "Hello", Text: "Hi Ann",
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("sent through", result.Account)
+}
+```
+
+The message is in the mailbox, and the program printed the name of the account. The package also made the directory `.mailculvert` with its counts.
+
+## Sender and accounts
+
+Replace the test account with your own. The list is the order of preference.
+
+```go
+func newClient(gmailUser, gmailAppPassword, resendKey string) (*mailculvert.Client, error) {
+	return mailculvert.New(mailculvert.Options{
+		Accounts: []mailculvert.Account{
+			{Provider: "gmail", Username: gmailUser, Password: gmailAppPassword, From: "My App <me@gmail.com>"},
+			{Provider: "resend", APIKey: resendKey, From: "My App <hi@example.com>"},
+		},
+	})
+}
+```
+
+Make one `Client` and use it everywhere: it is safe for several goroutines, and there is nothing to close. The package reads no environment variables and no configuration files: you pass the values in. For the same reason `HTTP_PROXY` and `HTTPS_PROXY` have no effect. `New` refuses a missing field, or one that the provider does not have, and names it.
+
+Every account takes these fields, next to those of its provider:
+
+| Field | |
+|---|---|
+| `Provider` | Required. One of the [providers](#providers) |
+| `From` | Required. The sender that the provider has verified: `a@b.c` or `Name <a@b.c>` |
+| `Senders` | More addresses, or `@example.com`, that this account may send as |
+| `Name` | Its name in results, events and the store |
+| `Limits` | Replaces the built-in limits, such as `[]mailculvert.Limit{{Max: 100, Per: mailculvert.PerDay}}`. `nil` keeps the built-in ones. The empty list `[]mailculvert.Limit{}` means no limit |
+| `Weight` | For `StrategyRoundRobin`. 0 means 1 |
+| `BaseURL` | For providers over HTTPS: another scheme and host, for tests and regional hosts |
+
+`Per` is `PerHour`, `PerDay` or `PerMonth` (calendar, in UTC), or `Per24Hours` or `Per31Days` (rolling). `Count` is `CountRecipients` (default) or `CountMessages`.
+
+Without a `Name`, an account is called after its provider, a Gmail account `gmail:<username>`, and an SMTP account `smtp@<host>` or `smtp:<username>@<host>`. Two accounts must not have the same name. The counts are kept under the name, so an account that you rename starts at zero.
+
+An `Account` prints and logs without its secrets, but not when it sits in an unexported field of your own struct.
+
+## Message fields
+
+| Field of `Message` | |
+|---|---|
+| `To`, `Cc`, `Bcc` | Lists of `a@b.c` or `Name <a@b.c>`, 50 recipients in all. `To` is required. For a name that a user typed, use `mailculvert.FormatAddress(name, address)` |
+| `Subject` | The subject |
+| `Text`, `HTML` | One of them or both |
+| `ReplyTo` | One address |
+| `Headers` | `[]mailculvert.Header{{Name, Value}}`. Those that the package or a provider sets are refused |
+| `Attachments` | `{Filename, Content, ContentType, ContentID}`, 25 MB in all. With a `ContentID` the HTML can show the file: `<img src="cid:logo">` |
+| `From` | Only accounts that may send as this address are used |
+| `Accounts` | Use only the accounts with these names |
+| `IdempotencyKey` | Up to 256 visible ASCII characters. The same key is sent once within 24 hours |
+
+An empty field counts as not given. With an empty `IdempotencyKey` the message is not protected.
+
+`Send` returns a `*Result` with `ID`, `Account`, `Provider`, `MessageID`, `Accepted`, `Rejected`, `Attempts` and `Duplicate`. `Rejected` lists recipients that the provider refused while it took the others. `Duplicate` is true when an earlier call with the same idempotency key sent the message.
+
+## Options
+
+| Field of `Options` | Default | |
+|---|---|---|
+| `Accounts` | required | In order of preference |
+| `Strategy` | `StrategyPriority` | `StrategyPriority`: the order of the list. `StrategyRoundRobin`: the fewest messages in the last 24 hours, divided by `Weight`. `StrategyLeastUsed`: the most room below the limits |
+| `Store` | files in `.mailculvert` | See [Stores](#stores) |
+| `Timeout` | one minute | For a whole `Send`, waiting for a short rate limit included |
+| `OnEvent` | none | Called with an `Event`: `Type`, `ID`, `Account`, `Provider`, `Outcome`, `Reason`, `At`. `Type` is `sent`, `attempt_failed`, `account_blocked`, `failed` or `store_error`. It never holds recipients, content or credentials. `Send` waits for it |
+
+A deadline of `ctx` counts like `Timeout`, and the earlier one ends the call. In the last 5 seconds (or the last half, if that is less) no account gets the message any more. Give `ctx` a deadline of at least 10 seconds or none. With a very short one, an account that is only slow is blocked for all callers for a while, and a late answer gives `ErrUnknown`.
+
+## Providers
+
+The limits are those of the free plans, counted in recipients unless it says otherwise. Set `Limits` if yours differ.
+
+| `Provider` | Fields | Built-in limits |
+|---|---|---|
+| `gmail` | `Username`, `Password` (an [app password](https://support.google.com/accounts/answer/185833)) | 500 in 24 hours |
+| `resend` | `APIKey` | 100 a day, 3000 a month |
+| `brevo` | `APIKey` | 300 in 24 hours |
+| `mailjet` | `APIKey`, `SecretKey` | 200 in 24 hours, 6000 in 31 days |
+| `smtp2go` | `APIKey` | 200 in 24 hours, 1000 in 31 days |
+| `mailersend` | `APIKey` | 100 messages a day, 500 messages a month. At most 10 recipients each |
+| `postmark` | `APIKey` (the server token) | 100 in 31 days |
+| `mailgun` | `APIKey`, `Domain`, `Region` (`us`, default, or `eu`) | 100 in 24 hours |
+| `sendgrid` | `APIKey`, `Region` (`global`, default, or `eu`) | 100 in 24 hours (trial) |
+| `smtp` | `Host`, `Port`, `Username`, `Password`, `Security` | none |
+
+- For `smtp`, `Security` is `SecurityTLS` (default for port 465) or `SecuritySTARTTLS` (default otherwise, and then required). `SecurityNone` works for this machine only. `Username` and `Password` are optional, but come together.
+- `gmail` and `smtp` use SMTP, and some free hosts block it. The others use HTTPS.
+- Brevo takes only [some types of files](https://developers.brevo.com/reference/send-transac-email) and no inline ones. Such a message goes to another account.
+- Mail that you send with the same account from elsewhere is not counted.
+
+## Stores
+
+The store holds the counts, and for idempotency keys the result of each message with its recipients. All applications that use one account must share one store, or together they go over its limits.
+
+| Where you run | Store |
+|---|---|
+| One machine with a disk that stays | Nothing to do: files in `.mailculvert` below the working directory. Or `mailculvert.FileStore("/var/lib/my-app/mail")` |
+| A host or serverless platform whose disk is wiped, or several machines | `mailculvert.SQLStore(db, mailculvert.Postgres)` or `mailculvert.SQLStore(db, mailculvert.MySQL)` |
+| A program that already has a SQLite file | `mailculvert.SQLStore(db, mailculvert.SQLite)` |
+| Tests | `mailculvert.MemoryStore()`. It forgets everything on a restart |
+
+`SQLStore` takes the `*sql.DB` that you have, with any driver. This example uses `pgx`, which you add with `go get github.com/jackc/pgx/v5`.
+
+```go
+import (
+	"database/sql"
+
+	"github.com/ghalmasshandityaaa/mailculvert-go"
+	_ "github.com/jackc/pgx/v5/stdlib"
+)
+
+func newClient(databaseURL string, accounts []mailculvert.Account) (*mailculvert.Client, error) {
+	db, err := sql.Open("pgx", databaseURL)
+	if err != nil {
+		return nil, err
+	}
+	return mailculvert.New(mailculvert.Options{
+		Accounts: accounts,
+		Store:    mailculvert.SQLStore(db, mailculvert.Postgres),
+	})
+}
+```
+
+- `SQLStore` creates the table `mailculvert_state` if it is missing. `SQLStoreTable(db, dialect, "other_name")` chooses another name.
+- Behind a PostgreSQL pooler that shares connections between transactions, such as PgBouncer, add `default_query_exec_mode=exec` to the address for `pgx`.
+- `FileStore` works on local disks only, not on network disks (NFS, SMB) or synchronised folders. Give the directory to the store alone, and keep it out of what your web server publishes.
+- A store of your own has two methods, `Load` and `Save`. The interface `Store` says what they promise.
+
+## Errors and sending later
+
+The error of `Send` is a `*mailculvert.Error` with `Code`, `Message`, `Attempts` and sometimes `RetryAt`. Each code also works with `errors.Is`.
+
+| Code | Meaning | Was it sent? |
+|---|---|---|
+| `ErrInvalidConfig`, `ErrInvalidMessage` | A mistake in the call | no |
+| `ErrRejected` | Refused for good, by a provider or by every account | no |
+| `ErrQuotaExhausted` | Every usable account is at its limit. `RetryAt` says when one is free | no |
+| `ErrUnavailable` | All accounts failed, are blocked or refuse a recipient for now. `RetryAt` says when to try again | no |
+| `ErrUnknown` | The message was handed over and the answer was lost | maybe |
+| `ErrInProgress` | The same idempotency key is being sent now | by the other call |
+| `ErrIdempotencyConflict` | The same key was used for other content | no |
+| `ErrStore` | The store cannot be read or written | no |
+
+The package never sends an `ErrUnknown` message again by itself. With a `resend` account it first repeats the same request up to twice with the same Resend idempotency key.
+
+There is no queue. To send later, use the job system that you have. Give each message an idempotency key, so that a job that runs twice sends it once.
+
+```go
+func sendOrPostpone(
+	ctx context.Context,
+	client *mailculvert.Client,
+	message mailculvert.Message,
+	postpone func(mailculvert.Message, time.Time) error,
+) error {
+	_, err := client.Send(ctx, message)
+	var failure *mailculvert.Error
+	if errors.As(err, &failure) && !failure.RetryAt.IsZero() {
+		return postpone(message, failure.RetryAt)
+	}
+	// Nil, or an error to handle. After mailculvert.ErrUnknown the message may have been sent.
+	return err
+}
+```
+
+When `ctx` is done before anything was handed over, the error wraps `ctx.Err()` and nothing was sent. After the hand-over the error is `ErrUnknown`.
+
+## Check accounts and usage
+
+`Verify` signs in to each account and sends nothing. Read `Reason` even when `OK` is true: it can say, for example, that a Mailgun domain is not verified. `Usage` tells what each account has used and has left.
+
+```go
+func report(ctx context.Context, client *mailculvert.Client) error {
+	for _, check := range client.Verify(ctx) {
+		fmt.Println(check.Account, check.OK, check.Reason)
+	}
+	accounts, err := client.Usage(ctx)
+	if err != nil {
+		return err
+	}
+	for _, account := range accounts {
+		for _, limit := range account.Limits {
+			fmt.Println(account.Account, limit.Per, limit.Used, limit.Remaining, limit.ResetsAt, account.BlockedUntil)
+		}
+	}
+	return nil
+}
+```
+
+## What it does not do
+
+<Aside type="note">
+The providers were tested against local servers that answer as documented, not yet against the real services.
+</Aside>
+
+No queue and no scheduled retries, no templates, no bounces or webhooks, no OAuth (so no personal Outlook and no Microsoft 365), no connection pooling, no proxies, no dashboard. [Library or gateway](../) says what the gateway adds.

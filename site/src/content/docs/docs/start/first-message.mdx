@@ -1,0 +1,103 @@
+---
+title: First real message
+description: Add a sending account, a credential and send.
+---
+
+import { Steps, Tabs, TabItem, Aside } from '@astrojs/starlight/components'
+
+After this page your gateway has sent a message to a real mailbox through your provider, and you have seen what became of it.
+
+You need a running gateway with an administrator (see [Installation](../installation/)), and an account at a provider or your own SMTP server. The sender address must be one that the provider lets you use.
+
+<Aside type="caution">
+
+The provider adapters were tested against local stand-ins and not against the real services. Send a first message to your own mailbox, and check its timeline, before you move an application over.
+
+</Aside>
+
+## Add the sending account
+
+<Steps>
+
+1. Open **Sending accounts** and select **Add account**. A new installation shows the same form under **Continue setup**.
+
+2. Choose the **Provider**. This example uses **SMTP server**, which works with most providers and relays. [Sending accounts](../../route/accounts/) lists the fields of the others.
+
+3. Fill in the form:
+
+   | Field | Example |
+   |---|---|
+   | **Name** | `Primary relay` |
+   | **Host** | `smtp.example.net` |
+   | **Port** | `587` |
+   | **Encryption** | **STARTTLS (required)**, or **TLS from the start** for port 465 |
+   | **Username**, **Password** | from your provider |
+   | **Allowed senders** | `@example.com` |
+
+4. Select **Save account**, then **Test connection**. The test checks the destination, the encryption and the sign-in. It sends no mail.
+
+5. Select **Enable account**.
+
+</Steps>
+
+Enabling an account creates a default routing policy for each environment that has none. If you did the [quickstart](../quickstart/), **Development** and **Staging** still go to Mailpit, and **Production** goes to the new account.
+
+## Create a credential
+
+<Steps>
+
+1. In the selector at the top of the side menu, choose **Production**.
+2. Open **Credentials** and select **Create credential**.
+3. Choose **REST submission** or **SMTP submission** for **Used for**, enter a **Name**, and `@example.com` in **May send as**.
+4. Select **Create credential** and copy the secret. It is shown once.
+
+</Steps>
+
+## Send
+
+<Tabs syncKey="lang">
+<TabItem label="curl">
+
+```sh
+curl http://localhost:8080/v1/messages \
+  -H "Authorization: Bearer $MAILCULVERT_KEY" \
+  -H "Idempotency-Key: first-real-message" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "from": { "address": "shop@example.com", "name": "Example Shop" },
+    "to": [{ "address": "you@example.org" }],
+    "subject": "First real message",
+    "text": "It works."
+  }'
+```
+
+Replace `shop@example.com` with your sender and `you@example.org` with your own mailbox.
+
+</TabItem>
+<TabItem label="Python">
+
+Use the program of the [quickstart](../quickstart/#send-from-your-application) with your sender, your mailbox and the SMTP credential.
+
+</TabItem>
+</Tabs>
+
+## Check the result
+
+Open **Messages** and the message. The **Timeline** ends with one of these:
+
+| State | Meaning |
+|---|---|
+| Accepted by provider | The provider took it. This is not yet delivered |
+| Delivered, bounced, complained | The provider reported it. Needs delivery reports |
+| Deferred | It failed for now and is tried again |
+| Rejected, dead | It was refused, or the gateway gave up. The timeline says why |
+| Unknown | The connection failed after the hand-over. It waits for your decision in the queue |
+
+[States](../../states/) explains all of them.
+
+## Before your application moves over
+
+- **Delivery reports.** For providers that have them, open the account in **Sending accounts**. Under **Delivery reports**, copy the **Address** to the provider, then **Set signing secret**. The provider must be able to reach the gateway over HTTPS. A plain SMTP server has no reports.
+- **DNS.** Open **Sending domains** and select **Check DNS** for your domain. It looks up SPF, DKIM, DMARC and MX records. See [Sending domains](../../reference/deliverability/).
+- **Limits.** Enter what your plan allows as [quotas](../../route/quotas/).
+- **Production setup.** Use your own host name and a real certificate: [Production](../../run/production/).

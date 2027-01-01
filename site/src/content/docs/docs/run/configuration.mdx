@@ -1,0 +1,226 @@
+---
+title: Configuration
+description: Every startup setting, and the settings that change while the gateway runs.
+---
+
+import { Aside } from '@astrojs/starlight/components'
+
+After this page you can set any part of the gateway, and you know which value wins. There are two kinds of settings:
+
+- **Startup settings** are read when the process starts. You set them in a variable or a TOML file, and restart to change them.
+- **Dashboard settings** are stored in the database. A change needs no restart.
+
+## Precedence
+
+For startup settings, a later source wins:
+
+1. The default.
+2. The TOML file named by `--config` or `MAILCULVERT_CONFIG`. It works without one. A named file must exist.
+3. A variable: `MAILCULVERT_` and the key in capitals, such as `MAILCULVERT_DATA_DIR`.
+
+An empty variable counts as not set. Lists (`acme_names`, `trusted_proxies`) are separated by commas in a variable. An unknown key in the file, or an unknown `MAILCULVERT_` variable in the container, stops the start with `the configuration is not valid`.
+
+<Aside>
+The image sets `MAILCULVERT_HTTP_LISTEN`, `MAILCULVERT_SMTP_LISTEN` and `MAILCULVERT_SMTPS_LISTEN` to `0.0.0.0`. So in the container, these three keys in a TOML file have no effect. `compose.yaml` also sets `MAILCULVERT_PUBLIC_SMTP_PORT` and `MAILCULVERT_PUBLIC_SMTPS_PORT`; change them with `MAILCULVERT_SMTP_PORT` and `MAILCULVERT_SMTPS_PORT` in a `.env` file.
+</Aside>
+
+## Startup settings
+
+Each row is a key of the TOML file. The variable is `MAILCULVERT_` and the key in capitals.
+
+### Folders
+
+| Key | Default | Meaning |
+|---|---|---|
+| `data_dir` | `/data` | SQLite database, large bodies, metrics, logs, generated certificate. An absolute path that not every user can open |
+| `key_dir` | `/keys` | Master keys. An absolute path, not the data folder. Back it up separately |
+| `backup_dir` | `backups` in `data_dir` | Where backups are written. Absolute, not inside `key_dir`. Use another disk if you can |
+
+### Listeners
+
+| Key | Default | Meaning |
+|---|---|---|
+| `http_listen` | `127.0.0.1:8080` | Dashboard, REST, provider events and health |
+| `smtp_listen` | `127.0.0.1:2525` | SMTP with STARTTLS |
+| `smtps_listen` | `127.0.0.1:4650` | SMTP with TLS from the start |
+| `https_listen` | off | The same as `http_listen` over HTTPS, such as `0.0.0.0:8443` |
+| `https_redirect` | `false` | Sends page loads from `http_listen` to `public_url` and refuses everything else there, except health and certificate checks. Needs `https_listen` and an `https://` `public_url` |
+| `trusted_proxies` | none | Networks such as `172.30.99.0/24` whose `X-Forwarded-For` and `X-Forwarded-Proto` headers are believed |
+
+With Docker, a changed port also needs a changed port mapping.
+
+### Public address
+
+| Key | Default | Meaning |
+|---|---|---|
+| `public_url` | `http://localhost:8080` | Address of the dashboard in the browser, without a path. Passkeys and invitations belong to it |
+| `public_host` | `mailculvert.localhost`, shown as `localhost` | Full name of this gateway, also in its certificate and in SMTP greetings |
+| `public_smtp_port` | `2525` | Port that applications use for STARTTLS |
+| `public_smtps_port` | `4650` | Port that applications use for TLS from the start |
+
+### Certificate
+
+Without these keys the gateway makes a self-signed certificate. All TLS listeners use the same one.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `tls_certificate` | generated | PEM file. Read again when it changes. Needs `tls_private_key` |
+| `tls_private_key` | generated | PEM file |
+| `acme_names` | none | Names for a certificate from an authority. Port 80 of each name must lead to `http_listen`. Cannot be used with `tls_certificate` |
+| `acme_contact` | none | Email address for the authority. Required with `acme_names` |
+| `acme_accept_terms` | `false` | Must be `true` with `acme_names`: you accept the terms of the authority |
+| `acme_directory` | Let's Encrypt | `https://` address of the directory of an authority (RFC 8555) |
+| `acme_root` | none | PEM file with the root certificate of a private authority |
+| `acme_allow_internal` | `false` | Lets exactly the host and port of `acme_directory` be a private address |
+
+### Databases
+
+| Key | Default | Meaning |
+|---|---|---|
+| `database_url` | SQLite | `postgres://` or `mysql://` |
+| `database_url_file` | none | File that holds the URL. Not together with `database_url` |
+| `metrics_database_url` | a file in `data_dir` | The same for metrics. A move in the dashboard goes before it |
+| `metrics_database_url_file` | none | File that holds that URL |
+| `accept_migration` | none | Schema version that an upgrade may bring PostgreSQL or MySQL to, once you have a backup |
+
+The gateway checks the certificate of a database server, except on the same machine. For your own authority add `sslrootcert=FILE` (PostgreSQL) or `ssl-ca=FILE` (MySQL) to the URL.
+
+### Resources and logs
+
+| Key | Default | Meaning |
+|---|---|---|
+| `workers` | the dashboard setting (32) | Messages that are handled at the same time, 1 to 1024. Goes before the dashboard |
+| `disk_reserve_mb` | the dashboard setting (512) | Refuse new mail below this free space. `0` turns it off. Goes before the dashboard |
+| `log_level` | `info` | `error`, `warn`, `info`, `debug`, `trace` |
+| `log_format` | `auto` | `json`, `text`. `auto` is text on a terminal |
+
+## Example TOML file
+
+```toml title="mailculvert.toml"
+data_dir = "/data"
+key_dir = "/keys"
+backup_dir = "/backups"
+
+https_listen = "0.0.0.0:8443"
+https_redirect = true
+public_url = "https://mail.example.com"
+public_host = "mail.example.com"
+
+acme_names = ["mail.example.com"]
+acme_contact = "ops@example.com"
+acme_accept_terms = true
+# Instead of acme_*, your own files:
+# tls_certificate = "/certs/fullchain.pem"
+# tls_private_key = "/certs/privkey.pem"
+
+database_url_file = "/run/secrets/database_url"
+
+disk_reserve_mb = 1024
+workers = 32
+# Only with a reverse proxy in this network:
+# trusted_proxies = ["172.30.99.0/24"]
+log_level = "info"
+log_format = "json"
+```
+
+Mount it, and name it:
+
+```yaml title="compose.override.yaml"
+services:
+  mailculvert:
+    ports: !override
+      - "80:8080"
+      - "443:8443"
+      - "2525:2525"
+      - "4650:4650"
+    environment:
+      MAILCULVERT_CONFIG: /etc/mailculvert.toml
+      # A variable goes before the file.
+      MAILCULVERT_LOG_LEVEL: debug
+    secrets: [database_url]
+    volumes:
+      - ./mailculvert.toml:/etc/mailculvert.toml:ro
+      - /mnt/backup:/backups
+
+secrets:
+  database_url:
+    file: ./database_url
+```
+
+User 65532 must be able to read the mounted files and write to the backup folder.
+
+Check the values that are in use under **Settings** > **Start-up values**, or with `GET /api/v1/settings/startup`. Both show the source of each value: default, file or variable. Secrets show only as set.
+
+## Settings in the dashboard
+
+You find these under **Settings** > **Operation**. Press **Edit** next to a group. Before you save, the preview shows what the change deletes and ends. **Deleted data does not come back** when you go back to an older version. **Settings** > **Versions** keeps every version with its author and reason.
+
+### How long things are kept
+
+| Setting | API name | Default | Range |
+|---|---|---|---|
+| Content of messages | `retention.body_days` | 30 days | 1 to 3650 |
+| Messages and their history | `retention.history_days` | 90 days | 2 to 3650, not less than the content |
+| Refused messages of sources | `retention.quarantine_days` | 30 days | 1 to 365 |
+| Sign-ins of members | `retention.sign_in_days` | 90 days | 1 to 3650 |
+| Log files | `retention.log_days` | 14 days | 1 to 365 |
+| Audit trail | `retention.audit_days` | 730 days | 90 to 3650, or for ever (`null`) |
+
+### Delivery and incoming mail
+
+| Setting | API name | Default | Range |
+|---|---|---|---|
+| Messages handled at the same time | `delivery.workers` | 32 | 2 to 1024, per gateway |
+| Time to connect | `delivery.connect_timeout_seconds` | 15 seconds | 3 to 18 |
+| Time for one attempt | `delivery.attempt_timeout_seconds` | 60 minutes | 15 to 120 minutes |
+| Attempts for each message | `delivery.default_max_attempts` | 12 | 1 to 100 |
+| Keep trying for | `delivery.default_max_elapsed_seconds` | 4 days | 1 minute to 30 days |
+| Largest message | `delivery.max_message_bytes` | 32 MiB | 64 KiB to 100 MiB |
+| Disk space to keep free | `delivery.disk_reserve_mb` | 512 MiB | 0 (not checked) to 1,048,576 |
+| SMTP connections | `smtp.max_sessions` | 512 | 1 to 10,000 |
+| SMTP connections from one address | `smtp.max_sessions_per_address` | 64 | 1 to 10,000, not more than all |
+| Time to sign in | `smtp.sign_in_timeout_seconds` | 60 seconds | 10 to 300 |
+| Wait for the next command | `smtp.command_timeout_seconds` | 5 minutes | 30 seconds to 30 minutes |
+| Wait for more of a message | `smtp.data_timeout_seconds` | 3 minutes | 30 seconds to 30 minutes |
+| Time for a whole message | `smtp.message_timeout_seconds` | 30 minutes | 1 to 120 minutes |
+
+The attempts and the time to keep trying apply to routing policies that set none of their own. A larger message size is refused if the database cannot take it (`max_allowed_packet` for MySQL).
+
+### Dashboard sessions and time
+
+| Setting | API name | Default | Range |
+|---|---|---|---|
+| Without activity | `dashboard.session_idle_minutes` | 60 minutes | 5 to 1440, not longer than the whole session |
+| At the latest | `dashboard.session_hours` | 12 hours | 1 to 24 |
+| Time zone | `dashboard.time_zone` | `UTC` | a time zone name. Only for showing times |
+
+Other settings live with their feature: the backup schedule under **Data and recovery**, sign-in rules under **Settings** > **Sign-in**, and alert rules under **Incidents**.
+
+### When the startup value wins
+
+`workers` and `disk_reserve_mb` can be set in both places. A startup value goes before the stored one, for that gateway only. The dashboard marks it as overridden under **Operation**, and names the key.
+
+### Over the API
+
+Changing settings needs the permission `settings.manage`. A builtin role does not give it to a service account. You need a custom role for the whole installation, and the dashboard only creates roles for one workspace. So create it over the API, signed in as a super administrator. If you use a second factor, add `"code"` to the sign-in.
+
+```sh
+B=https://mail.example.com
+CSRF=$(curl -sS -c cookies.txt -H "Origin: $B" -H 'Content-Type: application/json' \
+  -d '{"email":"ann@example.com","password":"your password"}' $B/api/v1/session | jq -r .csrf_token)
+s() { curl -sS -b cookies.txt -H "Origin: $B" -H "X-CSRF-Token: $CSRF" -H 'Content-Type: application/json' "$@"; }
+s -d '{"name":"operate-settings","permissions":["settings.manage"]}' $B/api/v1/roles
+# Use the id of that role, and the id of your service account.
+s -d '{"principal_id":"sva_...","role":"rol_..."}' $B/api/v1/grants
+```
+
+Then, with the token of the service account, read the version and change what you name. `If-Match` is the version in quotes, and `reason` is kept in the audit trail.
+
+```sh
+curl -sS $B/api/v1/settings -H "Authorization: Bearer $TOKEN" | jq .version
+curl -sS -X PATCH $B/api/v1/settings -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -H 'If-Match: "0"' \
+  -d '{"changes":{"retention":{"body_days":14}},"reason":"Keep content for two weeks"}'
+```
+
+`POST /api/v1/settings/preview` takes the same `changes` and only says what they would do.

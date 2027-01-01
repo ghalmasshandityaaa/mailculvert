@@ -1,0 +1,95 @@
+---
+title: States and outcomes
+description: What each state of a message, recipient, job, attempt and account means, and what to do.
+---
+
+After this page you can read any state in the dashboard or API, and know whether you have to act.
+
+A **message** has one or more **recipients**. A **job** is the work of sending it. Each try through an account is an **attempt**.
+
+## Messages and recipients
+
+Each recipient has its own state. The message state is derived from them.
+
+| State | Dashboard | Meaning | What to do |
+|---|---|---|---|
+| `queued` | Queued | stored, waiting for its turn or its send time | nothing. A message that you paused alone also shows this |
+| `sending` | Sending | an attempt is running | nothing |
+| `deferred` | Waiting to retry | a try failed for now | watch it; see why in the timeline |
+| `provider_accepted` | Accepted by provider | the provider took it. This is not delivery | set up [delivery events](../route/accounts/#delivery-events) to learn more |
+| `delivered` | Delivered | the provider confirmed delivery | nothing |
+| `bounced` | Bounced | it came back after acceptance | fix or remove the address; a hard bounce is [suppressed](../route/suppressions/) |
+| `complained` | Marked as spam | the recipient complained | stop mailing them; they are suppressed |
+| `rejected` | Rejected | the provider, your policy or a sender rule refused it | read the reason, fix it, then replay |
+| `suppressed` | Suppressed | the address is on your list | remove it only if you are sure |
+| `unknown` | Outcome unknown | the connection failed after handover | [decide](../dashboard/queue/#unknown-outcomes) |
+| `expired` | Expired | its time ran out | replay if still useful |
+| `cancelled` | Cancelled | an operator or a capture rule stopped it | nothing |
+| `dead` | Dead letter | given up after the last attempt, or the stored content is damaged | fix the cause, then [replay](../dashboard/queue/#dead-letters) |
+
+A message has two states of its own:
+
+| State | Dashboard | Meaning | What to do |
+|---|---|---|---|
+| `partial` | Partly accepted | some recipients were accepted and others failed | open it and look at each recipient |
+| `failed` | Failed | every recipient failed, for different reasons | the same |
+
+While work is unfinished, the message shows the most urgent of `unknown`, `sending`, `deferred` and `queued`.
+
+## Jobs
+
+The [queue](../dashboard/queue/) shows these.
+
+| State | Meaning | What to do |
+|---|---|---|
+| `scheduled` | waits for a requested send time | nothing |
+| `queued` | ready to be taken | nothing, unless the queue grows |
+| `leased` | a worker has it (Being sent) | nothing |
+| `deferred` | waits to try again | check the account or quota if it lasts |
+| `held` | unknown outcome or damaged content | decide, or check the gateway log |
+| `paused` | stopped by an operator | resume it or cancel it |
+| `done` | every recipient has a result | nothing |
+| `dead` | given up | replay after you fix the cause |
+| `cancelled` | cancelled | nothing |
+| `expired` | ran out of time | replay if still useful |
+
+## Attempt outcomes
+
+A running attempt has no outcome yet.
+
+| Outcome | Dashboard | Meaning | Falls back | What to do |
+|---|---|---|---|---|
+| `accepted` | Accepted | taken by the provider | no | nothing |
+| `partial` | Partly accepted | accepted for some recipients | per recipient | check the refused ones |
+| `pre_submission_failure` | Not handed over | nothing was sent | yes | check network and TLS |
+| `transient_rejection` | Temporary rejection | refused for now | yes | nothing, unless it lasts |
+| `throttled` | Throttled | too much too fast | yes | lower connections or add a [quota](../route/quotas/) |
+| `quota_exhausted` | Quota exhausted | the provider's limit is used up | yes | wait or add an account |
+| `auth_failure` | Sign-in failed | the credentials were refused | yes | fix the secret of the account |
+| `permanent_rejection` | Rejected | refused for good | no | fix the address or content |
+| `policy_denied` | Refused by policy | refused for policy reasons | no | check the sender and content |
+| `unknown` | Outcome unknown | the provider may have it | no | [decide](../dashboard/queue/#unknown-outcomes) |
+
+"Falls back" means that the next account on the [route](../route/routing/#fallback-and-outcomes) may be used.
+
+## Accounts
+
+| State | Meaning | What to do |
+|---|---|---|
+| `draft` | not tested | test it |
+| `tested` | tested, not enabled | enable it |
+| `enabled` | gets mail | nothing |
+| `draining` | no new mail; running attempts finish | disable it when done |
+| `disabled` | gets no mail | test and enable to use it again |
+
+The health of an account follows its circuit breaker. The gateway opens it after 5 failures within 60 seconds, keeps the account out for 30 seconds, then lets one message try it.
+
+| Breaker | Health | Meaning | What to do |
+|---|---|---|---|
+| `closed` | `healthy` | it takes mail | nothing |
+| `half_open` | `degraded` | the pause is over, and one message tries it | wait for the result |
+| `open` | `unhealthy` | too many failures, it rests | read the latest errors, test the connection |
+
+Sign-in failures, lost connections and unknown outcomes count against an account. A bad address does not.
+
+A draft account shows **Not tested** instead of a health.

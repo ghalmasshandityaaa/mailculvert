@@ -1,0 +1,153 @@
+---
+title: Libraries without a gateway
+description: Send from inside your application through your own provider accounts, and when to run the gateway instead.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+Mailculvert also comes as a library for Node.js, NestJS, Python, Go and Rust. A library runs inside your application and sends through your own provider accounts, without a server and without a queue.
+
+No library is published to a package registry yet. Each page shows how to install it from its repository.
+
+## Library or gateway
+
+| You need | Use |
+|---|---|
+| To send from one application, with no extra service to run | a library |
+| Several free plans used one after the other, with their limits already set up | a library |
+| To know in the same call whether a provider took the message | a library |
+| Accepted mail to survive a crash, a restart or a provider that is down | the gateway |
+| Retries and scheduled sending without a job system of your own | the gateway |
+| To send from another language, or from software that you can only point at SMTP | the gateway |
+| Applications in different languages that share the same accounts | the gateway |
+| A dashboard, members and the history of each message | the gateway |
+| Reports of delivery, bounces and complaints | the gateway |
+| Amazon SES, Microsoft 365, or Gmail with OAuth | the gateway |
+
+## Compared
+
+| | Library | Gateway |
+|---|---|---|
+| Runs | in the process of your application | as a server of its own |
+| Sends from | Node.js, NestJS, Python, Go, Rust | any language, over SMTP, REST, brokers and databases |
+| Before your call returns | it hands the message to a provider | it stores the message, then answers |
+| When your application stops during a send | nobody sends the message later | the accepted message is still there |
+| Provider accounts | 10 kinds | 12 kinds, and Mailpit for tests |
+| Choice of the account | 3 strategies | 13 strategies, set per pool |
+| Limits | those of the free plans are built in, and you can replace them | you set them as quotas |
+| Counts are shared through | a store: files, SQLite, PostgreSQL, MySQL | the database of the gateway |
+| Retries | no scheduled retries | retries by itself |
+| An unclear result | reported to you, not sent again | the message is held until you decide |
+| Idempotency key | yes, kept for 24 hours | yes |
+| Message classes and scheduled sending | no | yes |
+| Record of each message | the result and the events that your code receives | a timeline |
+| Delivery reports and bounces | no | yes, from providers that send them |
+| Sign-in with OAuth | no: Gmail takes an app password, Microsoft 365 is not supported | yes, for Gmail and Microsoft 365 |
+| Dashboard and members | no | yes |
+| Templates | no | no |
+
+The kinds of account of a library are `gmail`, `resend`, `brevo`, `mailjet`, `smtp2go`, `mailersend`, `postmark`, `mailgun`, `sendgrid` and `smtp`.
+
+## When a library is the right choice
+
+A library fits when your application can cope with a failed send by itself. It already has a job system, or the user can press the button again. You want to add no server, and you send modest amounts through the accounts that you have.
+
+All applications that use one account must share one store. The libraries of different languages are not tested against one shared store, so use one library for each account.
+
+## When the gateway is the right choice
+
+Run the [gateway](../start/quickstart/) when mail must not depend on your application staying up, or when several applications send. It takes the message first and sends it on its own schedule. It also shows you afterwards what happened to each message and why.
+
+## Move from a library to the gateway
+
+The gateway is a different product with a different API. Your application stops choosing accounts and sends to one server.
+
+<Steps>
+
+1. [Install the gateway](../start/quickstart/).
+
+2. Add your provider accounts in the gateway, and set their limits as [quotas](../route/quotas/). The gateway does not take the built-in limits of a library.
+
+3. Change your code to send over the [REST API](../send/rest/) or [SMTP](../send/smtp/). The message object of the library does not carry over.
+
+4. Remove the library and its account settings from the application.
+
+</Steps>
+
+The counts do not move. The gateway starts at zero, although your accounts have already sent messages today or this month. Until the windows of your providers have passed, set lower quotas, or you can go over a limit.
+
+<Aside type="caution">
+A library and a gateway that use the same provider account do not see each other's counts. Together they can go over its limit. Give each account to one of them.
+</Aside>
+
+## What all libraries share
+
+### Accounts in order
+
+You give a list of accounts. A message goes to one of them, chosen by the strategy:
+
+| Strategy | Which account is tried first |
+|---|---|
+| priority (default) | the first in your list |
+| round robin | the one with the fewest messages in the last 24 hours, divided by its weight |
+| least used | the one with the most room below its limits |
+
+Each account has a sender address, `from`, that the provider has verified. A message normally takes the sender of the account that sends it.
+
+### When an account is full or fails
+
+| What happens | What the library does |
+|---|---|
+| The account is at its limit | skips it until there is room |
+| The provider says that the allowance is used up | lets the account rest as long as the provider says, else for 1 hour |
+| The provider says that you are too fast | lets it rest as long as the provider says, else 1 second, doubling up to 1 minute |
+| The credentials are refused | lets it rest for 10 minutes |
+| It cannot be reached or has a problem | lets it rest 5 seconds, doubling up to 5 minutes |
+| An SMTP server refuses a recipient for now | tries the next account, and leaves this one out of this call for 5 minutes |
+| The account cannot take this message, for example a file type | tries the next account |
+| The message or every recipient is wrong for good | stops with the error `rejected` |
+| The answer is lost after the message was handed over | stops with the error `unknown`, and counts the message as sent |
+
+A rest is written to the store, so all your processes respect it. When no account can send now but one can soon, the call waits, within its time limit of 60 seconds by default.
+
+### Errors say whether it was sent
+
+| Error code | Was it sent? |
+|---|---|
+| `invalid_config`, `invalid_message`, `rejected` | no |
+| `quota_exhausted`, `unavailable` | no, and the error says when to try again |
+| `store`, `idempotency_conflict` | no |
+| `in_progress` | another call with the same idempotency key is sending it now |
+| `unknown` | maybe |
+
+The library never sends an `unknown` message again by itself. There is one safe case before that error: with a `resend` account, it repeats the same request up to twice with the same Resend idempotency key, so Resend takes it once at most.
+
+### Stores
+
+A store holds the counts of each account. With idempotency keys it also holds a hash of each key and the result of its message, with the addresses of the recipients, for 24 hours.
+
+| Where you run | Store |
+|---|---|
+| One machine with a disk that stays | files, the default, in `.mailculvert` below the working directory. SQLite works too |
+| A host or a serverless platform whose disk is wiped, or several machines | PostgreSQL or MySQL |
+| Tests | memory, which forgets everything on a restart |
+
+Each language builds these stores in its own way. All of them also take a store of your own. When a store cannot be read or written, nothing is sent.
+
+### The same behaviour in each language
+
+The Node.js, Python, Go and Rust libraries run the same test cases, kept as identical files in their repositories. They cover addresses, messages, limits, strategies, requests and the answers of providers. The NestJS module is built on the Node.js library.
+
+<Aside type="note">
+The providers were tested against local servers that answer as documented, not yet against the real services. Send a test message through each of your accounts before you rely on it.
+</Aside>
+
+## The libraries
+
+| Language | Needs | Repository | Page |
+|---|---|---|---|
+| Node.js | Node.js 22.13 or newer | [mailculvert-node](https://github.com/ghalmasshandityaaa/mailculvert-node) | [Node](node/) |
+| NestJS | NestJS 11 or 12, Node.js 22.13 or newer | [mailculvert-nestjs](https://github.com/ghalmasshandityaaa/mailculvert-nestjs) | [NestJS library](nestjs/) |
+| Python | Python 3.11 or newer | [mailculvert-python](https://github.com/ghalmasshandityaaa/mailculvert-python) | [Python library](python/) |
+| Go | Go 1.26 or newer | [mailculvert-go](https://github.com/ghalmasshandityaaa/mailculvert-go) | [Go library](go/) |
+| Rust | Rust 1.85 or newer | [mailculvert-rust](https://github.com/ghalmasshandityaaa/mailculvert-rust) | [Rust library](rust/) |

@@ -1,0 +1,72 @@
+---
+title: The dashboard
+description: Find your way through the menu, the scope selector and the overview.
+---
+
+After this page you know where each task lives in the web dashboard, which permission it needs, and how to move around quickly.
+
+Open your gateway in a browser, for example `http://localhost:8080`, and sign in. If sending is not set up yet, a bar at the top offers **Continue setup**.
+
+## Menu
+
+You only see the pages for which you have the permission. The server checks it too.
+
+| Group | Entry | What it is for | Permission | More |
+|---|---|---|---|---|
+| Mail | **Overview** | what needs attention | `message.read` | [What the overview shows](#overview) |
+| Mail | **Messages** | find a message and see its path | `message.read` | [Messages](messages/) |
+| Mail | **Queue** | waiting, unclear and failed mail | `message.read` | [Queue](queue/) |
+| Mail | **Analytics** | numbers over time and cost | `metrics.read` | [Analytics](analytics/) |
+| Receiving | **Email sources** | read mail from queues, webhooks and tables | `provider.read` | [Sources](../send/sources/) |
+| Receiving | **Credentials** | API keys and SMTP users | `credential.manage` | [First message](../start/first-message/) |
+| Receiving | **Developer tools** | examples, outcome targets, a test form | `message.read` | [Messages](messages/#developer-tools) |
+| Sending | **Sending accounts** | your providers | `provider.read` | [Sending accounts](../route/accounts/) |
+| Sending | **Routing** | which account gets which mail | `route.read` | [Routing](../route/routing/) |
+| Sending | **Quotas** | limits and budgets | `quota.read` | [Quotas](../route/quotas/), [budgets](../route/budgets/) |
+| Sending | **Sending domains** | check SPF, DKIM, DMARC and MX | `provider.read` | [Deliverability](../reference/deliverability/) |
+| Sending | **Suppressions** | addresses that get no mail | `message.read` | [Suppressions](../route/suppressions/) |
+| Operating | **Incidents** | alerts and their notices | `message.read` | [Incidents](incidents/) |
+| Operating | **Audit trail** | who changed what | `audit.read` | [Audit trail](audit-and-log/) |
+| Operating | **Gateway log** | latest events of the process | `settings.manage` | [Gateway log](audit-and-log/#gateway-log) |
+| Operating | **Members** | people, roles and service accounts | `member.manage` | [Identity](../reference/identity/) |
+| Operating | **Personal data** | find, export and erase data of a person | `personal_data.manage` | [Privacy](../reference/privacy/) |
+| Operating | **Workspaces** | workspaces and projects | `project.manage` | [Workspaces](workspaces/) |
+| Operating | **Data and recovery** | backups, database and keys | `backup.manage` | [Backup](../reference/backup/), [storage](../reference/storage/) |
+| Operating | **Settings** | settings of the installation | `settings.manage` | [Configuration](../run/configuration/) |
+
+Buttons that change something need more, such as `queue.control` or `route.manage`. The pages say which.
+
+## Roles
+
+| Role | Can |
+|---|---|
+| Viewer | see messages with masked addresses, accounts, routing, quotas and numbers |
+| Operator | also control the queue, replay, decide unclear results and acknowledge incidents |
+| Developer | also submit and test mail, and manage credentials |
+| Admin | manage everything except the installation itself |
+| Super admin | manage everything, including storage, backups and keys |
+
+Only a Super admin, or a custom role, has `message.read_sensitive`, which shows content. See [identity](../reference/identity/).
+
+## Scope selector
+
+At the top, choose a **project** and an **environment** (development, staging or production). Most pages show only that scope. With several workspaces, projects are grouped by workspace. Changing the scope opens the message list, because filters and open records belong to the old scope. Environments that a project no longer uses are marked **not in use**, and their history stays readable.
+
+## Overview
+
+Choose a period at the top right. The page shows:
+
+- **Messages accepted in this period**, by their state now, next to the period before. Accepted by provider is not delivery.
+- **Open incidents**.
+- **Accounts that cannot send**, with the reason.
+- **Attempts that did not work**, with a link to the messages.
+- **Waiting mail** by class.
+- **Quotas nearly used up**.
+
+If nothing needs attention, it says so. The page refreshes every 30 seconds.
+
+## Command menu, keys and themes
+
+Press **Ctrl K** (or **Cmd K**), or select **Search** at the top, to jump to a page or change the theme. Press **/** to focus the search field of the current page. The sun and moon button switches between light and dark. The command menu also offers **Match system**.
+
+The menu at your name opens **Your account** (password, second factor, sessions) and **Sign out**. The dashboard updates by itself. If the connection drops, a bar says that what you see may be out of date.

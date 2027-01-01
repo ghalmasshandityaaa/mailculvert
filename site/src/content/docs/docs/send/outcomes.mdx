@@ -1,0 +1,279 @@
+---
+title: Reports to your application
+description: Learn what became of a message.
+---
+
+import { Tabs, TabItem, Steps } from '@astrojs/starlight/components'
+
+After this page your application is told when a message fails, bounces or is marked as spam, and a person can get the same as email. You do not have to ask for each message.
+
+Each project environment can have one webhook and one mail report. There is none at first.
+
+## Events
+
+| Event | Dashboard label | It means |
+|---|---|---|
+| `failed` | Failed | The gateway has given up, or did not send it |
+| `bounced` | Bounced | The provider reported later that it could not be delivered |
+| `complained` | Marked as spam | The recipient complained at their provider |
+| `provider_accepted` | Accepted by the provider | Not the same as delivered |
+| `delivered` | Delivered | The provider reported that the recipient's mail server took it |
+
+`delivered`, `bounced` and `complained` are known only for accounts whose [delivery reports](../../route/accounts/) are set up.
+
+## Set up a webhook
+
+In the dashboard, choose the project and environment, open **Developer tools**, and under **Outcomes** select **Set up webhook**. Enter the **URL**, choose the events, and save. Copy the signing secret: it is shown once. **Test** calls your application once with `"type": "test"` and no events.
+
+Over the API, with a [service account token](../../reference/identity/):
+
+```sh
+curl http://localhost:8080/api/v1/outcome-targets \
+  -H "Authorization: Bearer $MAILCULVERT_SERVICE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "project_id": "prj_...",
+    "environment": "production",
+    "destination": { "kind": "webhook", "url": "https://app.example.com/mail-outcomes",
+                     "allow_internal_destination": false },
+    "events": ["failed", "bounced", "complained"],
+    "enabled": true,
+    "shows_addresses": false
+  }'
+```
+
+The answer holds `target` and `secret`. `POST /api/v1/outcome-targets/{id}/test` sends the test call.
+
+The URL is HTTPS. An address in your own network needs **Allow a private network address** (`allow_internal_destination`), which only an instance administrator can set. Only then may the URL begin with `http`.
+
+## The call
+
+The gateway sends a `POST` with up to 100 events:
+
+```json
+{
+  "version": 1,
+  "type": "outcomes",
+  "project_id": "prj_...",
+  "environment": "production",
+  "events": [
+    {
+      "id": "obx_...",
+      "event": "failed",
+      "state": "rejected",
+      "reason": null,
+      "at": "2026-01-31T12:00:00.000000Z",
+      "message_id": "msg_...",
+      "replay_of": null,
+      "external_message_id": "<one@example.com>",
+      "class": "transactional",
+      "recipient_id": "rcp_...",
+      "recipient": "a***@example.net",
+      "smtp_code": 550,
+      "enhanced_code": "5.1.1"
+    }
+  ]
+}
+```
+
+It never holds a subject, a body or text of a provider. Recipient addresses are masked unless somebody who may see them turns on **Show complete addresses of recipients**.
+
+## Check the signature
+
+Anybody can call your URL, so check each call. It is signed as in [Standard Webhooks](https://www.standardwebhooks.com/): the headers `webhook-id`, `webhook-timestamp` (Unix seconds) and `webhook-signature`. The signature is `v1,` and the Base64 of HMAC-SHA256 over `<id>.<timestamp>.<body>`, with the bytes of the body as received. Each receiver below listens on port 3000 and reads the secret from `MAILCULVERT_WEBHOOK_SECRET`.
+
+<Tabs syncKey="lang">
+<TabItem label="Node.js">
+
+```js title="receiver.mjs"
+import { createHmac, timingSafeEqual } from 'node:crypto'
+import { createServer } from 'node:http'
+
+// The signing secret is whsec_ and the key in Base64.
+const key = Buffer.from(process.env.MAILCULVERT_WEBHOOK_SECRET.replace('whsec_', ''), 'base64')
+const seen = new Set() // In production, keep the ids in your database.
+
+function isGenuine(headers, body) {
+  const { 'webhook-id': id, 'webhook-timestamp': time, 'webhook-signature': signatures } = headers
+  if (!id || !time || !signatures) return false
+  // An older call may be a copy that somebody sends again.
+  if (!(Math.abs(Date.now() / 1000 - Number(time)) <= 300)) return false
+  const expected = createHmac('sha256', key).update(`${id}.${time}.`).update(body).digest()
+  return signatures.split(' ').some((signature) => {
+    const [version, value = ''] = signature.split(',')
+    const given = Buffer.from(value, 'base64')
+    return version === 'v1' && given.length === expected.length && timingSafeEqual(given, expected)
+  })
+}
+
+createServer(async (request, response) => {
+  const chunks = []
+  for await (const chunk of request) chunks.push(chunk)
+  const body = Buffer.concat(chunks)
+  if (!isGenuine(request.headers, body)) return response.writeHead(401).end()
+  for (const event of JSON.parse(body).events) {
+    if (seen.has(event.id)) continue
+    console.log(event.id, event.event, event.message_id, event.recipient)
+    seen.add(event.id)
+  }
+  // Any 2xx confirms all events of this call.
+  response.writeHead(204).end()
+}).listen(3000)
+```
+
+</TabItem>
+<TabItem label="Python">
+
+```python title="receiver.py"
+import base64, hashlib, hmac, json, os, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+# The signing secret is whsec_ and the key in Base64.
+KEY = base64.b64decode(os.environ["MAILCULVERT_WEBHOOK_SECRET"].removeprefix("whsec_"))
+seen = set()  # In production, keep the ids in your database.
+
+
+def is_genuine(headers, body):
+    call_id = headers.get("webhook-id")
+    sent_at = headers.get("webhook-timestamp")
+    signatures = headers.get("webhook-signature")
+    if not (call_id and sent_at and signatures) or not sent_at.isdigit():
+        return False
+    # An older call may be a copy that somebody sends again.
+    if abs(time.time() - int(sent_at)) > 300:
+        return False
+    signed = f"{call_id}.{sent_at}.".encode() + body
+    expected = base64.b64encode(hmac.new(KEY, signed, hashlib.sha256).digest()).decode()
+    return any(
+        hmac.compare_digest(signature, f"v1,{expected}")
+        for signature in signatures.split()
+    )
+
+
+class Receiver(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("content-length", 0)))
+        if not is_genuine(self.headers, body):
+            self.send_response(401)
+            self.end_headers()
+            return
+        for event in json.loads(body)["events"]:
+            if event["id"] in seen:
+                continue
+            print(event["id"], event["event"], event["message_id"], event["recipient"], flush=True)
+            seen.add(event["id"])
+        # Any 2xx confirms all events of this call.
+        self.send_response(204)
+        self.end_headers()
+
+
+HTTPServer(("", 3000), Receiver).serve_forever()
+```
+
+</TabItem>
+<TabItem label="Go (1.22 or later)">
+
+```go title="main.go"
+package main
+
+import (
+    "crypto/hmac"
+    "crypto/sha256"
+    "encoding/base64"
+    "encoding/json"
+    "io"
+    "log"
+    "net/http"
+    "os"
+    "strconv"
+    "strings"
+    "sync"
+    "time"
+)
+
+func isGenuine(key []byte, header http.Header, body []byte) bool {
+    id, sentAt := header.Get("webhook-id"), header.Get("webhook-timestamp")
+    seconds, err := strconv.ParseInt(sentAt, 10, 64)
+    // An older call may be a copy that somebody sends again.
+    if id == "" || err != nil || time.Since(time.Unix(seconds, 0)).Abs() > 5*time.Minute {
+        return false
+    }
+    mac := hmac.New(sha256.New, key)
+    mac.Write([]byte(id + "." + sentAt + "."))
+    mac.Write(body)
+    expected := []byte("v1," + base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+    for _, signature := range strings.Fields(header.Get("webhook-signature")) {
+        if hmac.Equal([]byte(signature), expected) {
+            return true
+        }
+    }
+    return false
+}
+
+func main() {
+    // The signing secret is whsec_ and the key in Base64.
+    secret := strings.TrimPrefix(os.Getenv("MAILCULVERT_WEBHOOK_SECRET"), "whsec_")
+    key, err := base64.StdEncoding.DecodeString(secret)
+    if err != nil || len(key) == 0 {
+        log.Fatal("set MAILCULVERT_WEBHOOK_SECRET")
+    }
+    var seen sync.Map // In production, keep the ids in your database.
+
+    http.HandleFunc("POST /mail-outcomes", func(w http.ResponseWriter, r *http.Request) {
+        body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+        if err != nil || !isGenuine(key, r.Header, body) {
+            w.WriteHeader(http.StatusUnauthorized)
+            return
+        }
+        var call struct {
+            Events []struct {
+                ID        string `json:"id"`
+                Event     string `json:"event"`
+                MessageID string `json:"message_id"`
+                Recipient string `json:"recipient"`
+            } `json:"events"`
+        }
+        if err := json.Unmarshal(body, &call); err != nil {
+            w.WriteHeader(http.StatusBadRequest)
+            return
+        }
+        for _, event := range call.Events {
+            if _, done := seen.Load(event.ID); !done {
+                log.Println(event.ID, event.Event, event.MessageID, event.Recipient)
+                seen.Store(event.ID, true)
+            }
+        }
+        // Any 2xx confirms all events of this call.
+        w.WriteHeader(http.StatusNoContent)
+    })
+    log.Fatal(http.ListenAndServe(":3000", nil))
+}
+```
+
+</TabItem>
+</Tabs>
+
+## Repeats and order
+
+- Any `2xx` answer confirms all events of the call.
+- Otherwise the call is repeated after 30 seconds, then after twice as long each time, up to one hour. A `Retry-After` of your application is kept, but at most for one hour.
+- Events that could not be delivered within a day are dropped. The dashboard counts them as **Lost**.
+- An event can come more than once, also together with other events. Its `id` stays the same, so keep the ids that you have handled.
+- Events of different messages can come in any order.
+- A webhook that is switched off forgets what waits.
+
+## Mail to a project
+
+The mail report sends one address a list of what failed. It needs no code in your application.
+
+<Steps>
+
+1. Under **Developer tools**, **Outcomes**, select **Set up mail report**. Enter **From**, an address that an account of this project may send as, and **To**. Save.
+2. Select **Send code**. The code goes to the **To** address and works for 30 minutes.
+3. Select **Enter code** and enter it. Nothing is reported before this.
+
+</Steps>
+
+Over the API, create the target with `"destination": { "kind": "mail", "from": "alerts@example.com", "to": "team@example.com" }`, then `POST /api/v1/outcome-targets/{id}/code` and `POST /api/v1/outcome-targets/{id}/confirm` with `{ "code": "..." }`.
+
+A mail report takes `failed`, `bounced` and `complained` only. It waits a minute for more, lists at most 50 lines and gives the rest as numbers. The next one comes 15 minutes later at the earliest. It is sent as class `notification` through the accounts and quotas of the project. When no account can send, only a webhook can tell you.

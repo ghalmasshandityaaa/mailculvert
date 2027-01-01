@@ -1,0 +1,14 @@
+---
+// The content of Starlight, with tables that can be scrolled with the keyboard where they are too wide.
+import MarkdownContent from '@astrojs/starlight/components/MarkdownContent.astro'
+---
+<MarkdownContent><slot /></MarkdownContent>
+
+<script>
+  const watch = new ResizeObserver((entries) => {
+    for (const { target } of entries)
+      if (target.scrollWidth > target.clientWidth) target.setAttribute('tabindex', '0')
+      else target.removeAttribute('tabindex')
+  })
+  for (const table of document.querySelectorAll('.sl-markdown-content table')) watch.observe(table)
+</script>

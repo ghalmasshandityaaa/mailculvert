@@ -1,0 +1,23 @@
+---
+import Copy from './Copy.astro'
+
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/')
+const command = 'git clone https://github.com/ghalmasshandityaaa/mailculvert && cd mailculvert\ndocker compose up -d'
+---
+<section class="act install" data-form="mark">
+  <div class="mark" data-mark>
+    <svg aria-hidden="true" viewBox="0 0 34 28" fill="currentColor">
+      <path d="M1 4h32l-4 5H11zM5 11h12l5 4 5-4h5L22 22z" fill="var(--post)"></path>
+      <path d="M14 19H4l-3 5h17zM22 24l10-10v10z"></path>
+    </svg>
+  </div>
+  <h2 class="mask" data-quiet>Start it on your own machine</h2>
+  <p class="lead" data-quiet>You need Docker with Compose. The first start builds the image.</p>
+  <div class="command" data-quiet>
+    <pre tabindex="0" role="region" aria-label="Commands to install"><code>{command}</code></pre>
+    <Copy />
+  </div>
+  <p class="unseen" role="status" id="copied"></p>
+  <p class="next" data-quiet>Then <a href="http://localhost:8080">open the dashboard</a> at http://localhost:8080. It asks for a code, which this command prints: <code>docker compose exec mailculvert mailculvert setup-code</code></p>
+  <p class="actions" data-quiet><a class="button" href={`${base}docs/start/quickstart/`}>Read the quickstart</a></p>
+</section>

@@ -1,0 +1,64 @@
+---
+title: How it works
+description: What happens to a message between your application and the inbox.
+---
+
+After this page you know when a message is safe, how the gateway chooses an account, and what happens when something fails in the middle.
+
+## The way of a message
+
+```text
+application
+    |  SMTP, REST or a source
+    v
+1. accept    check, encrypt, store         -> "250" or "202" goes back only now
+2. route     rules -> pool -> one account
+3. quota     reserve on every limit
+4. attempt   prepared -> committing -> finished
+5. result    per recipient, then done, retry or hold
+    |
+    v
+provider  ->  recipient's mail server  ->  inbox
+                 (reports come back from the provider)
+```
+
+| Step | What the gateway does |
+|---|---|
+| Accept | Checks size, sender, recipients, class, suppressions and disk space. Writes the message, its recipients, the job and the first timeline entry in one transaction. Answers after the commit |
+| Route | Takes the current version of the routing policy. Leaves out each account that cannot carry this message, with a reason. A strategy picks one of the rest |
+| Quota | Reserves what this attempt needs, in messages, recipients or bytes, on every limit that counts this message. If a limit is full, the account is left out and the choice is made again |
+| Attempt | Sends through one account. It records on disk when the hand-over starts |
+| Result | Records the answer for each recipient, settles the quota and sets the next step |
+
+An application gets its answer at step 1. It does not wait for the provider, unless its credential uses [synchronous delivery](../../send/smtp/#durable-and-synchronous-delivery).
+
+## When it fails
+
+A temporary failure is tried again, on the same account or on another one that the policy allows. A policy without its own limits gives up after 12 attempts or four days, and no message is tried after it expires. The waits grow with each attempt, with randomness, up to 15 minutes. A wait that the provider asks for is kept.
+
+Another account takes over only when the first one surely did not take the message: the connection failed before the hand-over, or the provider answered with a temporary error, a throttle, a full quota or a failed sign-in. A permanent refusal, a suppression or an unclear result is never sent through another account.
+
+## A crash at each moment
+
+| The process stops | State on restart | What you must do |
+|---|---|---|
+| Before the message is committed | Nothing was accepted, and the application got no success | Send it again |
+| After the commit, before the answer arrives | The message is stored and will be sent. The application does not know | Repeat with the same [idempotency key](../../send/idempotency/) |
+| Stored, not yet tried | Waits in the queue | Nothing |
+| Attempt prepared, nothing handed over | Tried again at once. The quota is given back | Nothing |
+| Hand-over started (committing) | **Unknown**. The message is held, and the quota stays used | Decide in the queue |
+| Result recorded | Nothing changes | Nothing |
+
+The gateway writes `committing` to disk immediately before the final dot of an SMTP transfer, or before the first byte of an HTTP send request. Before that moment the provider cannot have the message. After it, the provider may have it.
+
+## Accepted is not delivered
+
+`provider_accepted` means that the provider or the next SMTP server took the message. It can still bounce later. The state becomes `delivered`, `bounced` or `complained` only when the provider reports it, and only for accounts whose delivery reports you set up. A hard bounce or a complaint also [suppresses](../../route/suppressions/) the address for that project.
+
+## Unclear results are held
+
+When the connection breaks after the hand-over, sending again could give the recipient the same email twice. The gateway holds the message. It goes on only when a report from the provider answers the question, or when you decide in the dashboard: mark it as accepted, or send it again and accept the risk of a duplicate. See [Queue](../../dashboard/queue/).
+
+One exception exists: a provider that documents its own idempotency keys can be asked again with the same key, inside the time that it documents.
+
+The details, with the storage protocol and the leases, are in [Architecture](../../reference/architecture/).

@@ -1,0 +1,77 @@
+---
+title: Workspaces and projects
+description: Keep the mail of customers, teams and applications apart.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components'
+
+After this page you can set up separate places for customers and applications, and close them without losing their history.
+
+| Part | What it is |
+|---|---|
+| **Workspace** | a customer, team or company whose mail is kept apart |
+| **Project** | usually one application, with its own credentials, messages and quotas |
+| **Environment** | `development`, `staging` or `production` inside a project |
+
+A new installation has one workspace and one project. Open **Operating > Workspaces**. It needs `project.manage`; creating and archiving workspaces need `settings.manage` for the whole installation.
+
+## Create a workspace and a project
+
+<Steps>
+
+1. Select **Create workspace** and give it a name.
+2. In the workspace, select **Add project**.
+3. Enter a name and tick the **Environments in use**. Mail is accepted only in these.
+4. Give the workspace a sending account: [share an account](../../route/accounts/#share-with-workspaces) with it and give it a sender.
+5. Create a [credential](../../start/first-message/) for the application.
+
+</Steps>
+
+Select a project name to see its messages. **Edit** changes its name and environments. You can remove an environment only when it has no working credential, no enabled source and no waiting mail.
+
+Over the API, with `settings.manage` for a new workspace and `project.manage` for a project:
+
+```bash
+curl http://localhost:8080/api/v1/projects \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "workspace_id": "wsp_...", "name": "Web shop",
+        "environments": ["production", "staging"] }'
+```
+
+`POST /api/v1/workspaces` takes `{ "name" }`. `PUT` on a workspace or project changes it and needs `If-Match` with its `version`.
+
+## Share sending accounts
+
+Accounts belong to the whole installation or to one workspace. An installation account can serve chosen workspaces, and each of its senders only the workspaces you name. A workspace never sees who else uses it. A new workspace can send once it has a project and a sender on an account that it may use. See [sharing](../../route/accounts/#share-with-workspaces).
+
+## Require a second factor
+
+Under a workspace, select **Require it** to demand a second factor from everybody with access. Whoever has none loses access to the workspace until they set one up, administrators of the installation too, so set up your own first. See [identity](../../reference/identity/).
+
+## Archive and bring back
+
+<Aside type="caution">
+From the moment you archive, nothing new is accepted: credentials get 401 or SMTP 535, sources stop and messages cannot be replayed.
+</Aside>
+
+<Steps>
+
+1. Select **Archive** on the project or workspace.
+2. Choose what happens to waiting mail: **Send it** or **Cancel it**. A message with an unknown outcome still waits for your decision.
+3. Confirm. For the last project in use, the dashboard asks you to confirm once more.
+
+</Steps>
+
+History, quotas and the audit trail stay readable. **Bring back** turns the same credentials and sources on again. Cancelled mail stays cancelled. Archiving a workspace archives all its projects; those that were archived by themselves stay archived when it returns.
+
+Over the API:
+
+```bash
+curl http://localhost:8080/api/v1/projects/$PROJECT/archive \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "waiting_mail": "send", "acknowledge_last_project": false }'
+```
+
+The answer is 409 `last_project` until you send `true` for the last one. `/unarchive` brings it back. Workspaces have the same two paths.

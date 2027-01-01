@@ -1,0 +1,298 @@
+---
+title: Routing policies
+description: Rules, pools and fallbacks that decide which account sends a message.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components'
+
+A routing policy decides which sending account gets each message, and what happens when it cannot take it. After this page you can write a policy with rules, pools and fallbacks, try it without sending, save it, and go back to an earlier version.
+
+## How a policy is built
+
+A policy has these parts:
+
+- **Rules**, checked from top to bottom. The first one that matches decides.
+- A **default** action for messages that no rule matches.
+- **Pools**: lists of accounts, or other pools, with a [strategy](../strategies/) that orders them. A pool can name fallback pools.
+- **Limits** on attempts.
+
+An action is one of `{"use_pool": "pol_..."}`, `"deny"` (refuse the message; the recipients end as `rejected`) or `"capture"` (keep it and send nothing; the recipients end as `cancelled`).
+
+Each project and environment has one policy. Several can share one. When you enable your first [account](../accounts/), the gateway makes a policy called Default that sends everything through it.
+
+Recipients are decided by domain. One message can therefore go through different accounts, and a rule can refuse one domain without stopping the others.
+
+## Two complete policies
+
+First, get your account IDs:
+
+```bash
+curl http://localhost:8080/api/v1/accounts \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN"
+```
+
+Set them, and your workspace ID from `GET /api/v1/workspaces`, as shell variables:
+
+```bash
+export WORKSPACE=wsp_...
+export PRIMARY=acc_... BACKUP=acc_... NEWSLETTERS=acc_...
+```
+
+Pool IDs are your own. Each is `pol_` followed by 26 characters; the ones below are valid. The token needs `route.manage`.
+
+### Primary with a fallback
+
+Every message goes to the primary account. The backup takes over after the listed outcomes.
+
+```bash title="primary-with-backup.sh"
+curl http://localhost:8080/api/v1/policies \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN" \
+  -H "Content-Type: application/json" \
+  --data-binary @- <<EOF
+{
+  "workspace_id": "$WORKSPACE",
+  "name": "Primary with backup",
+  "document": {
+    "rules": [],
+    "default": { "use_pool": "pol_00000000000000000000000001" },
+    "pools": [
+      {
+        "id": "pol_00000000000000000000000001",
+        "name": "Primary",
+        "strategy": "priority",
+        "members": [{ "target": "$PRIMARY" }],
+        "fallback": [{
+          "pool": "pol_00000000000000000000000002",
+          "on": ["pre_submission_failure", "transient_rejection",
+                 "throttled", "quota_exhausted", "auth_failure"]
+        }]
+      },
+      {
+        "id": "pol_00000000000000000000000002",
+        "name": "Backup",
+        "strategy": "priority",
+        "members": [{ "target": "$BACKUP" }]
+      }
+    ],
+    "limits": { "max_attempts": 500, "max_elapsed_seconds": 86400, "cooldown_seconds": 60 }
+  }
+}
+EOF
+```
+
+### One-time codes apart from newsletters
+
+One-time codes, sign-in mail and password resets use their own pool. Newsletters use one account only, with no fallback, so that they never use the reputation of your other accounts. All other mail is split three to one.
+
+```bash title="codes-apart-from-newsletters.sh"
+curl http://localhost:8080/api/v1/policies \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN" \
+  -H "Content-Type: application/json" \
+  --data-binary @- <<EOF
+{
+  "workspace_id": "$WORKSPACE",
+  "name": "Codes apart from newsletters",
+  "document": {
+    "rules": [
+      {
+        "name": "One-time codes",
+        "when": { "any": [{ "class": "otp" }, { "class": "authentication" }, { "class": "reset" }] },
+        "action": { "use_pool": "pol_00000000000000000000000001" }
+      },
+      {
+        "name": "Newsletters",
+        "when": { "class": "marketing" },
+        "action": { "use_pool": "pol_00000000000000000000000003" }
+      }
+    ],
+    "default": { "use_pool": "pol_00000000000000000000000004" },
+    "pools": [
+      {
+        "id": "pol_00000000000000000000000001",
+        "name": "Codes",
+        "strategy": "priority",
+        "members": [{ "target": "$PRIMARY" }],
+        "fallback": [{
+          "pool": "pol_00000000000000000000000002",
+          "on": ["pre_submission_failure", "transient_rejection",
+                 "throttled", "quota_exhausted", "auth_failure"]
+        }]
+      },
+      {
+        "id": "pol_00000000000000000000000002",
+        "name": "Codes backup",
+        "strategy": "priority",
+        "members": [{ "target": "$BACKUP" }]
+      },
+      {
+        "id": "pol_00000000000000000000000003",
+        "name": "Newsletters",
+        "strategy": "priority",
+        "members": [{ "target": "$NEWSLETTERS" }]
+      },
+      {
+        "id": "pol_00000000000000000000000004",
+        "name": "Everything else",
+        "strategy": "weighted_round_robin",
+        "members": [{ "target": "$PRIMARY", "weight": 3 }, { "target": "$BACKUP", "weight": 1 }]
+      }
+    ],
+    "limits": { "cooldown_seconds": 60 }
+  }
+}
+EOF
+```
+
+The answer is 201 with the policy `id`. A new policy routes nothing until you [bind it](#use-a-policy) to a project environment.
+
+## Rules
+
+A rule has a `name`, a condition `when` and an `action`.
+
+| Condition | Example | Matches when |
+|---|---|---|
+| `always` | `"always"` | every message |
+| `all`, `any` | `{"all": [{"class": "otp"}, {"sender": "@example.com"}]}` | all, or one, of the conditions hold |
+| `not` | `{"not": {"class": "marketing"}}` | the condition does not hold |
+| `sender` | `{"sender": "@example.com"}` | the envelope sender is this address, or is at exactly this domain |
+| `recipient_domain` | `{"recipient_domain": "example.net"}` | the recipient is at this domain |
+| `project` | `{"project": "prj_..."}` | the message belongs to the project |
+| `environment` | `{"environment": "staging"}` | `development`, `staging` or `production` |
+| `credential` | `{"credential": "key_..."}` | it was submitted with this API key or SMTP user |
+| `class` | `{"class": "otp"}` | the [class](../../send/classes/) is this one |
+| `size_above` | `{"size_above": 1000000}` | the message is larger, in bytes |
+| `recipients_above` | `{"recipients_above": 10}` | the message has more recipients |
+| `time_of_day` | `{"time_of_day": {"zone": "Europe/Berlin", "from": "22:00", "until": "06:00"}}` | local time is in the range; it can go past midnight |
+| `weekday` | `{"weekday": {"zone": "UTC", "days": ["saturday", "sunday"]}}` | local day is in the list |
+| `remaining_quota_below` | `{"remaining_quota_below": {"target": "acc_...", "percent": 10}}` | less than this share of its vendor limits is left |
+| `health` | `{"health": {"target": "acc_...", "is": "unhealthy"}}` | `healthy`, `degraded` or `unhealthy` |
+| `latency_above` | `{"latency_above": {"target": "acc_...", "millis": 2000}}` | it answered slower than this recently |
+| `cost_above` | `{"cost_above": {"target": "acc_...", "cost": {"micros": 500, "currency": "USD"}}}` | it costs more than this for this message |
+
+`target` is an account or a pool. When there is no data, such as the latency of an unused account, the condition is neither true nor false, and the rule does not match. `not` over missing data does not match either.
+
+A policy has at most 200 rules, with 100 conditions each, nested at most 8 deep.
+
+## Pools and members
+
+A member is an account or a pool, with:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `target` | required | account or pool ID |
+| `weight` | 1 | share for the weighted strategies; 0 means only when nothing else can send |
+| `priority` | 0 | lower goes first, and breaks ties |
+| `cost` | none | replaces the price of the account for the cost strategies |
+
+A policy has at most 100 pools, with 200 members each, nested at most 8 deep. A pool that nothing reaches, or a cycle, is refused when you save.
+
+## Fallback and outcomes
+
+The other members of a pool are tried before its fallback pools. A fallback pool opens only when no member is usable and at least one of them failed with an outcome in its `on` list. An account that is skipped because its quota is used up counts as `quota_exhausted`.
+
+| Outcome of an attempt | What happens next |
+|---|---|
+| `pre_submission_failure`, `transient_rejection`, `throttled`, `quota_exhausted`, `auth_failure` | The next account on the route. Without one, wait and try the same account again |
+| `permanent_rejection`, `policy_denied` | The recipient ends as `rejected` |
+| `unknown` | The job is [held](../../dashboard/queue/#unknown-outcomes) until you decide, so that no duplicate is sent |
+
+A fallback can list only the first five outcomes. Saving a policy with any other is refused.
+
+Waits between attempts start at up to 10 seconds, double each time, and stop growing at 15 minutes. The real wait is random within that time, and never shorter than what the provider asks for.
+
+## Limits
+
+| Field | Default | Meaning |
+|---|---|---|
+| `max_attempts` | the installation setting, 12 | failed attempts on all accounts together before the message is given up. When every account fails, 12 are normally used up in less than an hour and a half, long before 4 days |
+| `max_elapsed_seconds` | the installation setting, 4 days | counted from the first attempt |
+| `cooldown_seconds` | required | how long an account that failed for a message is left out of it |
+
+A message also stops at its expiry time. When no account can take it, it waits, and waiting is not counted as an attempt.
+
+Each account also has a circuit breaker. After 5 failures within 60 seconds, it is left out for 30 seconds, then one message tries it again. See [states](../../states/#accounts).
+
+## Edit in the dashboard
+
+Open **Sending > Routing** and select **Edit**. You can add rules, pools, members, one fallback pool per pool, and the limits under **When to stop trying**. The form edits conditions on class, recipient domain, sender, size and recipient count. For everything else, select **Document view** and edit the JSON. **Save and activate** stores a new version. **Discard** throws your changes away.
+
+<Aside>
+A policy used in several environments changes all of them. The page tells you in how many.
+</Aside>
+
+## Use a policy
+
+On the same page, under **Which policy applies where**, select **Create policy** for a new one, and **Choose policy** next to a project and environment. A new choice applies to every message that is routed from then on, including those that wait.
+
+```bash
+curl http://localhost:8080/api/v1/policies/$POLICY/bind \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "project_id": "prj_...", "environment": "production" }'
+```
+
+## Versions and going back
+
+Every save makes a new version and activates it. Old versions are never changed. In the dashboard, open **Earlier versions**, select **Compare** to see what differs, and **Use** to go back.
+
+Over the API:
+
+| Request | Does |
+|---|---|
+| `PUT /api/v1/policies/{id}` with `{ "name", "document" }` | saves a new version |
+| `GET /api/v1/policies/{id}/versions` | lists versions |
+| `GET /api/v1/policies/{id}/difference?from=2&to=1` | compares two versions |
+| `POST /api/v1/policies/{id}/activate` with `{ "version": 1 }` | goes back |
+
+`PUT` and `activate` need the header `If-Match` with the `version` of the policy, in quotes, such as `If-Match: "3"`. This number counts every change, including bindings. It is not the number of the active document, which is `active_version`. A stale number gives 412.
+
+## Try a message
+
+The simulator shows the route without sending, and without taking a quota reservation.
+
+<Steps>
+
+1. On the **Routing** page, find **Try a message**.
+2. Fill in **From**, **To**, **Class** and **Size in KiB**. Set a bounce address if your envelope sender differs.
+3. Select **Show the route**.
+
+</Steps>
+
+It shows the account, the matching rule, what would be tried next, which accounts are not eligible and why, and the ranking in each pool. While you edit, it uses your unsaved changes.
+
+```bash
+curl http://localhost:8080/api/v1/routing/simulate \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "project_id": "prj_...",
+    "environment": "production",
+    "message": {
+      "sender": "shop@example.com",
+      "recipients": ["customer@example.net"],
+      "class": "otp",
+      "size_bytes": 2048
+    }
+  }'
+```
+
+The answer has `routes`, one for each group of recipients, with `route` set to `send`, `deny`, `capture` or `unavailable`. Add `"policy_id"` and `"policy_version"` to try a version that is not active, or `"draft"` with a whole document. Send `{ "message_id": "msg_..." }` alone to explain a stored message.
+
+## Why an account is left out
+
+| Reason | Meaning |
+|---|---|
+| `account_not_enabled` | not enabled |
+| `tenant_not_allowed` | the workspace may not use it |
+| `sender_not_verified` | the sender is not one of its allowed senders |
+| `needs_raw_mime`, `needs_eight_bit_mime` | it cannot take the message as it is |
+| `needs_hidden_recipients`, `needs_attachments` | it cannot keep a Bcc hidden, or refuses a file |
+| `message_too_large` | over its size limit |
+| `class_not_allowed` | it does not take this class |
+| `breaker_open` | it failed several times and rests |
+| `no_worker_permit` | all its connections are busy |
+| `quota_exhausted` | a [quota](../quotas/) is used up |
+| `budget_reached` | a [budget](../budgets/) holds this class back |
+| `already_tried` | it was tried for this message |
+| `capture_only` | Mailpit cannot take this mail |
+| `fallback_not_open` | only reachable through a fallback that is not open |

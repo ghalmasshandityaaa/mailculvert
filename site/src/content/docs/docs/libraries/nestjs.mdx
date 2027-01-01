@@ -1,0 +1,319 @@
+---
+title: NestJS library
+description: Send from NestJS without a gateway.
+---
+
+import { Aside, Steps, TabItem, Tabs } from '@astrojs/starlight/components';
+
+The `mailculvert-nestjs` package gives you `MailculvertModule` and an injectable `MailculvertService`. It is the [Node.js library](../node/) inside your NestJS application: it counts what each of your provider accounts sends and goes on with the next one when an account is full or fails. Its events go to the logger of Nest.
+
+## Install
+
+Needs Node.js 22.13 or newer and NestJS 11 or 12. Neither `mailculvert` nor `mailculvert-nestjs` is on npm yet, so you build both from their repositories. You need Git and pnpm 12.
+
+<Steps>
+
+1. Build both packages next to your application, in this order. The second one builds against the first.
+
+   ```sh
+   git clone https://github.com/ghalmasshandityaaa/mailculvert-node
+   git clone https://github.com/ghalmasshandityaaa/mailculvert-nestjs
+   (cd mailculvert-node && pnpm install && pnpm pack)
+   (cd mailculvert-nestjs && pnpm install && pnpm pack)
+   ```
+
+2. Install both files in your application.
+
+   <Tabs syncKey="package-manager">
+   <TabItem label="npm">
+
+   Give both files in one command. npm would otherwise ask its registry for `mailculvert`.
+
+   ```sh
+   npm install ../mailculvert-node/mailculvert-0.1.0.tgz ../mailculvert-nestjs/mailculvert-nestjs-0.1.0.tgz
+   ```
+
+   </TabItem>
+   <TabItem label="pnpm">
+
+   pnpm asks its registry for `mailculvert` unless you override it. Add this to `pnpm-workspace.yaml` of your application:
+
+   ```yaml
+   overrides:
+     mailculvert: file:../mailculvert-node/mailculvert-0.1.0.tgz
+   ```
+
+   Then install the module:
+
+   ```sh
+   pnpm add ../mailculvert-nestjs/mailculvert-nestjs-0.1.0.tgz
+   ```
+
+   </TabItem>
+   </Tabs>
+
+</Steps>
+
+After the first release, `npm install mailculvert-nestjs` will work. You import everything of `mailculvert` from `mailculvert-nestjs`: the types, `MailculvertError` and the stores.
+
+## First message
+
+Start a local test mailbox. It takes mail on port 1025 and shows it at `http://localhost:8025`.
+
+```sh
+docker run --rm -p 127.0.0.1:1025:1025 -p 127.0.0.1:8025:8025 axllent/mailpit:v1.35.1
+```
+
+In a NestJS project, replace `src/main.ts` with this and start the application.
+
+```ts
+import { Module } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import { MailculvertModule, MailculvertService } from 'mailculvert-nestjs';
+
+@Module({
+  imports: [
+    MailculvertModule.forRoot({
+      accounts: [{ provider: 'smtp', host: 'localhost', port: 1025, security: 'none', from: 'My App <hi@example.com>' }],
+    }),
+  ],
+})
+class AppModule {}
+
+async function main() {
+  const app = await NestFactory.createApplicationContext(AppModule);
+  const result = await app.get(MailculvertService).send({ to: 'ann@example.net', subject: 'Hello', text: 'Hi Ann' });
+  console.log('sent through', result.account);
+  await app.close();
+}
+
+void main();
+```
+
+The message is in the mailbox. The library made the directory `.mailculvert` with its counts.
+
+In your own code, inject the service:
+
+```ts
+import { Injectable } from '@nestjs/common';
+import { MailculvertService } from 'mailculvert-nestjs';
+
+@Injectable()
+export class WelcomeService {
+  constructor(private readonly mail: MailculvertService) {}
+
+  async welcome(address: string) {
+    await this.mail.send({ to: address, subject: 'Welcome', text: 'Hello' });
+  }
+}
+```
+
+## Configure with forRootAsync
+
+The library reads no environment variables. Read your own with `ConfigService` of `@nestjs/config` and pass them in.
+
+```ts
+import { Module } from '@nestjs/common';
+import { ConfigModule, ConfigService } from '@nestjs/config';
+import { MailculvertModule } from 'mailculvert-nestjs';
+import { WelcomeService } from './welcome.service';
+
+@Module({
+  imports: [
+    MailculvertModule.forRootAsync({
+      isGlobal: true,
+      imports: [ConfigModule.forRoot()],
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) => ({
+        accounts: [
+          {
+            provider: 'gmail',
+            username: config.getOrThrow<string>('SMTP_USER'),
+            password: config.getOrThrow<string>('SMTP_PASS'),
+            from: config.getOrThrow<string>('MAIL_FROM_GMAIL'),
+          },
+          {
+            provider: 'resend',
+            apiKey: config.getOrThrow<string>('RESEND_KEY'),
+            from: config.getOrThrow<string>('MAIL_FROM'),
+          },
+        ],
+      }),
+    }),
+  ],
+  providers: [WelcomeService],
+})
+export class AppModule {}
+```
+
+- `MailculvertModule.forRoot(options)` takes the options directly.
+- `forRootAsync` also takes `useClass` or `useExisting` with a class that implements `MailculvertOptionsFactory`, which has one method, `createMailculvertOptions()`.
+- With `isGlobal: true` every module can inject the service without importing `MailculvertModule`.
+- A wrong or missing value stops the application at start with a `MailculvertError` that names the field.
+
+## Sender and accounts
+
+The list of accounts is the order of preference. Every account takes these fields, next to those of its provider:
+
+| Field | |
+|---|---|
+| `provider` | Required. One of the [providers](#providers) |
+| `from` | Required. The sender that the provider has verified. `a@b.c`, `Name <a@b.c>` or `{ name, address }` |
+| `senders` | More addresses, or `'@example.com'`, that this account may send as |
+| `name` | Its name in results, events, logs and the store |
+| `limits` | Replaces the built-in limits, such as `[{ max: 100, per: 'day', count: 'recipients' }]`. `[]` means no limit |
+| `weight` | A positive whole number for `round_robin`, 1 by default |
+| `baseUrl` | For providers over HTTPS: another scheme and host, for tests and regional hosts |
+
+`per` is `hour`, `day` or `month` (calendar, in UTC), or `24h` or `31d` (rolling). `count` is `recipients` (default) or `messages`.
+
+Without a `name`, an account is called after its provider, a Gmail account `gmail:<username>`, and an SMTP account `smtp@<host>` or `smtp:<username>@<host>`. Two accounts must not have the same name. The counts are kept under the name, so an account that you rename starts at zero.
+
+## Message fields
+
+| Field | |
+|---|---|
+| `to`, `cc`, `bcc` | One address or a list, 50 recipients in all. `to` is required |
+| `subject` | Required |
+| `text`, `html` | One of them or both |
+| `replyTo` | One address |
+| `headers` | An object of more header fields. Those that the library or a provider sets are refused |
+| `attachments` | `{ filename, content, contentType?, contentId? }`, with `content` as a string or bytes, 25 MB in all. With a `contentId` the HTML can show the file: `<img src="cid:logo">` |
+| `from` | Only accounts that may send as this address are used |
+| `accounts` | Use only the accounts with these names |
+| `idempotencyKey` | 1 to 256 visible ASCII characters. The same key is sent once within 24 hours |
+
+`MailculvertService` has `send`, `usage` and `verify`. `send` resolves with `id`, `account`, `provider`, `messageId` (if the provider gave one), `accepted`, `rejected`, `attempts` and `duplicate`.
+
+## Options
+
+| Option | Default | |
+|---|---|---|
+| `accounts` | required | In order of preference |
+| `strategy` | `'priority'` | `'priority'`: the order of the list. `'round_robin'`: the fewest messages in the last 24 hours, divided by `weight`. `'least_used'`: the most room below the limits |
+| `store` | files in `.mailculvert` | See [Stores](#stores) |
+| `timeout` | `60_000` | Milliseconds for a whole `send`, waiting for a short rate limit included |
+| `onEvent` | none | Your own handler for events. It is called in addition to the logger |
+
+Events go to the `Logger` of Nest with the context `Mailculvert`: `sent` as debug, `attempt_failed` and `account_blocked` as warnings, `failed` and `store_error` as errors. Addresses and credentials are not logged. A name that holds an address is masked: a Gmail account shows as `gmail:<address>`, an SMTP account with its default name as `<address>`. Give your accounts a `name` to tell them apart.
+
+## Providers
+
+The limits are those of the free plans, counted in recipients unless it says otherwise. Set `limits` if yours differ.
+
+| `provider` | Fields | Built-in limits |
+|---|---|---|
+| `gmail` | `username`, `password` (an [app password](https://support.google.com/accounts/answer/185833)) | 500 in 24 hours |
+| `resend` | `apiKey` | 100 a day, 3000 a month |
+| `brevo` | `apiKey` | 300 in 24 hours |
+| `mailjet` | `apiKey`, `secretKey` | 200 in 24 hours, 6000 in 31 days |
+| `smtp2go` | `apiKey` | 200 in 24 hours, 1000 in 31 days |
+| `mailersend` | `apiKey` | 100 messages a day, 500 messages a month. At most 10 recipients each |
+| `postmark` | `apiKey` (the server token) | 100 in 31 days |
+| `mailgun` | `apiKey`, `domain`, `region` (`'us'`, default, or `'eu'`) | 100 in 24 hours |
+| `sendgrid` | `apiKey`, `region` (`'global'`, default, or `'eu'`) | 100 in 24 hours (trial) |
+| `smtp` | `host`, `port`, `username`, `password`, `security` | none |
+
+For `smtp`, `security` is `'tls'` (default for port 465) or `'starttls'` (default otherwise, and then required). `'none'` works for this machine only. `gmail` and `smtp` use SMTP, and some free hosts block it.
+
+## Stores
+
+The store holds the counts, and for idempotency keys the result of each message with its recipients. All applications that use one account must share one store, or together they go over its limits.
+
+| Where you run | Store |
+|---|---|
+| One machine with a disk that stays | Nothing to do: files in `.mailculvert` below the working directory. Or `fileStore('/var/lib/my-app/mail')`, or `sqliteStore('/var/lib/my-app/mail.db')` |
+| A host or serverless platform whose disk is wiped, or several machines | `postgresStore(pool)` or `mysqlStore(pool)` |
+| Tests | `memoryStore()`. It forgets everything on a restart |
+
+Pass the store next to the accounts, for example `store: postgresStore(new pg.Pool({ connectionString }))`. [Stores of the Node.js library](../node/#stores) has the details.
+
+## Errors and sending later
+
+`send` rejects with a `MailculvertError` that has `code`, `message`, `attempts` and sometimes `retryAt`.
+
+| `code` | Meaning | Was it sent? |
+|---|---|---|
+| `invalid_config`, `invalid_message` | A mistake in the call | no |
+| `rejected` | Refused for good, by a provider or by every account | no |
+| `quota_exhausted` | Every usable account is at its limit. `retryAt` says when one is free | no |
+| `unavailable` | All accounts failed, are blocked or refuse a recipient for now. `retryAt` says when to try again | no |
+| `unknown` | The message was handed over and the answer was lost | maybe |
+| `in_progress` | The same idempotency key is being sent now | by the other call |
+| `idempotency_conflict` | The same key was used for other content | no |
+| `store` | The store cannot be read or written | no |
+
+The library never sends an `unknown` message again by itself. With a `resend` account it first repeats the same request up to twice with the same Resend idempotency key.
+
+There is no queue. When `retryAt` is set, add a job for that time to the job system that you have, such as BullMQ, and give the message an `idempotencyKey`.
+
+## Map errors to HTTP statuses
+
+Nest answers an unknown exception with 500. Choose the status that your client should see.
+
+```ts
+import { HttpException } from '@nestjs/common';
+import { type ErrorCode, MailculvertError, type MailculvertService, type Message } from 'mailculvert-nestjs';
+
+const STATUS: Record<ErrorCode, number> = {
+  invalid_message: 400,
+  idempotency_conflict: 409,
+  in_progress: 409,
+  rejected: 422,
+  quota_exhausted: 429,
+  unavailable: 503,
+  unknown: 202, // It may have been sent: do not invite the client to send it again.
+  invalid_config: 500,
+  store: 500,
+};
+
+export async function sendOverHttp(mail: MailculvertService, message: Message) {
+  try {
+    await mail.send(message);
+  } catch (error) {
+    if (!(error instanceof MailculvertError)) throw error;
+    // `error.message` names your accounts: keep it out of the answer.
+    throw new HttpException({ code: error.code, retryAt: error.retryAt }, STATUS[error.code], { cause: error });
+  }
+}
+```
+
+## Check accounts and usage
+
+`verify()` signs in to each account and sends nothing. Read `reason` even when `ok` is true. `usage()` tells what each account has used and has left.
+
+```ts
+import type { MailculvertService } from 'mailculvert-nestjs';
+
+export async function report(mail: MailculvertService) {
+  console.log(await mail.verify());
+  console.log(await mail.usage());
+}
+```
+
+## Test your application
+
+Replace the service, and nothing is sent.
+
+```ts
+import { Test } from '@nestjs/testing';
+import { MailculvertService, type Message } from 'mailculvert-nestjs';
+import { AppModule } from './app.module';
+
+export async function testingApp(sent: Message[]) {
+  return Test.createTestingModule({ imports: [AppModule] })
+    .overrideProvider(MailculvertService)
+    .useValue({ send: async (message: Message) => void sent.push(message) })
+    .compile();
+}
+```
+
+The `useFactory` still runs, so the values that it reads with `getOrThrow` have to be set in tests too.
+
+## What it does not do
+
+<Aside type="note">
+The providers were tested against local servers that answer as documented, not yet against the real services.
+</Aside>
+
+No queue and no scheduled retries, no templates, no bounces or webhooks, no OAuth (so no personal Outlook and no Microsoft 365), no connection pooling, no dashboard. [Library or gateway](../) says what the gateway adds.

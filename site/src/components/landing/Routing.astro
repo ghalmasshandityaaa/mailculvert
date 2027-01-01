@@ -1,0 +1,19 @@
+---
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/')
+// Left and right by turns, so that neighbours in the list end on both sides.
+const accounts = ['SMTP server', 'Gmail and Google Workspace', 'Resend', 'Brevo', 'Amazon SES', 'Mailgun', 'SendGrid', 'Postmark', 'Mailjet', 'SMTP2GO', 'Microsoft 365', 'MailerSend']
+---
+<section class="act pinned routing" data-form="lanes">
+  <div class="stage">
+    <div class="routing-head">
+      <h2 class="mask" data-quiet>When one account fails, the others take its mail</h2>
+      <p class="lead" data-quiet>Your rules, one of <a href={`${base}docs/route/strategies/`}>13 strategies</a>, fallbacks and quotas decide which account sends a message. <span class="try">Switch accounts off and see where their mail goes.</span></p>
+      <p class="verdict" role="status" id="verdict" data-quiet>All 12 accounts are on.</p>
+    </div>
+    <ul class="accounts" aria-label="Provider accounts">
+      {accounts.map((name) => (
+        <li><button type="button" role="switch" aria-checked="true" data-lane><span class="account">{name}</span><span class="switch" aria-hidden="true"></span></button></li>
+      ))}
+    </ul>
+  </div>
+</section>

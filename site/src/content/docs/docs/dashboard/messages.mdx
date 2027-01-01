@@ -1,0 +1,95 @@
+---
+title: Messages
+description: Search messages, read their timeline, stop them, and use the developer tools.
+---
+
+import { Aside } from '@astrojs/starlight/components'
+
+After this page you can find any message, see why it went where it went, pause or cancel it, and try the gateway from the developer tools.
+
+Open **Mail > Messages**. It lists the messages of the selected project and environment, newest first.
+
+## Find a message
+
+Type an ID or a **complete** recipient address into the search field. IDs of a message, submission, request, SMTP session, job, attempt or provider work. Parts of an address do not.
+
+| Filter | Finds |
+|---|---|
+| State | for example Deferred or Bounced; see [states](../../states/) |
+| Class | otp, authentication, reset, transactional, notification, marketing |
+| Account | messages that an account handled |
+| Attempt outcome | messages with such an attempt, for example throttled |
+| Recipient domain | a complete domain |
+| From, To | the day the message arrived |
+
+**State** does not offer every state. Filter on Complained, Suppressed, Cancelled or Failed over the API with `state=`.
+
+Select **Save search** to keep a search. Only you see it, and you can keep 50. Use the arrow keys, or **j** and **k**, to move in the list.
+
+Over the API, the token needs `message.read`:
+
+```bash
+curl -G http://localhost:8080/api/v1/messages \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN" \
+  -d project_id=prj_... -d environment=production \
+  -d recipient=customer@example.net
+```
+
+## Export
+
+Select **Export** and choose CSV or JSON. It takes what your filters find, at most 10,000 messages; when more match, narrow the filters. Addresses are masked and the content is not in the file. It needs `export.create` and is recorded in the audit trail. Over the API, use `GET /api/v1/messages/export` with the same filters and `format=csv`.
+
+## One message
+
+Select a message. The page shows:
+
+- **Timeline**, in plain words. "Accepted by" never means delivered; only a provider event proves delivery.
+- **Delivery attempts**, with the account, outcome, SMTP code and duration. Open **Why this account** to see the strategy, the policy version, what comes next and which accounts were not eligible.
+- **Recipients**, each with its own state.
+- **Details**: times, input, class, size and IDs.
+
+Over the API: `GET /api/v1/messages/{id}`, `/timeline` and `/attempts`.
+
+## Content and addresses
+
+Addresses are masked, as in `j***@example.com`. The API shows them in full with `?reveal=true` when you have `message.read_sensitive`, and records it.
+
+**Show content** needs `message.read_sensitive`, which only a Super admin has by default, or a custom role. It shows the subject, text, HTML without scripts or remote images, attachment names and headers. **Download the message** saves the `.eml` file. Each opening is in the audit trail. After the retention time for bodies (30 days by default) the content is gone and the page says so.
+
+## Pause, cancel and send again
+
+The buttons need `queue.control`, except **Send again** (`message.replay`) and **Decide** (`message.resolve_unknown`).
+
+| Button | When it shows | Effect |
+|---|---|---|
+| Pause | waiting or sending | the message stays stored and can still expire |
+| Cancel | waiting or sending | recipients who have not got it never will |
+| Send again | it failed or was cancelled | a new message linked to this one |
+| Decide | the outcome is unknown | see [unknown outcomes](../queue/#unknown-outcomes) |
+
+A running attempt cannot be taken back. The result then says that it takes effect when the attempt ends, or that some recipients may have the message.
+
+<Aside type="caution">
+A message that you paused alone still shows as Queued on this page, and no Resume button appears. Resume it over the API with `POST /api/v1/messages/{id}/resume`, or use queue pauses.
+</Aside>
+
+```bash
+curl -X POST http://localhost:8080/api/v1/messages/$MESSAGE/cancel \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN"
+```
+
+The answer is `{ "state", "in_effect", "may_have_been_sent" }`. `/pause` and `/resume` work the same way.
+
+## Developer tools
+
+Open **Receiving > Developer tools**.
+
+| Section | What it gives you |
+|---|---|
+| Submit mail | the REST address and examples in curl, Node and Python over SMTP |
+| Outcomes | a webhook or a report mail for your application, per project environment; needs `credential.manage` |
+| Check a webhook call | a Node receiver that verifies the signature |
+| API description | the OpenAPI 3.1 file to download |
+| Try it | a form that sends one message with an API key |
+
+**Try it** sends a real message. The key stays in the browser tab and decides the project and environment, not the scope selector. To send without delivering, use an environment whose only account is Mailpit. See [outcomes](../../send/outcomes/) for what your application hears.

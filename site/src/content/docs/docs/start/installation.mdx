@@ -1,0 +1,203 @@
+---
+title: Installation
+description: Docker, a published image, source, or a machine without internet.
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components'
+
+After this page the gateway runs on your machine, you know that it is healthy, and you can remove it again.
+
+<Aside type="caution">
+
+No image is published yet. Until there is one, install from a clone, with Docker or from source. The ways that use an image work with an image that you build and push yourself.
+
+</Aside>
+
+## Install
+
+<Tabs syncKey="install">
+<TabItem label="Clone with Docker">
+
+You need Git and Docker with Compose.
+
+```sh
+git clone https://github.com/ghalmasshandityaaa/mailculvert mailculvert && cd mailculvert
+docker compose up -d
+```
+
+The first start builds the image `mailculvert:local`. To add the test mailbox of the [quickstart](../quickstart/), use `docker compose --profile sandbox up -d`.
+
+</TabItem>
+<TabItem label="Published image">
+
+Replace `<namespace>` with the registry account that holds your image.
+
+```sh
+docker run -d --name mailculvert --restart unless-stopped --stop-timeout 45 \
+  --read-only --cap-drop ALL --security-opt no-new-privileges:true --ulimit core=0 \
+  -p 127.0.0.1:8080:8080 -p 127.0.0.1:2525:2525 -p 127.0.0.1:4650:4650 \
+  -v mailculvert_data:/data -v mailculvert_keys:/keys \
+  docker.io/<namespace>/mailculvert:0.1.0
+```
+
+Or take [`deploy/compose.image.yaml`](https://github.com/ghalmasshandityaaa/mailculvert/blob/main/deploy/compose.image.yaml), which is the only file that you need:
+
+```sh
+MAILCULVERT_IMAGE=docker.io/<namespace>/mailculvert:0.1.0 \
+  docker compose -f compose.image.yaml up -d
+```
+
+</TabItem>
+<TabItem label="Without internet">
+
+On a machine with internet, in a clone of the same version, pack the image:
+
+```sh
+deploy/offline.sh docker.io/<namespace>/mailculvert:0.1.0
+```
+
+To pack your own build, run `docker compose build` first and give the script `mailculvert:local`.
+
+The script writes an archive with the image, a compose file, the documentation and checksums, and a `.sha256` file beside it. The archive is for the processor architecture of the image. Copy both files to the other machine, which needs Docker with Compose:
+
+```sh
+sha256sum -c mailculvert-*-offline-*.tar.gz.sha256
+tar -xzf mailculvert-*-offline-*.tar.gz && cd mailculvert-*-offline-*/
+sha256sum --quiet -c SHA256SUMS && docker load -i image.tar.gz && docker compose up -d
+```
+
+The gateway itself needs the internet only to reach your providers, and a certificate authority if it orders its certificate.
+
+</TabItem>
+<TabItem label="From source">
+
+You need the Rust version in `rust-toolchain.toml`, a C compiler, Node.js 24 and pnpm 12.
+
+```sh
+git clone https://github.com/ghalmasshandityaaa/mailculvert mailculvert && cd mailculvert
+pnpm --dir web install --frozen-lockfile && pnpm --dir web build
+cargo build --release --locked --package mailculvert
+MAILCULVERT_DATA_DIR="$PWD/data" MAILCULVERT_KEY_DIR="$PWD/keys" \
+  ./target/release/mailculvert serve
+```
+
+The program holds the dashboard, so this one file is all that you copy to another machine. `mailculvert serve --help` lists all settings.
+
+</TabItem>
+</Tabs>
+
+## Ports
+
+| Address | What | Change the listener | Change the Compose port |
+|---|---|---|---|
+| http://localhost:8080 | Dashboard and REST | `MAILCULVERT_HTTP_LISTEN` | `MAILCULVERT_HTTP_PORT` |
+| `localhost:2525` | SMTP with STARTTLS | `MAILCULVERT_SMTP_LISTEN` | `MAILCULVERT_SMTP_PORT` |
+| `localhost:4650` | SMTP with TLS from the start | `MAILCULVERT_SMTPS_LISTEN` | `MAILCULVERT_SMTPS_PORT` |
+
+Every way of installation listens on this machine only, until you change that. The image listens on all addresses inside the container, and Docker publishes the ports on `127.0.0.1`. The program from source listens on `127.0.0.1` itself. See [Production](../../run/production/) before you open the ports.
+
+## Volumes and directories
+
+| Container | From source | Holds | If you lose it |
+|---|---|---|---|
+| `/data` | `MAILCULVERT_DATA_DIR` | database, message bodies, metrics, logs, generated certificate, backups | mail and history are gone, unless there is a backup |
+| `/keys` | `MAILCULVERT_KEY_DIR` | master keys | nothing stored can be read, and no backup either |
+
+Export the master keys after the first start. See [Backup and keys](../../reference/backup/).
+
+## Check that it runs
+
+```sh
+curl -i http://localhost:8080/healthz
+curl http://localhost:8080/readyz
+```
+
+`/healthz` answers `200` while the process runs. `/readyz` answers `200` when the gateway can accept and store mail. A new installation is ready, and says that no sending account and no credential exist yet:
+
+```json
+{ "ready": true, "live_traffic_ready": false, "checks": [ ... ] }
+```
+
+With Docker, `docker compose ps` or `docker ps` shows `healthy` after a few seconds.
+
+Then get the setup code and open the dashboard:
+
+<Tabs syncKey="install">
+<TabItem label="Clone with Docker">
+
+```sh
+docker compose exec mailculvert mailculvert setup-code
+```
+
+</TabItem>
+<TabItem label="Published image">
+
+```sh
+docker exec mailculvert mailculvert setup-code
+```
+
+With the Compose file, use `docker compose -f compose.image.yaml exec mailculvert mailculvert setup-code`, with `MAILCULVERT_IMAGE` set.
+
+</TabItem>
+<TabItem label="Without internet">
+
+```sh
+docker compose exec mailculvert mailculvert setup-code
+```
+
+</TabItem>
+<TabItem label="From source">
+
+In a second terminal, in the same directory:
+
+```sh
+MAILCULVERT_DATA_DIR="$PWD/data" MAILCULVERT_KEY_DIR="$PWD/keys" \
+  ./target/release/mailculvert setup-code
+```
+
+</TabItem>
+</Tabs>
+
+## Remove it
+
+The first command of each tab keeps your data. The second one deletes it for good.
+
+<Tabs syncKey="install">
+<TabItem label="Clone with Docker">
+
+```sh
+docker compose --profile sandbox down
+docker compose --profile sandbox down --volumes
+```
+
+</TabItem>
+<TabItem label="Published image">
+
+```sh
+docker rm -f mailculvert
+docker volume rm mailculvert_data mailculvert_keys
+```
+
+With the Compose file, use `docker compose -f compose.image.yaml down`, and add `--volumes` to delete the data.
+
+</TabItem>
+<TabItem label="Without internet">
+
+```sh
+docker compose down
+docker compose down --volumes
+```
+
+</TabItem>
+<TabItem label="From source">
+
+Stop the process with Ctrl+C. To delete the data:
+
+```sh
+rm -rf data keys
+```
+
+</TabItem>
+</Tabs>
+
+To upgrade, see [Operations](../../reference/operations/#upgrading).

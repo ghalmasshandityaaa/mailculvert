@@ -1,0 +1,69 @@
+---
+title: Suppressions
+description: The addresses that get no mail, and how to add, import and remove them.
+---
+
+import { Steps } from '@astrojs/starlight/components'
+
+A suppression stops mail to one address. After this page you can see why an address is blocked, add your own list, and allow sending again.
+
+## What adds an address
+
+| Source | When | Scope |
+|---|---|---|
+| Hard bounce | the provider reports a permanent bounce | the project |
+| Complaint | the recipient marked your mail as spam | the project |
+| Unsubscribe | the provider reports an unsubscribe | the project |
+| You | dashboard or API | a project or a whole workspace |
+
+The first three need [delivery events](../accounts/#delivery-events). SMTP servers, Gmail, Microsoft 365 and Mailpit send none, so nothing is added for them. A temporary bounce does not add an address.
+
+## What happens to mail
+
+A new message whose recipients are all suppressed is refused with `recipient_suppressed`. If only some are, the message is accepted and those recipients end as `suppressed`. Waiting messages are checked again before each attempt, and a [replay](../../dashboard/queue/#dead-letters) leaves suppressed recipients out. The case of letters does not matter.
+
+## Add addresses
+
+<Steps>
+
+1. Open **Sending > Suppressions** and select **Add addresses**.
+2. Paste up to 1,000 addresses, separated by spaces, commas or new lines.
+3. Tick **For every project in this workspace** if it should apply to all projects.
+4. Give a reason and select **Add**.
+
+</Steps>
+
+The dashboard tells you how many were added, how many were there already, and which positions are not valid.
+
+The list in the dashboard shows the entries of the selected project only. Entries for a whole workspace are listed over the API when you leave out `project_id`.
+
+## Over the API
+
+The token needs `message.read` to list and `queue.control` to change. Addresses in the list are masked.
+
+```bash
+curl http://localhost:8080/api/v1/suppressions/import \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "workspace_id": "wsp_...",
+    "project_id": null,
+    "addresses": ["old@example.net", "gone@example.org"],
+    "reason": "Old list",
+    "expires_at": null
+  }'
+```
+
+The answer is `{ "added": 2, "already_present": 0, "invalid": [] }`. `invalid` holds positions, counted from 0. `project_id` as `null` means the whole workspace. `expires_at` can set an end time; the dashboard does not.
+
+| Request | Does |
+|---|---|
+| `POST /api/v1/suppressions` with `workspace_id`, `project_id`, `address`, `reason`, `expires_at` | adds one; 409 if it is there |
+| `GET /api/v1/suppressions?workspace_id=wsp_...` | lists; add `project_id` or `address` to narrow |
+| `DELETE /api/v1/suppressions/{id}?reason=...` | removes one |
+
+`?reveal=true` shows full addresses. It needs `message.read_sensitive` and is recorded in the audit trail.
+
+## Remove an address
+
+Select **Remove** next to it and give a reason. Mail to the address is sent again. If it complained or does not exist, this harms your reputation as a sender.

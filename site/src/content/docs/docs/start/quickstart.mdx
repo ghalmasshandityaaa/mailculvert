@@ -1,0 +1,142 @@
+---
+title: Quickstart
+description: From nothing to a first message in a test mailbox.
+---
+
+import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components'
+
+After this page you have a running gateway, an administrator, a credential for your application, and a message that you sent with it. The message ends in Mailpit, a test mailbox on your machine. Nothing leaves your network.
+
+You need Git, Docker with Compose, and `curl`. The SMTP example also needs Python 3 and `openssl`.
+
+## Start the gateway
+
+<Steps>
+
+1. Clone the repository and start the gateway with the test mailbox:
+
+   ```sh
+   git clone https://github.com/ghalmasshandityaaa/mailculvert mailculvert && cd mailculvert
+   docker compose --profile sandbox up -d
+   ```
+
+   The first start builds the image, which takes a while. Then `docker compose ps` shows two containers, `mailculvert` and `mailpit`.
+
+2. Get a setup code. It works once and for 15 minutes:
+
+   ```sh
+   docker compose exec mailculvert mailculvert setup-code
+   ```
+
+   The command prints a code that begins with `mc_setup_`.
+
+3. Open http://localhost:8080. Enter the code in **Setup code**, fill in **Your name**, **Email** and **Password** (at least 12 characters), and select **Create administrator**.
+
+4. A banner says that sending is not set up yet. Select **Continue setup**.
+
+</Steps>
+
+## Set up sending
+
+<Steps>
+
+1. Under **Connect a sending account**, choose **Mailpit (test capture only)** as **Provider**. Leave **Host** and **Port** empty: the defaults are `mailpit` and `1025`. Enter `@example.com` in **Allowed senders** and select **Allow a private network address**. Then select **Save account**, **Test connection** and **Enable account**.
+
+2. Under **Create a credential for your application**, keep **SMTP submission**. Enter a **Name**, and `@example.com` in **May send as**. Select **Create credential**.
+
+3. The gateway shows **Host**, **STARTTLS port**, **TLS port**, **Username** and **Password**. Copy the username and the password now: the password is not shown again. Then select **I have saved it**.
+
+4. Under **Send a test message**, enter a recipient such as `first@example.net` in **To** and select **Send test message**. The page of the message opens. Its **Timeline** soon shows that Mailpit accepted it.
+
+</Steps>
+
+A test mailbox never carries production mail. The gateway therefore created the credential in the **Development** environment.
+
+## Send from your application
+
+<Tabs>
+<TabItem label="REST with curl">
+
+REST needs its own key. In the selector in the bar at the top of the page, choose **Development**. Open **Credentials**, select **Create credential**, choose **REST submission** for **Used for**, enter a name and `@example.com` in **May send as**, and copy the **API key**.
+
+```sh
+export MAILCULVERT_KEY='<the API key>'
+
+curl -i http://localhost:8080/v1/messages \
+  -H "Authorization: Bearer $MAILCULVERT_KEY" \
+  -H "Idempotency-Key: order-1042-receipt" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "from": { "address": "shop@example.com", "name": "Example Shop" },
+    "to": [{ "address": "ann@example.net" }],
+    "subject": "Your receipt",
+    "text": "Thank you for your order."
+  }'
+```
+
+The answer is `202 Accepted`:
+
+```json
+{ "submission_id": "sub_...", "message_id": "msg_...", "delivery": null }
+```
+
+`202` means that the message is stored and will be sent. It does not mean delivered. Ask what became of it:
+
+```sh
+curl http://localhost:8080/v1/messages/<message_id> \
+  -H "Authorization: Bearer $MAILCULVERT_KEY"
+```
+
+`state` is `provider_accepted` after a moment. Addresses are masked, such as `a***@example.net`.
+
+</TabItem>
+<TabItem label="SMTP with Python">
+
+The gateway made its own TLS certificate on the first start. Copy it, so that your program can check it. The copied file also holds the private key, so extract the certificate and delete the rest:
+
+```sh
+docker compose cp mailculvert:/data/tls/mailculvert.localhost.pem gateway.pem
+openssl x509 -in gateway.pem -out gateway.crt && rm gateway.pem
+```
+
+```python title="send.py"
+import os, smtplib, ssl
+from email.message import EmailMessage
+
+message = EmailMessage()
+message["From"] = "Example Shop <shop@example.com>"
+message["To"] = "ann@example.net"
+message["Subject"] = "Your receipt"
+message.set_content("Thank you for your order.")
+
+context = ssl.create_default_context(cafile="gateway.crt")
+with smtplib.SMTP("localhost", 2525) as smtp:
+    smtp.starttls(context=context)
+    smtp.login(os.environ["MAILCULVERT_USER"], os.environ["MAILCULVERT_PASSWORD"])
+    smtp.send_message(message)
+    print("accepted")
+```
+
+```sh
+MAILCULVERT_USER='<username>' MAILCULVERT_PASSWORD='<password>' python3 send.py
+```
+
+It prints `accepted`.
+
+</TabItem>
+</Tabs>
+
+## See what happened
+
+- In the dashboard, choose **Development** and open **Messages**. Open a message to see its **Timeline**. **Why this account** shows how it was routed.
+- Open Mailpit at http://localhost:8026. Each message that you sent is there.
+
+<Aside>
+
+The ports listen on this machine only. Read [Production](../../run/production/) before other machines can reach the gateway.
+
+</Aside>
+
+To stop, run `docker compose --profile sandbox down`. Your data stays in two volumes. To delete everything, add `--volumes`.
+
+Next: [send to real people](../first-message/), or read the details of [SMTP](../../send/smtp/) and [REST](../../send/rest/).

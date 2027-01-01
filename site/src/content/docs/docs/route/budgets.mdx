@@ -1,0 +1,76 @@
+---
+title: Cost and budgets
+description: Price each account, set a monthly budget and decide what waits when it is spent.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components'
+
+After this page you can see what your mail costs, set a budget for each month, and choose which mail stops when it is used up.
+
+The amounts come from the prices that you enter. They are estimates, not the invoice of the provider. Free allowances and volume discounts are not considered.
+
+## Set the price of an account
+
+Open **Sending > Sending accounts**, select **Manage**, then **Set price**. See [price](../accounts/#price) for the API call.
+
+The price is for one recipient, in one currency. An account without a price is left out of budgets in that currency, and the budget list names it.
+
+## Add a budget
+
+A budget belongs to an account, a project or a workspace. It counts for one calendar month.
+
+<Steps>
+
+1. Open **Sending > Quotas** and select **Budgets**.
+2. Select **Add budget**.
+3. Choose **Applies to**, enter **Amount for a month** and **Currency**.
+4. Set the **Time zone in which months begin**. **Already spent this month** is optional; without it the budget counts from now.
+5. Under **Hold back when the money is spent**, tick the classes to stop. Tick nothing to only watch.
+6. Select **Add**.
+
+</Steps>
+
+Over the API, with `quota.manage`:
+
+```bash
+curl http://localhost:8080/api/v1/budgets \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "owner": { "kind": "project", "id": "prj_..." },
+    "amount": { "micros": 50000000, "currency": "USD" },
+    "zone": "Europe/Berlin",
+    "stops": ["marketing"],
+    "spent_before_micros": 12000000
+  }'
+```
+
+This is 50 USD a month with 12 USD already spent. `micros` are millionths of the currency unit.
+
+## What happens at the limit
+
+| Classes | Effect |
+|---|---|
+| Listed in `stops` | The message waits, with the reason `budget_reached`, until the next month or until it expires |
+| All others | Sent as before and counted |
+
+<Aside type="caution">
+If you stop `otp`, `authentication` or `reset`, people who wait for a code cannot sign in until there is money again. The dashboard warns you.
+</Aside>
+
+Mail that waits goes on when you raise the amount, change the classes or delete the budget. Every attempt reserves its cost before it sends, so the limit is exact.
+
+## Watch it
+
+The budget list shows what is spent, what running attempts reserve, and a forecast for the end of the month, which starts after the first day. An [alert rule](../../dashboard/incidents/) called Budget reached opens at 100 percent.
+
+[Analytics](../../dashboard/analytics/#cost) shows the estimated cost by account.
+
+## Change or delete
+
+Select **Edit** to change the amount and the classes. The owner, currency and time zone stay. Over the API, `PUT /api/v1/budgets/{id}` with `If-Match` and `{ "amount_micros", "stops" }`, and `DELETE` with `If-Match`.
+
+Two limits to know:
+
+- When mail can go through a priced account that the installation shares, only a person who may see its price can see the amounts, or add or change the budget.
+- After a [restore](../../reference/backup/), a budget does not know what was spent since the backup.

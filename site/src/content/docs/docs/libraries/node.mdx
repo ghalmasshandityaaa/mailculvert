@@ -1,0 +1,248 @@
+---
+title: Node library
+description: Send from Node.js without a gateway.
+---
+
+import { Aside, Steps, TabItem, Tabs } from '@astrojs/starlight/components';
+
+The `mailculvert` library for Node.js sends through your own provider accounts, inside your application. It counts what each account sends, stays below its limits and goes on with the next account when one is full or fails. It has no dependencies and ships its TypeScript types.
+
+## Install
+
+Needs Node.js 22.13 or newer. The package is not on npm yet, so you build it from the repository. You need Git and pnpm 12. Installing straight from the GitHub URL with npm does not work, because the built files are not in the repository.
+
+<Steps>
+
+1. Build the package next to your application:
+
+   ```sh
+   git clone https://github.com/ghalmasshandityaaa/mailculvert-node
+   cd mailculvert-node
+   pnpm install
+   pnpm pack
+   cd ..
+   ```
+
+2. Install the file in your application. The path assumes that the two directories are side by side.
+
+   <Tabs syncKey="package-manager">
+   <TabItem label="npm">
+
+   ```sh
+   npm install ../mailculvert-node/mailculvert-0.1.0.tgz
+   ```
+
+   </TabItem>
+   <TabItem label="pnpm">
+
+   ```sh
+   pnpm add ../mailculvert-node/mailculvert-0.1.0.tgz
+   ```
+
+   </TabItem>
+   </Tabs>
+
+</Steps>
+
+After the first release, `npm install mailculvert` will work.
+
+## First message
+
+Start a local test mailbox. It takes mail on port 1025 and shows it at `http://localhost:8025`.
+
+```sh
+docker run --rm -p 127.0.0.1:1025:1025 -p 127.0.0.1:8025:8025 axllent/mailpit:v1.35.1
+```
+
+Save this as `first.mjs` and run it with `node first.mjs`.
+
+```js
+import { Mailculvert } from 'mailculvert';
+
+const mailculvert = new Mailculvert({
+  accounts: [{ provider: 'smtp', host: 'localhost', port: 1025, security: 'none', from: 'My App <hi@example.com>' }],
+});
+
+const result = await mailculvert.send({ to: 'ann@example.net', subject: 'Hello', text: 'Hi Ann' });
+console.log('sent through', result.account);
+```
+
+The message is in the mailbox, and the script printed the name of the account. The library also made the directory `.mailculvert` with its counts. `require('mailculvert')` works as well.
+
+## Sender and accounts
+
+Replace the test account with your own. The list is the order of preference.
+
+```ts
+import { Mailculvert } from 'mailculvert';
+
+export function createMailer(config: { gmailUser: string; gmailAppPassword: string; resendKey: string }) {
+  return new Mailculvert({
+    accounts: [
+      { provider: 'gmail', username: config.gmailUser, password: config.gmailAppPassword, from: 'My App <me@gmail.com>' },
+      { provider: 'resend', apiKey: config.resendKey, from: 'My App <hi@example.com>' },
+    ],
+  });
+}
+```
+
+Make one `Mailculvert` and use it everywhere. The library reads no environment variables and no configuration files: you pass the values in. A missing, empty or unknown field throws at once, and the error names the field.
+
+Every account takes these fields, next to those of its provider:
+
+| Field | |
+|---|---|
+| `provider` | Required. One of the [providers](#providers) |
+| `from` | Required. The sender that the provider has verified. `a@b.c`, `Name <a@b.c>` or `{ name, address }` |
+| `senders` | More addresses, or `'@example.com'`, that this account may send as |
+| `name` | Its name in results, events and the store |
+| `limits` | Replaces the built-in limits, such as `[{ max: 100, per: 'day', count: 'recipients' }]`. `[]` means no limit |
+| `weight` | A positive whole number for `round_robin`, 1 by default |
+| `baseUrl` | For providers over HTTPS: another scheme and host, for tests and regional hosts |
+
+`per` is `hour`, `day` or `month` (calendar, in UTC), or `24h` or `31d` (rolling). `count` is `recipients` (default) or `messages`.
+
+Without a `name`, an account is called after its provider, a Gmail account `gmail:<username>`, and an SMTP account `smtp@<host>` or `smtp:<username>@<host>`. Two accounts must not have the same name. The counts are kept under the name, so an account that you rename starts at zero.
+
+## Message fields
+
+| Field | |
+|---|---|
+| `to`, `cc`, `bcc` | One address or a list, 50 recipients in all. `to` is required |
+| `subject` | Required |
+| `text`, `html` | One of them or both |
+| `replyTo` | One address |
+| `headers` | An object of more header fields. Those that the library or a provider sets are refused |
+| `attachments` | `{ filename, content, contentType?, contentId? }`, with `content` as a string or bytes, 25 MB in all. With a `contentId` the HTML can show the file: `<img src="cid:logo">` |
+| `from` | Only accounts that may send as this address are used |
+| `accounts` | Use only the accounts with these names |
+| `idempotencyKey` | 1 to 256 visible ASCII characters. The same key is sent once within 24 hours |
+
+`send(message, { signal })` also takes an `AbortSignal`. It resolves with `id`, `account`, `provider`, `messageId` (if the provider gave one), `accepted`, `rejected`, `attempts` and `duplicate`. `rejected` lists recipients that the provider refused while it took the others. `attempts` says how each tried account did. `duplicate` is true when an earlier call with the same idempotency key sent the message.
+
+## Options
+
+| Option | Default | |
+|---|---|---|
+| `accounts` | required | In order of preference |
+| `strategy` | `'priority'` | `'priority'`: the order of the list. `'round_robin'`: the fewest messages in the last 24 hours, divided by `weight`. `'least_used'`: the most room below the limits |
+| `store` | files in `.mailculvert` | See [Stores](#stores) |
+| `timeout` | `60_000` | Milliseconds for a whole `send`, waiting for a short rate limit included. In the last 5 seconds (or the last half, if that is less) no account gets the message any more |
+| `onEvent` | none | Called with `{ type, id, account, provider, outcome, reason, at }`. `type` is `sent`, `attempt_failed`, `account_blocked`, `failed` or `store_error`. It never holds recipients, content or credentials. `send` does not wait for a promise that it returns |
+
+## Providers
+
+The limits are those of the free plans, counted in recipients unless it says otherwise. Set `limits` if yours differ.
+
+| `provider` | Fields | Built-in limits |
+|---|---|---|
+| `gmail` | `username`, `password` (an [app password](https://support.google.com/accounts/answer/185833)) | 500 in 24 hours |
+| `resend` | `apiKey` | 100 a day, 3000 a month |
+| `brevo` | `apiKey` | 300 in 24 hours |
+| `mailjet` | `apiKey`, `secretKey` | 200 in 24 hours, 6000 in 31 days |
+| `smtp2go` | `apiKey` | 200 in 24 hours, 1000 in 31 days |
+| `mailersend` | `apiKey` | 100 messages a day, 500 messages a month. At most 10 recipients each |
+| `postmark` | `apiKey` (the server token) | 100 in 31 days |
+| `mailgun` | `apiKey`, `domain`, `region` (`'us'`, default, or `'eu'`) | 100 in 24 hours |
+| `sendgrid` | `apiKey`, `region` (`'global'`, default, or `'eu'`) | 100 in 24 hours (trial) |
+| `smtp` | `host`, `port`, `username`, `password`, `security` | none |
+
+- For `smtp`, `security` is `'tls'` (default for port 465) or `'starttls'` (default otherwise, and then required). `'none'` works for this machine only. `username` and `password` are optional, but come together.
+- `gmail` and `smtp` use SMTP, and some free hosts block it. The others use HTTPS.
+- Brevo takes only [some types of files](https://developers.brevo.com/reference/send-transac-email) and no inline ones. Such a message goes to another account.
+- Mail that you send with the same account from elsewhere is not counted.
+
+## Stores
+
+The store holds the counts, and for idempotency keys the result of each message with its recipients. All applications that use one account must share one store, or together they go over its limits.
+
+| Where you run | Store |
+|---|---|
+| One machine with a disk that stays | Nothing to do: files in `.mailculvert` below the working directory. Or `fileStore('/var/lib/my-app/mail')`, or `sqliteStore('/var/lib/my-app/mail.db')` |
+| A host or serverless platform whose disk is wiped, or several machines | `postgresStore(pool)` or `mysqlStore(pool)` |
+| Tests | `memoryStore()`. It forgets everything on a restart |
+
+```ts
+import pg from 'pg';
+import { type AccountOptions, Mailculvert, postgresStore } from 'mailculvert';
+
+export function createMailer(accounts: AccountOptions[], databaseUrl: string) {
+  const store = postgresStore(new pg.Pool({ connectionString: databaseUrl }));
+  return new Mailculvert({ accounts, store });
+}
+```
+
+- `postgresStore` takes a `Pool` of `pg`, and `mysqlStore` a pool of `mysql2/promise` with autocommit on. Give them the pool, not a connection inside a transaction. You install the driver yourself.
+- The SQL stores create the table `mailculvert_state` if it is missing. `{ table: 'other_name' }` chooses another name.
+- `sqliteStore` uses the SQLite that is built into Node.js. Its directory must exist. Node.js 22 prints a warning about it.
+- `fileStore` works on local disks only, not on network disks (NFS, SMB) or synchronised folders. Give the directory to the store alone, and keep it out of what your web server publishes.
+- A store of your own is an object with `load(key)` and `save(key, value, expectedVersion)`. The type `Store` says what they promise.
+
+## Errors and sending later
+
+`send` rejects with a `MailculvertError` that has `code`, `message`, `attempts` and sometimes `retryAt`.
+
+| `code` | Meaning | Was it sent? |
+|---|---|---|
+| `invalid_config`, `invalid_message` | A mistake in the call | no |
+| `rejected` | Refused for good, by a provider or by every account | no |
+| `quota_exhausted` | Every usable account is at its limit. `retryAt` says when one is free | no |
+| `unavailable` | All accounts failed, are blocked or refuse a recipient for now. `retryAt` says when to try again | no |
+| `unknown` | The message was handed over and the answer was lost | maybe |
+| `in_progress` | The same idempotency key is being sent now | by the other call |
+| `idempotency_conflict` | The same key was used for other content | no |
+| `store` | The store cannot be read or written | no |
+
+The library never sends an `unknown` message again by itself. With a `resend` account it first repeats the same request up to twice with the same Resend idempotency key.
+
+There is no queue. To send later, use the job system that you have. Give each message an idempotency key, so that a job that runs twice sends it once.
+
+```ts
+import { type Mailculvert, MailculvertError, type Message } from 'mailculvert';
+
+export async function sendOrPostpone(
+  mailculvert: Mailculvert,
+  message: Message,
+  postpone: (message: Message, at: Date) => Promise<void>,
+) {
+  try {
+    await mailculvert.send(message);
+  } catch (error) {
+    if (!(error instanceof MailculvertError) || !error.retryAt) throw error;
+    await postpone(message, error.retryAt);
+  }
+}
+```
+
+When you abort the `signal` before anything was handed over, `send` rejects with the reason of the signal and nothing was sent. After the hand-over the error is `unknown`.
+
+## Check accounts and usage
+
+`verify()` signs in to each account and sends nothing. Read `reason` even when `ok` is true: it can say, for example, that a Mailgun domain is not verified. `usage()` tells what each account has used and has left.
+
+```ts
+import type { Mailculvert } from 'mailculvert';
+
+export async function report(mailculvert: Mailculvert) {
+  for (const { account, ok, reason } of await mailculvert.verify()) {
+    console.log(account, ok ? 'ok' : 'failed', reason);
+  }
+  for (const { account, limits, blockedUntil } of await mailculvert.usage()) {
+    for (const { used, remaining, per, resetsAt } of limits) {
+      console.log(account, per, { used, remaining, resetsAt, blockedUntil });
+    }
+  }
+}
+```
+
+## In a framework
+
+For NestJS there is a [module of its own](../nestjs/). In any other framework, make one `Mailculvert` when the application starts and pass it to the code that sends.
+
+## What it does not do
+
+<Aside type="note">
+The providers were tested against local servers that answer as documented, not yet against the real services.
+</Aside>
+
+No queue and no scheduled retries, no templates, no bounces or webhooks, no OAuth (so no personal Outlook and no Microsoft 365), no connection pooling, no dashboard. [Library or gateway](../) says what the gateway adds.

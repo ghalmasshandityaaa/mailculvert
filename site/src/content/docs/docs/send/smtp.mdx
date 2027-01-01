@@ -1,0 +1,209 @@
+---
+title: SMTP
+description: Point an application at the gateway without changing its code.
+---
+
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components'
+
+After this page a program that already sends mail over SMTP sends it through the gateway. You change its host, port, username and password.
+
+## Connection
+
+| Setting | Value |
+|---|---|
+| Host | the public host of the gateway, `localhost` until you set it |
+| Port 2525 | STARTTLS. You must send `STARTTLS` before you sign in |
+| Port 4650 | TLS from the first byte |
+| Sign-in | `AUTH PLAIN` or `AUTH LOGIN`, with an SMTP credential |
+
+There is no unencrypted mode and no sending without sign-in. The server offers `SIZE`, `PIPELINING`, `8BITMIME` and `ENHANCEDSTATUSCODES`.
+
+On first start the gateway makes a certificate of its own for `localhost`. Programs refuse it until you give them that certificate, as the [quickstart](../../start/quickstart/#send-from-your-application) shows. For other machines, use a [real certificate](../../run/production/).
+
+## Credentials
+
+In the dashboard, choose the project and environment in the bar at the top of the page, open **Credentials**, select **Create credential** and keep **SMTP submission**. **May send as** lists the sender addresses or domains. **Limits and delivery** holds allowed networks, an end date and the delivery mode.
+
+Over the API, with a [service account token](../../reference/identity/):
+
+```sh
+curl http://localhost:8080/api/v1/credentials \
+  -H "Authorization: Bearer $MAILCULVERT_SERVICE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "project_id": "prj_...",
+    "environment": "production",
+    "kind": "smtp",
+    "name": "shop",
+    "allowed_senders": ["@example.com"],
+    "allowed_classes": ["transactional"],
+    "allowed_networks": [],
+    "delivery_mode": "durable"
+  }'
+```
+
+The answer holds `username`, `secret` and `smtp_endpoint`. The secret is shown only once. `GET /api/v1/projects` lists the project IDs.
+
+## Who the message is from
+
+The envelope sender (`MAIL FROM`) and every address in the `From` and `Sender` header fields must be allowed for the credential, and also for the sending account. An address inside a display name counts too. `@example.com` does not cover `mail.example.com`. The empty sender `<>` needs **Also allow an empty sender**. `Reply-To` is not checked.
+
+## Class and expiry
+
+SMTP has no place for them, so put them in two header fields. The gateway removes both before it sends.
+
+```text
+X-Mailculvert-Class: otp
+X-Mailculvert-Expires: 2026-01-31T12:00:00Z
+```
+
+The class must be one that the credential allows. Any other `X-Mailculvert-` field is refused. See [Classes, schedule and expiry](../classes/). SMTP has no field for scheduling and no idempotency key.
+
+## Durable and synchronous delivery
+
+The credential decides when your program gets its answer to the message.
+
+| Mode | Dashboard label | The answer comes |
+|---|---|---|
+| `durable` (default) | As soon as the message is stored | `250 2.0.0 Accepted as msg_...` |
+| `synchronous` | After the first delivery attempt | after the providers answered, within 30 seconds |
+
+In synchronous mode the gateway can try another account within that time, but it does not keep a message to try later. You get `250` if at least one recipient was accepted, may have been accepted, or is still waiting. You get `451` if all failed and a later try may work, and `554` if every recipient was refused. After `451` your program sends the message again.
+
+Use `durable` unless your program must know the first result at once.
+
+## Limits
+
+| Limit | Value |
+|---|---|
+| Message size | 32 MiB, a setting from 64 KiB to 100 MiB |
+| Recipients per message | 1,000 |
+| Line length in the message | 998 bytes, with CR LF line ends |
+| Header section | 128 KiB |
+| Sessions | 512 together, 64 from one address |
+| Failed sign-ins | 3 in one session, 20 from one address in 10 minutes |
+| Idle time | 60 seconds until sign-in, then 5 minutes for a command and 3 minutes between pieces of data |
+
+The session and time limits are [settings](../../run/configuration/). To switch SMTP off altogether, open **Email sources** and select **Turn on or off**.
+
+## Settings for common programs
+
+Each example uses STARTTLS on port 2525, a host `mail.example.com` with a real certificate, and a sender that the credential allows.
+
+<Tabs>
+<TabItem label="Nodemailer">
+
+```js
+const transport = nodemailer.createTransport({
+  host: 'mail.example.com',
+  port: 2525,
+  secure: false, // true for port 4650
+  requireTLS: true,
+  auth: { user: process.env.MAILCULVERT_USER, pass: process.env.MAILCULVERT_PASSWORD },
+})
+```
+
+</TabItem>
+<TabItem label="Django">
+
+Django 6.1 and later:
+
+```python title="settings.py"
+MAILERS = {
+    "default": {
+        "BACKEND": "django.core.mail.backends.smtp.EmailBackend",
+        "OPTIONS": {
+            "host": "mail.example.com",
+            "port": 2525,
+            "username": os.environ["MAILCULVERT_USER"],
+            "password": os.environ["MAILCULVERT_PASSWORD"],
+            "use_tls": True,
+        },
+    }
+}
+```
+
+Earlier versions use `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD` and `EMAIL_USE_TLS = True`.
+
+</TabItem>
+<TabItem label="Laravel">
+
+```ini title=".env"
+MAIL_MAILER=smtp
+MAIL_HOST=mail.example.com
+MAIL_PORT=4650
+MAIL_SCHEME=smtps
+MAIL_USERNAME=<username>
+MAIL_PASSWORD=<password>
+```
+
+`MAIL_SCHEME` exists from Laravel 11.
+
+</TabItem>
+<TabItem label="Spring Boot">
+
+```properties title="application.properties"
+spring.mail.host=mail.example.com
+spring.mail.port=2525
+spring.mail.username=${MAILCULVERT_USER}
+spring.mail.password=${MAILCULVERT_PASSWORD}
+spring.mail.properties.mail.smtp.auth=true
+spring.mail.properties.mail.smtp.starttls.enable=true
+spring.mail.properties.mail.smtp.starttls.required=true
+```
+
+</TabItem>
+<TabItem label="WordPress">
+
+WordPress has no SMTP settings of its own. In an SMTP plugin such as WP Mail SMTP, choose **Other SMTP** and set:
+
+| Field | Value |
+|---|---|
+| SMTP Host | `mail.example.com` |
+| Encryption | TLS (this is STARTTLS) |
+| SMTP Port | `2525` |
+| Authentication | on, with username and password |
+| From Email | an allowed sender, and force it for all mail |
+
+</TabItem>
+<TabItem label="Postfix">
+
+Postfix hands all its mail to the gateway (smart host):
+
+```ini title="/etc/postfix/main.cf"
+relayhost = [mail.example.com]:2525
+smtp_sasl_auth_enable = yes
+smtp_sasl_password_maps = texthash:/etc/postfix/sasl_passwd
+smtp_sasl_security_options = noanonymous
+smtp_tls_security_level = secure
+smtp_tls_CAfile = /etc/ssl/certs/ca-certificates.crt
+```
+
+```text title="/etc/postfix/sasl_passwd (mode 600)"
+[mail.example.com]:2525 <username>:<password>
+```
+
+The credential must allow every sender that Postfix uses, including system users. Bounces of Postfix have an empty sender.
+
+</TabItem>
+</Tabs>
+
+<Aside>
+
+The Nodemailer, Django and Postfix settings were tried against the gateway. The others follow the documentation of their programs and were not tried.
+
+</Aside>
+
+## Replies
+
+| Reply | Meaning |
+|---|---|
+| `250 2.0.0 Accepted as msg_...` | Stored. It will be sent |
+| `530 5.7.0` | Send `STARTTLS` and sign in first |
+| `535 5.7.8` | Wrong username or password, a revoked or expired credential, or a network that it does not allow |
+| `550 5.7.1` | Sender, `From` address, class or recipient not allowed |
+| `552 5.3.4` | Message too large |
+| `451` | Temporary. Your program should try again later |
+| `421` | The server closes the session. Try again later |
+
+[Errors](../../errors/) lists every code and what to do.

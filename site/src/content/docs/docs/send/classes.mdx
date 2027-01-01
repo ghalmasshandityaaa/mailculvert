@@ -1,0 +1,88 @@
+---
+title: Classes, schedule and expiry
+description: Say how urgent a message is and when it is too late.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components'
+
+After this page a one-time code passes before a newsletter, a message can be sent later, and a message that is too late is not sent at all.
+
+## Classes
+
+Each message has one class.
+
+| Class | For | Expires after | Urgent |
+|---|---|---|---|
+| `otp` | one-time codes | 10 minutes | yes |
+| `authentication` | sign-in links | 15 minutes | yes |
+| `reset` | password resets | 1 hour | yes |
+| `transactional` | receipts, order mail | 4 days | |
+| `notification` | activity notices | 1 day | |
+| `marketing` | bulk mail | 4 days | |
+
+The class decides:
+
+- **Priority.** Some workers are kept free for urgent classes. Among waiting mail, the gateway takes urgent, transactional, notification and marketing in a ratio of 8 to 4 to 2 to 1, so that no class starves.
+- **The default expiry.**
+- **What you can rule.** [Routing rules](../../route/routing/) can choose by class, a [budget](../../route/budgets/) stops only the classes that you name, and the [queue](../../dashboard/queue/) can pause one class.
+
+A credential or source lists the classes that it may use. Only a member with the permission for urgent classes can allow `otp`, `authentication` or `reset`.
+
+## Set the class
+
+| Way in | How |
+|---|---|
+| REST, JSON | `"class": "otp"` |
+| REST, raw MIME | `?class=otp`, or the header field |
+| SMTP | header field `X-Mailculvert-Class: otp` |
+| Sources | `"class": "otp"` in the message |
+
+Without a class, REST takes the only class of the key, and otherwise `transactional`. SMTP takes `transactional`, or the most urgent class of the credential when it may not use `transactional`. A class that is not allowed is refused.
+
+## Expiry
+
+After its expiry a message is not tried any more, and its recipients that did not get it show **Expired**. Set it when a late email is useless or confusing.
+
+<Tabs syncKey="lang">
+<TabItem label="curl">
+
+```sh
+curl http://localhost:8080/v1/messages \
+  -H "Authorization: Bearer $MAILCULVERT_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "from": { "address": "shop@example.com" },
+    "to": [{ "address": "ann@example.net" }],
+    "subject": "Your code",
+    "text": "Your code is 493021.",
+    "class": "otp",
+    "expires_at": "2099-01-31T12:00:00Z"
+  }'
+```
+
+The key must allow `otp`.
+
+</TabItem>
+<TabItem label="Python (SMTP)">
+
+```python
+message["X-Mailculvert-Class"] = "otp"
+message["X-Mailculvert-Expires"] = "2099-01-31T12:00:00Z"
+```
+
+</TabItem>
+</Tabs>
+
+A time that has passed is refused.
+
+## Send later
+
+`send_at` holds a message until that time. It works over REST and in [sources](../sources/), not over SMTP.
+
+```json
+"send_at": "2099-01-31T08:00:00Z"
+```
+
+- `expires_at` must be later than `send_at`. Without it, the expiry counts from `send_at`.
+- A key with [synchronous delivery](../smtp/#durable-and-synchronous-delivery) cannot schedule.
+- To withdraw a scheduled message, open it under **Messages** and select **Cancel**. Over the API, `POST /api/v1/messages/{id}/cancel` with a [service account token](../../reference/identity/).

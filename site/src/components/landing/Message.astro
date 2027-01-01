@@ -1,0 +1,68 @@
+---
+// The sentences are those of crates/mailculvert-app/src/admin/timeline.rs, the states and reasons those of the dashboard.
+import Tabs from './Tabs.astro'
+
+const icons = {
+  good: 'M20 6 9 17l-5-5',
+  delivered: 'M18 6 7 17l-5-5M22 10l-7.500 7.500L13 16',
+  unclear: 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20M9.090 9a3 3 0 0 1 5.830 1c0 2-3 3-3 3M12 17h.01',
+}
+const cases = [
+  {
+    name: 'Delivered',
+    steps: [
+      ['09:41:07.312', 'Accepted over the REST API and stored', 'The application has its answer now: 202.'],
+      ['09:41:07.348', 'Sent to Resend', 'Selected by: Priority. Not eligible: Brevo, quota exhausted.'],
+      ['09:41:07.561', 'Resend accepted it for 1 recipient', 'The provider took it over. That is not a delivery yet.'],
+      ['09:41:11.904', 'The provider reports a delivery to 1 recipient', 'From a signed webhook of the provider.'],
+    ],
+    state: 'Delivered', icon: icons.delivered, tone: 'success',
+    end: 'Only a report from the provider leads to this state.',
+  },
+  {
+    name: 'Refused, then sent',
+    steps: [
+      ['14:02:30.118', 'Accepted over SMTP and stored', 'The application has its answer now: 250.'],
+      ['14:02:30.151', 'Sent to Postmark', 'Selected by: Round robin. Next if it fails: Amazon SES.'],
+      ['14:02:30.402', 'Postmark refused it for now, trying Amazon SES', 'Temporary rejection'],
+      ['14:02:30.447', 'Sent to Amazon SES', 'Not eligible: Postmark, already tried.'],
+      ['14:02:30.690', 'Amazon SES accepted it for 1 recipient', 'Nothing for your application to do.'],
+    ],
+    state: 'Accepted by provider', icon: icons.good, tone: 'success',
+    end: 'It stays so until the provider reports a delivery or a bounce.',
+  },
+  {
+    name: 'Connection lost',
+    steps: [
+      ['18:20:44.006', 'Accepted from the source orders and stored', 'It came from a queue in RabbitMQ.'],
+      ['18:20:44.039', 'Sent to Mailgun', 'Selected by: Lowest latency.'],
+      ['18:20:54.052', 'Connection to Mailgun lost after hand-over, held to avoid a duplicate', 'Mailgun may have the message or not, so the gateway does not send it again.'],
+    ],
+    state: 'Outcome unknown', icon: icons.unclear, tone: 'warning',
+    end: 'A report from Mailgun settles it, or a person decides: mark it as accepted, or send it again and accept that it may arrive twice.',
+  },
+]
+---
+<section class="act message" data-form="pipe">
+  <div class="message-body" data-bank="right">
+    <h2 class="mask" data-quiet>See what happened to each message</h2>
+    <p class="lead" data-quiet>Three examples, in the words of the dashboard. The names and times are made up.</p>
+    <Tabs id="case" label="Example" names={cases.map(({ name }) => name)} />
+    <div class="cases" data-quiet>
+      {cases.map(({ name, steps, state, icon, tone, end }, i) => (
+        <div role="tabpanel" id={`case-${i}`} aria-labelledby={`case-tab-${i}`} data-label={name} data-on={i === 0 ? '' : undefined}>
+          <ol class="steps">
+            {steps.map(([at, what, why]) => (
+              <li><i aria-hidden="true"></i><time>{at}</time><div><p>{what}</p><p class="why">{why}</p></div></li>
+            ))}
+            <li class="end">
+              <i aria-hidden="true"></i>
+              <span class="state" style={`color: var(--${tone})`}><svg aria-hidden="true" viewBox="0 0 24 24"><path d={icon} /></svg>{state}</span>
+              <p class="why">{end}</p>
+            </li>
+          </ol>
+        </div>
+      ))}
+    </div>
+  </div>
+</section>

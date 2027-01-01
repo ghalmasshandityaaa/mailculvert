@@ -1,0 +1,20 @@
+{
+  "name": "mailculvert-site",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "sync": "node scripts/sync-docs.mjs",
+    "index": "test -e dist/pagefind/pagefind.js || astro build --force || echo 'The build failed, so the search has no index yet'",
+    "dev": "pnpm sync && pnpm index && astro dev",
+    "build": "pnpm sync && astro build --force && node scripts/check-links.mjs",
+    "preview": "astro preview"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "^0.43.4",
+    "@fontsource-variable/public-sans": "^6.0.2",
+    "@fontsource/ibm-plex-mono": "^6.0.2",
+    "astro": "^7.5.5",
+    "sharp": "^0.35.6"
+  }
+}

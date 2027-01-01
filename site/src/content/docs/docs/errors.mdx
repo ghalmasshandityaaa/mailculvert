@@ -1,0 +1,138 @@
+---
+title: Errors
+description: Problem codes of REST, the SMTP replies for the same causes, and how to find a request.
+---
+
+After this page you can read an error, decide whether to repeat the request, and find the request in the gateway.
+
+## Read a problem document
+
+REST errors are `application/problem+json` (RFC 9457):
+
+```json
+{
+  "type": "urn:mailculvert:problem:sender_not_authorized",
+  "title": "The sender address is not allowed for this credential.",
+  "status": 403,
+  "code": "sender_not_authorized",
+  "detail": "The sender address is not allowed for this credential.",
+  "request_id": "req_01mb6t1a16e5ht8neejqc5zdqp",
+  "retryable": false,
+  "errors": []
+}
+```
+
+- Branch on `code`. It is stable. `title` and `detail` are texts for people.
+- `retryable` says whether the same request, unchanged, can succeed later. When the gateway knows how long to wait, it sends `Retry-After` in seconds.
+- `errors` lists the wrong fields, each with `path`, its own `code` and a `message`. An invalid recipient over REST is `validation_failed` with the field code `recipient_invalid`:
+
+```json
+"errors": [{ "path": "to[0].address", "code": "recipient_invalid", "message": "This is not a valid address." }]
+```
+
+A batch answers 207, and each item has its own `status` and `error`. A synchronous submission that was not accepted for everybody answers 207 with a verdict, not a problem document. See [REST](../send/rest/) and [outcomes](../send/outcomes/).
+
+When you repeat a submission, send the same [`Idempotency-Key`](../send/idempotency/). Then the gateway does not send twice.
+
+## Codes for submission and management
+
+| Code | Status | Repeat helps | What to do |
+|---|---|---|---|
+| `authentication_required` | 401 | no | Send the API key, token or session |
+| `authentication_failed` | 401 | no | Check the key. It may be revoked, expired or limited to other networks |
+| `permission_denied` | 403 | no | Give the credential or role the right. Also: a message class it may not use, a missing CSRF token, or plain HTTP with `https_redirect` |
+| `input_disabled` | 403 | no | An administrator switched off submission over REST. Ask them |
+| `verification_required` | 403 | after you verify | Confirm your password or second factor (`POST /api/v1/session/verify`) |
+| `not_found` | 404 | no | Check the ID and your scope. A 405 also uses this code: wrong method, see the `Allow` header |
+| `conflict` | 409 or 412 | no | 412: somebody changed it; load it again and use the new `version`. 409: the state does not allow it, see `detail` |
+| `validation_failed` | 422 | no | Fix the fields in `errors` |
+| `idempotency_conflict` | 422 | no | The key was used with a different message. Use a new key |
+| `sender_not_authorized` | 403 | no | Use an allowed sender of the credential |
+| `from_not_authorized` | 403 | no | An address in `From` or `Sender` is not an allowed sender |
+| `recipient_invalid` | 422 | no | Only from webhook sources. Fix the address |
+| `recipient_suppressed` | 422 | no | Every recipient is on the suppression list. See [suppressions](../route/suppressions/) |
+| `too_many_recipients` | 422 | no | Send fewer recipients for each message |
+| `message_too_large` | 413 | no | Make the message smaller, or raise the limit |
+| `message_malformed` | 422 | no | Fix the MIME. `detail` says what is wrong |
+| `policy_denied` | 403 | no | A header controls the provider, such as `X-SES-*`, or the message passed too many servers |
+| `rate_limited` | 429 | yes | Wait for `Retry-After`. Sign-in, domain checks, certificate orders, live updates and provider events have limits |
+| `capacity_exhausted` | 503 | yes | Wait and repeat. Too many requests at once, or a body that arrived too slowly |
+| `storage_unavailable` | 503 | yes | Check the database and disk space. A message may already be stored: repeat only with the same key |
+| `shutting_down` | 503 | yes | Another gateway, or this one after its restart, takes it |
+| `internal` | 500 | yes | Repeat with the same key. Report it with the `request_id` |
+
+## Codes of management actions
+
+These have their own `code`. None is retryable.
+
+| Code | Status | What to do |
+|---|---|---|
+| `account_test_failed` | 422 | The new account settings failed the test. Nothing changed; `detail` names the step |
+| `last_account` | 409 | It is the last account that can send. Send `acknowledge_last_account: true` to do it anyway |
+| `last_project` | 409 | Restore or create another project first |
+| `last_input` | 409 | Enable another input in the same change |
+| `last_administrator` | 409 | Give the super administrator role to somebody else first |
+| `channel_in_use` | 409 | Remove the channel from the rules in `detail` first |
+| `version_retired` | 409 | The key version no longer opens anything. Use another |
+| `version_active` | 409 | Activate another key version first |
+| `version_not_everywhere` | 409 | Copy the key file to every gateway and wait 15 seconds |
+| `version_needed` | 409 | Data is still being wrapped again. Wait, then retry |
+| `restart_first` | 409 | Restart every gateway, then retire the version |
+| `older_database` | 409 | Delete the data of the database before the last move first |
+| `keys_open_elsewhere` | 409 | Retire the key in the dashboard, or stop every other gateway |
+
+A signed webhook source (`POST /v1/sources/{id}/messages`) answers every refusal of a signed message with 422, and `code` says why.
+
+## SMTP replies
+
+SMTP replies are `code enhanced-code text`. A 4xx reply means: try again later. A 5xx reply means: do not repeat the message unchanged.
+
+| Cause | Reply |
+|---|---|
+| No STARTTLS before the command | `530 5.7.0` An encrypted connection is required. |
+| No sign-in | `530 5.7.0` Authentication is required. |
+| Wrong, revoked or expired password | `535 5.7.8` The credentials are not valid. |
+| Sign-in cannot be checked now | `454 4.7.0` Sign-in is not possible at the moment. |
+| Sender or `From` not allowed | `550 5.7.1` |
+| Message class not allowed | `550 5.7.1` Permission denied. |
+| Invalid recipient address | `501 5.1.3` |
+| All recipients suppressed | `550 5.7.1` The recipient is on the suppression list. |
+| Too many recipients | `452 4.5.3` |
+| Message too large | `552 5.3.4` |
+| Malformed message | `554 5.6.0`, with what is wrong |
+| Header that controls the provider | `550 5.7.1` |
+| Mail loop | `554 5.4.6` |
+| Database, disk or gateway problem | `451 4.3.0` |
+| Server at capacity | `451 4.3.2`, or `421 4.3.2` when there are too many connections |
+| Shutting down | `421 4.3.2` |
+| Too many errors or failed sign-ins | `421 4.7.0`, then the connection closes |
+| Client too slow | `421 4.4.2`, or `421 4.7.0` before sign-in |
+
+With a credential for synchronous delivery, the answer comes after the attempt: `250` with `Accepted as msg_...` when the message is or may be on its way (it says how many recipients failed), `451` when it could not be delivered now and was not kept, `554` when every recipient was refused.
+
+`quota_exhausted` and `no_eligible_route` are not REST problems. A message that waits for a quota or an account is accepted first. Its timeline says why it waits; see [states](../states/).
+
+## Find a request
+
+Every answer has `X-Request-Id`, and a problem document repeats it as `request_id`. The dashboard shows it under an error message.
+
+A refused request is only in the log:
+
+```sh
+docker compose logs mailculvert | grep req_01mb6syajvepmaz26ddnv3y88m
+```
+
+```json
+{"timestamp":"2026-12-31T19:41:30.075880Z","level":"INFO","event":"http.request","request":"req_01mb6syajvepmaz26ddnv3y88m","method":"POST","route":"/v1/messages","status":401,"millis":0,"target":"mailculvert_http::edge"}
+```
+
+Log level `info` or finer is needed for 4xx requests. **Gateway log** in the dashboard holds the latest events.
+
+For an accepted message, search by the request ID in **Messages**, or:
+
+```sh
+curl -sS "https://mail.example.com/api/v1/messages?q=req_01mb6t1a3kfn1vy10vewk11kke" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+You may send your own `X-Request-Id`, up to 128 visible ASCII characters. The gateway stores it with the submission, but neither the dashboard nor the API searches or shows it. So log the ID that the gateway returns.

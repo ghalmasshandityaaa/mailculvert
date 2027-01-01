@@ -1,0 +1,104 @@
+---
+title: Attachments and pictures
+description: Files and inline pictures in JSON.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components'
+
+After this page you can send files with a message, and show a picture inside its HTML.
+
+## Fields
+
+`attachments` is a list of up to 50 entries.
+
+| Field | Required | Rules |
+|---|---|---|
+| `name` | yes | File name with extension, 1 to 200 bytes, no path and none of `< > : " / \ \| ? *` |
+| `content_type` | yes | Such as `application/pdf`, without parameters |
+| `content` | yes | Base64 in one line, with padding |
+| `content_id` | | For a picture in `html`. 1 to 127 letters, digits or `. - _ @ +`, without `<` and `>`. Each one once |
+
+A wrong field is answered with `422` and its path, such as `attachments[0].name`.
+
+## Send a file
+
+<Tabs syncKey="lang">
+<TabItem label="curl">
+
+```sh
+curl http://localhost:8080/v1/messages \
+  -H "Authorization: Bearer $MAILCULVERT_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "from": { "address": "shop@example.com" },
+    "to": [{ "address": "ann@example.net" }],
+    "subject": "Your receipt",
+    "text": "The receipt is attached.",
+    "attachments": [{
+      "name": "receipt.pdf",
+      "content_type": "application/pdf",
+      "content": "'"$(base64 < receipt.pdf | tr -d '\n')"'"
+    }]
+  }'
+```
+
+For large files, write the JSON to a file and send it with `--data-binary @message.json`, because a command line has a length limit.
+
+</TabItem>
+<TabItem label="Python">
+
+```python title="send_file.py"
+import base64, json, os, urllib.request
+
+with open("receipt.pdf", "rb") as file:
+    content = base64.b64encode(file.read()).decode()
+
+body = json.dumps({
+    "from": {"address": "shop@example.com"},
+    "to": [{"address": "ann@example.net"}],
+    "subject": "Your receipt",
+    "text": "The receipt is attached.",
+    "attachments": [{"name": "receipt.pdf", "content_type": "application/pdf", "content": content}],
+}).encode()
+
+request = urllib.request.Request("http://localhost:8080/v1/messages", data=body, headers={
+    "Authorization": f"Bearer {os.environ['MAILCULVERT_KEY']}",
+    "Content-Type": "application/json",
+})
+with urllib.request.urlopen(request) as response:
+    print(response.read().decode())
+```
+
+</TabItem>
+</Tabs>
+
+## Show a picture in the text
+
+Give the file a `content_id` and use it in `html` as `cid:`. A `content_id` needs `html`.
+
+```json
+{
+  "from": { "address": "shop@example.com" },
+  "to": [{ "address": "ann@example.net" }],
+  "subject": "Welcome",
+  "text": "Welcome to Example Shop.",
+  "html": "<p><img src=\"cid:logo\" alt=\"Example Shop\"> Welcome.</p>",
+  "attachments": [
+    { "name": "logo.png", "content_type": "image/png", "content": "iVBORw0KGgo=", "content_id": "logo" }
+  ]
+}
+```
+
+Replace the value of `content` with your whole picture.
+
+## Size
+
+The limit counts the finished message, 32 MiB unless you change it. A file counts as Base64 with line ends, about 37 percent more than the file itself.
+
+## Providers that cannot carry a file
+
+Not every provider takes every file, shows inline pictures, or keeps a `bcc` recipient hidden. Such an account is left out of routing for that message. The simulator then shows the reason `needs_attachments` or `needs_hidden_recipients`. If no account is left, the message waits and expires. See [Providers](../../reference/providers/) and [Routing](../../route/routing/).
+
+## Other ways to send files
+
+Over [SMTP](../smtp/) and as [raw MIME](../rest/#raw-mime), attachments are part of the message that you build. [Sources](../sources/) take files only inside raw MIME (`mime_base64` or an envelope attribute): their structured `content` has no `attachments` field.

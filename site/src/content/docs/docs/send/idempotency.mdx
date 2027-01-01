@@ -1,0 +1,59 @@
+---
+title: Safe repeats
+description: Send again after a timeout without a second email.
+---
+
+After this page your application can repeat a request after a timeout or a crash, and the recipient still gets one email.
+
+## The problem
+
+Your application sends a message and gets no answer. The gateway may have stored it, or not. If you send again without a key, you may send the email twice. If you do not send again, you may lose it.
+
+## The key
+
+Send `Idempotency-Key` with `POST /v1/messages`. Make it from what the email is about, such as `order-1042-receipt`, so that your application builds the same key when it tries again. Do not use a new random value for each attempt.
+
+```sh
+curl http://localhost:8080/v1/messages \
+  -H "Authorization: Bearer $MAILCULVERT_KEY" \
+  -H "Idempotency-Key: order-1042-receipt" \
+  -H "Content-Type: application/json" \
+  -d '{ "from": { "address": "shop@example.com" }, "to": [{ "address": "ann@example.net" }],
+        "subject": "Your receipt", "text": "Thank you for your order." }'
+```
+
+| You send | You get |
+|---|---|
+| A new key | `202`, and the message is stored |
+| The same key, the same request | `202` with the same `submission_id` and `message_id`. Nothing is sent again |
+| The same key, another request | `422` with the code `idempotency_conflict` |
+
+- A key has 1 to 255 printable ASCII characters. Quotes around it are allowed.
+- It works for 24 hours.
+- It counts within one project and environment, and separately for REST and for sources. The same key sent both ways gives two emails.
+- The request is compared as a whole: sender, recipients, options and content.
+- A refused request does not use up the key. Correct it and send it again.
+
+## Batches
+
+The key of `POST /v1/messages/batch` covers each message by its position. When you repeat a batch, the messages that were accepted return their first IDs, and the others are tried again. Keep the same messages in the same order. The key of a batch has at most 252 characters.
+
+## When to repeat
+
+Repeat with the same key and a growing wait when:
+
+- you got no answer, because of a timeout or a broken connection;
+- the status is `429` or `503`. Keep the `Retry-After` header if there is one;
+- an error says `"retryable": true`.
+
+The answer `503` with the detail that storage failed while it accepted the message means that the message may be delivered. Repeat it only with the same key.
+
+## Synchronous keys
+
+A repeated request returns `202` with `"delivery": null`, also when the first attempt failed. The gateway does not try again for it. To send a message that was reported as not sent, use a new key. After the verdict `uncertain`, do not send it again before you have checked.
+
+## Other ways in
+
+- **SMTP has no key.** When a program gets no reply after the data and sends again, the message is stored twice.
+- **[Sources](../sources/)** recognize a redelivery by the identity that the broker or table gives. A producer that may publish one message twice adds `idempotency_key` to the message.
+- **After the gateway accepted a message**, its own retries are safe: an attempt with an unclear result is [held](../../start/how-it-works/#unclear-results-are-held) and not repeated on its own.

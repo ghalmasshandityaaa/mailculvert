@@ -1,0 +1,33 @@
+---
+import { Picture } from 'astro:assets'
+import type { ImageMetadata } from 'astro'
+import Tabs from './Tabs.astro'
+
+const files = import.meta.glob<{ default: ImageMetadata }>('../../assets/dashboard/*.png', { eager: true })
+const views = [
+  ['overview', 'Overview', 'The overview: what came in, which account sent it and what needs a decision'],
+  ['messages', 'Messages', 'The list of messages with their states'],
+  ['message', 'One message', 'One message with its timeline and its attempts'],
+  ['routing', 'Routing', 'The routing rules and pools of accounts'],
+  ['quotas', 'Quotas', 'The quotas of the accounts and what is left of them'],
+  ['analytics', 'Analytics', 'Charts of the mail that was sent'],
+] as const
+const shot = (name: string, theme: string) => files[`../../assets/dashboard/${name}-${theme}.png`]!.default
+---
+<section class="act dashboard" data-form="pipe">
+  <div class="dashboard-head">
+    <h2 class="mask" data-quiet>The dashboard comes with it</h2>
+    <p class="lead" data-quiet>It is part of the program. Find a message, change the rules, watch the quotas and decide what happens to unclear results.</p>
+  </div>
+  <Tabs id="view" label="View of the dashboard" names={views.map(([, label]) => label)} />
+  <div class="views" data-bank="center">
+    {views.map(([name, label, alt], i) => (
+      <div role="tabpanel" id={`view-${i}`} aria-labelledby={`view-tab-${i}`} data-label={label} data-on={i === 0 ? '' : undefined}>
+        {['light', 'dark'].map((theme) => (
+          <Picture src={shot(name, theme)} alt={alt} class={`shot ${theme}`} formats={['avif', 'webp']} fallbackFormat="webp" widths={[720, 1080, 1440, 2160, 2880]} sizes="(max-width: 799px) 180vw, min(94vw, 1320px)" loading="lazy" decoding="async" />
+        ))}
+      </div>
+    ))}
+  </div>
+  <p class="small" data-quiet>Demo installation with sample data</p>
+</section>

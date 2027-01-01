@@ -1,0 +1,145 @@
+---
+title: REST
+description: Send one message or a batch over HTTP.
+---
+
+import { Aside } from '@astrojs/starlight/components'
+
+After this page you can send one message, a batch or a raw MIME message over HTTP, and ask what became of it.
+
+## The API key
+
+In the dashboard, choose the project and environment at the top of the side menu, open **Credentials**, select **Create credential** and choose **REST submission**. Over the API, `POST /api/v1/credentials` with `"kind": "api"`, as for [SMTP](../smtp/#credentials).
+
+Send the key with every request as `Authorization: Bearer <key>`. A key works only in its project and environment. **Developer tools** in the dashboard has examples and a form that sends.
+
+## Send one message
+
+```sh
+curl http://localhost:8080/v1/messages \
+  -H "Authorization: Bearer $MAILCULVERT_KEY" \
+  -H "Idempotency-Key: order-1042-receipt" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "from": { "address": "shop@example.com", "name": "Example Shop" },
+    "to": [{ "address": "ann@example.net" }],
+    "subject": "Your receipt",
+    "text": "Thank you for your order.",
+    "html": "<p>Thank you for your order.</p>"
+  }'
+```
+
+```json
+{ "submission_id": "sub_...", "message_id": "msg_...", "delivery": null }
+```
+
+Keep the `message_id`. Send an [`Idempotency-Key`](../idempotency/), so that you can repeat a request without sending twice.
+
+## Request fields
+
+Unknown fields are refused. A mailbox is `{ "address": "...", "name": "..." }`, and `name` may be left out.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `from` | mailbox | yes | Must be an allowed sender of the key and of the account |
+| `to`, `cc` | mailboxes | at least one of `to`, `cc`, `bcc` | |
+| `bcc` | mailboxes | | Gets the message, is not named in it |
+| `reply_to` | mailboxes | | |
+| `subject` | string | yes | At most 998 bytes, no control characters |
+| `text`, `html` | string | at least one | |
+| `headers` | list of `{ name, value }` | | Each name once. See below |
+| `attachments` | list | | Up to 50. See [Attachments](../attachments/) |
+| `class` | string | | Default: the only class of the key, or else `transactional`. See [Classes](../classes/) |
+| `send_at` | RFC 3339 time | | Send later |
+| `expires_at` | RFC 3339 time | | Give up after this. The default depends on the class |
+
+The gateway sets some header fields itself and refuses them in `headers`: `From`, `To`, `Cc`, `Bcc`, `Reply-To`, `Sender`, `Subject`, `Date`, `Message-ID`, `MIME-Version`, `Return-Path`, `Delivered-To`, `Received`, `Received-SPF`, `Authentication-Results`, `DKIM-Signature`, `DomainKey-Signature` and everything that begins with `Content-`, `Resent-`, `ARC-` or `X-Mailculvert-`.
+
+A message has at most 1,000 recipients and, by default, 32 MiB.
+
+## Batch
+
+`POST /v1/messages/batch` takes 1 to 100 structured messages. Each one is accepted or refused on its own.
+
+```sh
+curl http://localhost:8080/v1/messages/batch \
+  -H "Authorization: Bearer $MAILCULVERT_KEY" \
+  -H "Idempotency-Key: statements-2026-07" \
+  -H "Content-Type: application/json" \
+  -d '{ "messages": [
+    { "from": { "address": "shop@example.com" }, "to": [{ "address": "ann@example.net" }],
+      "subject": "Your statement", "text": "Hello Ann." },
+    { "from": { "address": "shop@example.com" }, "to": [{ "address": "bob@example.org" }],
+      "subject": "Your statement", "text": "Hello Bob." }
+  ] }'
+```
+
+The answer is `202` when all were stored and `207` otherwise. `items` has one entry per message, in your order, with the `status` it would have got alone, and `result` or `error`. The idempotency key covers each message by its position, so keep the order when you repeat.
+
+## Raw MIME
+
+Send a finished message with `Content-Type: message/rfc822`. The envelope goes into two headers, and `class`, `send_at` and `expires_at` into the query. Lines must end with CR LF.
+
+```sh
+printf 'From: shop@example.com\r\nTo: ann@example.net\r\nSubject: Raw\r\n\r\nHello.\r\n' > message.eml
+
+curl "http://localhost:8080/v1/messages?class=notification" \
+  -H "Authorization: Bearer $MAILCULVERT_KEY" \
+  -H "Content-Type: message/rfc822" \
+  -H "X-Envelope-From: shop@example.com" \
+  -H "X-Envelope-To: ann@example.net,archive@example.com" \
+  --data-binary @message.eml
+```
+
+`X-Envelope-From: <>` means no sender. The key must allow that.
+
+## Responses
+
+| Status | Meaning |
+|---|---|
+| `202` | Stored. It will be sent |
+| `200` | Synchronous key: accepted by the provider for every recipient |
+| `207` | Synchronous key: not accepted for everybody |
+| `401` | Missing, wrong, revoked or expired key |
+| `403` | Sender, `From` address or class not allowed, or REST is switched off (`input_disabled`) |
+| `413` | Too large |
+| `422` | Something in the request is wrong |
+| `429`, `503` | Try again later. `Retry-After` says when, if the gateway knows |
+
+`202` does not mean delivered. A key with [synchronous delivery](../smtp/#durable-and-synchronous-delivery) returns `delivery`:
+
+```json
+{ "submission_id": "sub_...", "message_id": "msg_...",
+  "delivery": { "verdict": "sent", "recipients": [
+    { "id": "rcp_...", "state": "provider_accepted", "smtp_code": 250, "enhanced_code": "2.0.0" } ] } }
+```
+
+`verdict` is `sent`, `partial`, `rejected` or `uncertain`. After `uncertain` the provider may have the message, so do not send it again.
+
+Errors are `application/problem+json`. Test `code`, not the text. `errors` names each wrong field:
+
+```json
+{ "type": "urn:mailculvert:problem:validation_failed", "title": "The request is not valid.",
+  "status": 422, "code": "validation_failed", "detail": "The request is not valid.",
+  "request_id": "req_...", "retryable": false,
+  "errors": [{ "path": "to[0].address", "code": "recipient_invalid", "message": "This is not a valid address." }] }
+```
+
+See [Errors](../../errors/).
+
+## Status
+
+```sh
+curl http://localhost:8080/v1/messages/msg_... \
+  -H "Authorization: Bearer $MAILCULVERT_KEY"
+```
+
+The answer holds the `state` of the message and of each recipient, with `smtp_code`, and times. Addresses are masked. A key sees only messages of its own project and environment. [States](../../states/) explains the values.
+
+To be told instead of asking, use [reports to your application](../outcomes/).
+
+<Aside>
+
+`/api/v1/openapi.json` on your gateway describes every endpoint in OpenAPI 3.1. See also [HTTP API](../../reference/api/).
+
+</Aside>

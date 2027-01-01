@@ -1,0 +1,68 @@
+---
+title: Incidents
+description: Acknowledge problems, and set up rules, channels and maintenance windows.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components'
+
+The gateway watches itself. After this page you can handle an incident, and make sure that somebody is told when something is wrong.
+
+A **rule** looks at one condition. When it holds for a while, it opens an **incident** and sends a notice through a **channel**. When the condition stays clear, the incident is resolved.
+
+Open **Operating > Incidents**.
+
+| View | Shows | Needs |
+|---|---|---|
+| Incidents | open, acknowledged and resolved incidents | the subject's read permission |
+| Notices | notices given in the dashboard | the same |
+| Alert rules, Channels, Maintenance windows | the settings | `alert.manage` |
+
+## Handle an incident
+
+Select an incident to see what was found, its history, the notices that were sent, and a link to the page that explains it.
+
+- **Acknowledge** tells the others that you look after it. Reminders and escalation stop. It stays open until the condition clears.
+- **Close** resolves it at once, with a reason. If the condition still holds, a new incident opens after the usual time.
+
+Both need `incident.acknowledge`. Over the API:
+
+```bash
+curl http://localhost:8080/api/v1/incidents/$INCIDENT/acknowledge \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "reason": "Looking at it" }'
+```
+
+`/close` works the same way. `GET /api/v1/incidents` lists them, and you can filter with `state` and `severity`.
+
+## Get told
+
+A new installation has rules for queues, accounts, routes, bounces, quotas, disk, credentials, backups and more, all turned on. They have no channel, so they show only in the dashboard.
+
+<Aside type="caution">
+Add a channel and name it in the rules that matter to you. Otherwise nobody is told who is not looking.
+</Aside>
+
+<Steps>
+
+1. Open **Channels** and select **Add channel**. Kinds are email through its own server, email through the gateway, Telegram, Discord, Slack and webhook.
+2. Select **Test** on the channel to send one notice.
+3. Open **Alert rules**, select **Edit** on a rule, and add the channel under **Who is told**.
+
+</Steps>
+
+A rule that watches delivery cannot use only email through the gateway, because it stops when delivery stops. Prefer a second route that does not depend on the gateway.
+
+Channels were tested against local stand-ins, not the real services, so use the test.
+
+A rule has a condition, severity (warning or critical), hold time, clear time, optional reminders, and optional escalation when nobody acknowledges. **Disable** stops a rule and ends its incidents without a notice.
+
+## Maintenance windows
+
+During a window, incidents are recorded but nobody is told. What is still open at the end is told then. Open **Maintenance windows** and select **Add window**. Choose the place, **Once** or **Every week**, the times and a time zone.
+
+## Over the API
+
+`GET /api/v1/alerts` returns rules, channels and windows. `PATCH /api/v1/alerts` with `If-Match` applies up to 50 changes, all or none. The full list of rules, channel settings, the webhook format and the limits, such as 20 notices per destination per hour, are in [alerts](../../reference/alerts/).
+
+Also watch `/readyz` from outside: nothing here helps when the whole host is down.

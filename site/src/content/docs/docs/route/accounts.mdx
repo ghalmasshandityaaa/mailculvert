@@ -1,0 +1,150 @@
+---
+title: Sending accounts
+description: Connect, test, share and price the provider accounts that send your mail.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components'
+
+A sending account (a provider account in the API) is your sign-in at a service that delivers mail. After this page you can add one, test it, turn it on and off, decide which workspaces use it, and receive its delivery reports.
+
+## Kinds of accounts
+
+There are 13 kinds: an SMTP server, 11 mail services, and Mailpit for testing. The second column is the `provider` value in the API.
+
+| Kind | `provider` | You enter | Delivery events |
+|---|---|---|---|
+| SMTP server | `smtp` | host, port, encryption; username and password if the server asks | no |
+| Amazon SES | `ses` | region, access key and secret (or SMTP username and password) | yes |
+| Resend | `resend` | API key | yes |
+| Brevo | `brevo` | API key, or SMTP login and SMTP key | yes |
+| Postmark | `postmark` | server API token | yes |
+| Mailjet | `mailjet` | API key and secret key | yes |
+| SMTP2GO | `smtp2go` | API key, or SMTP username and password | yes |
+| MailerSend | `mailersend` | API token, or SMTP username and password | yes |
+| Mailgun | `mailgun` | region, sending domain and API key, or SMTP username and password | yes |
+| SendGrid | `sendgrid` | region and API key | yes |
+| Gmail and Google Workspace | `gmail` | Google address, and OAuth, a service account key or an app password | no |
+| Microsoft 365 | `microsoft365` | tenant ID, client ID, client secret and mailbox | no |
+| Mailpit | `mailpit` | host and port | no |
+
+Mailpit keeps mail for inspection and never delivers it. A routing policy refuses it for production mail.
+
+The [providers reference](../../reference/providers/) has the limits of each service, what it changes in a message, and how to set up its webhooks.
+
+<Aside type="caution">
+The adapters were tested against local stand-ins, not against the real services. Send a test message after you add an account.
+</Aside>
+
+## Add an account
+
+<Steps>
+
+1. Open **Sending > Sending accounts** and select **Add account**.
+2. Choose the **Provider**. With several owners, **Belongs to** asks whether the account is for the whole installation, which can share it, or for one workspace only.
+3. Fill in the name and the sign-in fields. Under **Allowed senders**, write addresses, or whole domains as `@example.com`. **Simultaneous connections** is 5 unless you change it.
+4. Select **Save account**. The account is a draft.
+5. Select **Test connection**. The test checks the connection, TLS and the sign-in. It sends no mail.
+6. When the test passes, select **Enable account**.
+
+</Steps>
+
+A host with a private or loopback address needs **Allow a private network address**. Only a person with the permission to change settings can set it, and it applies to that host and port only.
+
+The gateway takes your list of senders as it is. Verify the domain at the provider as well.
+
+Over the API you need a [service account token](../../reference/identity/) with the permission `provider.manage`. An account of the whole installation has `"workspace_id": null`.
+
+```bash
+curl http://localhost:8080/api/v1/accounts \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "provider": "resend",
+    "name": "Resend",
+    "workspace_id": null,
+    "settings": { "transport": "http" },
+    "secrets": { "api_key": "re_your_key" },
+    "senders": ["@example.com"],
+    "max_concurrency": 5,
+    "allow_internal_destination": false
+  }'
+```
+
+`GET /api/v1/providers` lists the field names of each kind and says which are secret. Secret fields go into `secrets`, all others into `settings`. The answer has the account `id`. Test it and enable it:
+
+```bash
+curl -X POST http://localhost:8080/api/v1/accounts/$ACCOUNT/test \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN"
+
+curl http://localhost:8080/api/v1/accounts/$ACCOUNT/state \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "state": "enabled", "acknowledge_last_account": false }'
+```
+
+The test answers with `"ok": true` and a list of steps. When you enable an account, each project environment that it may serve and that has no routing policy gets one that sends everything through this account. Without a policy, mail waits.
+
+## States
+
+| State | What it means | What you can do |
+|---|---|---|
+| Draft (`draft`) | Saved, not tested. It sends nothing. | Test it |
+| Tested (`tested`) | The test passed. It sends nothing yet. | Enable it |
+| Enabled (`enabled`) | Routing can choose it. | Drain or disable it |
+| Draining (`draining`) | It gets no new messages. Running attempts finish. | Enable or disable it |
+| Disabled (`disabled`) | It gets no more messages at once. Waiting mail goes to other accounts of its pool. | Test it, then enable it |
+
+Use **Manage** on the account for **Enable**, **Drain** and **Disable**. If you stop the last account that can send, the dashboard asks you to confirm. Over the API the answer is 409 `last_account` until you send `"acknowledge_last_account": true`. New mail is still stored, and it expires if it waits too long.
+
+## Change an account
+
+Select **Manage**, then **Edit**. Over the API, use `PUT /api/v1/accounts/{id}` with `If-Match`.
+
+- An enabled or draining account is tested with the new connection or secrets before they are saved. If the test fails, nothing changes.
+- A tested account becomes a draft again.
+- When you change the destination (such as host, port, transport or region), enter all secrets again except the webhook secret.
+
+You cannot change the kind of an account.
+
+## Share with workspaces
+
+An account of the installation can serve several workspaces. Open **Manage** and select **Change sharing**.
+
+1. Choose **Every workspace, also those created later** or **Only these workspaces**.
+2. For each sender, tick the workspaces that may send as it.
+
+A workspace without a sender on the account cannot send through it. While only one workspace may use the account, new senders belong to it. Otherwise new senders belong to nobody until you choose.
+
+A member of a workspace sees a shared account without its settings and price. Over the API, use `GET` and `PUT /api/v1/accounts/{id}/access`.
+
+## Delivery events
+
+Without events, a message ends as **Accepted by provider**, and you do not learn about bounces or complaints. To set up events:
+
+<Steps>
+
+1. Open **Manage** on the account. Under **Delivery reports**, copy the **Address**.
+2. Enter it as a webhook at the provider.
+3. Select **Set signing secret** and enter the secret or public key that the provider shows. For Amazon SES, enter the SNS topic ARNs.
+
+</Steps>
+
+The address must be reachable from the provider, so set the public URL of the gateway first (see [configuration](../../run/configuration/)). **New address** replaces the address, and the old one stops at once. Over the API: `GET`, `PUT` and `POST .../renew` on `/api/v1/accounts/{id}/events`.
+
+## Price
+
+The price is what the provider charges for one recipient. [Lowest cost routing](../strategies/), [budgets](../budgets/) and the cost estimate use it. Open **Manage**, select **Set price**, and enter an **Amount** and a **Currency**. Leave the amount empty to remove the price.
+
+```bash
+curl -X PUT http://localhost:8080/api/v1/accounts/$ACCOUNT/cost \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN" \
+  -H 'If-Match: "3"' \
+  -H "Content-Type: application/json" \
+  -d '{ "cost": { "micros": 400, "currency": "USD" } }'
+```
+
+`micros` are millionths of the currency unit, so 400 is 0.0004 USD. The number in `If-Match` is the `version` of the account.
+
+## Delete
+
+Disable the account first. An account that never sent is deleted. One that did is archived: only its name stays in the history, and its secrets are removed. You cannot delete an account that a [routing policy](../routing/) names.

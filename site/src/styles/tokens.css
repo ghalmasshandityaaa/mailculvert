@@ -1,0 +1,70 @@
+/* The tokens of the dashboard, web/src/index.css. Change both together. */
+@import '@fontsource-variable/public-sans';
+@import '@fontsource/ibm-plex-mono/latin-400.css';
+@import '@fontsource/ibm-plex-mono/latin-500.css';
+
+:root {
+  --font-sans: 'Public Sans Variable', system-ui, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, monospace;
+  color-scheme: light;
+  --background: #fff;
+  --foreground: #1b1c1b;
+  --paper: #f6f6f4;
+  --card: #fff;
+  --card-foreground: var(--foreground);
+  --popover: var(--card);
+  --popover-foreground: var(--foreground);
+  --primary: #222322;
+  --primary-foreground: #fff;
+  --secondary: #ebebe8;
+  --secondary-foreground: var(--foreground);
+  --muted: #f5f5f3;
+  --muted-foreground: #646561;
+  --accent: #efefec;
+  --accent-foreground: var(--foreground);
+  --border: #e5e5e1;
+  --input: #d7d7d2;
+  --ring: #416bc3;
+  --destructive: #bc2e39;
+  --success: #06704f;
+  --warning: #776000;
+  --info: #215bbe;
+  --post: #3be524;
+  --post-text: #12750a; /* --post is too light for text and icons on white */
+  --post-ink: #0c1a08;
+  --chart-1: #416ce4;
+  --chart-2: #0e9c78;
+  --chart-3: #b08c00;
+  --chart-4: #dd4851;
+  --chart-5: #9576c9;
+  --radius: .5rem;
+  --lift: 0 1px 2px #24241408, 0 3px 8px #24241404;
+}
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --background: #141514;
+  --foreground: #f5f5f3;
+  --paper: #101110;
+  --card: #191a19;
+  --popover: #202120;
+  --primary: #f8f8f6;
+  --primary-foreground: #121312;
+  --secondary: #30312e;
+  --muted: #20211f;
+  --muted-foreground: #adada7;
+  --accent: #292a28;
+  --border: #323330;
+  --input: #40413e;
+  --ring: #81b3ff;
+  --destructive: #ff8e87;
+  --success: #57dcb1;
+  --warning: #f2d45c;
+  --info: #8ab7ff;
+  --post: #4dff33;
+  --post-text: #7dff68;
+  --chart-1: #87acff;
+  --chart-2: #47d2ac;
+  --chart-3: #f0d050;
+  --chart-4: #ff7a84;
+  --chart-5: #be98ff;
+}

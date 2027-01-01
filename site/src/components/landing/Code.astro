@@ -1,0 +1,132 @@
+---
+import { Code } from 'astro:components'
+import Copy from './Copy.astro'
+import Tabs from './Tabs.astro'
+
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/')
+const github = 'https://github.com/ghalmasshandityaaa/mailculvert'
+const themes = { light: 'github-light-default', dark: 'github-dark-default' } as const
+// The red, orange and purple of the themes become colors of the page.
+const recolor = {
+  postprocess: (html: string) => html
+    .replace(/#(cf222e|ff7b72)/gi, 'var(--post-text)')
+    .replace(/#(953800|ffa657)/gi, 'var(--foreground)')
+    .replace(/#(6639ba|8250df|d2a8ff)/gi, 'var(--success)'),
+}
+
+const gateway = [
+  { name: 'SMTP', lang: 'python', docs: 'send/smtp', code: `import os, smtplib, ssl
+from email.message import EmailMessage
+
+message = EmailMessage()
+message["From"] = "Shop <shop@example.com>"
+message["To"] = "customer@example.net"
+message["Subject"] = "Your receipt"
+message.set_content("Thank you for your order.")
+
+with smtplib.SMTP("mail.example.com", 2525) as smtp:
+    smtp.starttls(context=ssl.create_default_context())
+    smtp.login(os.environ["MAILCULVERT_USER"], os.environ["MAILCULVERT_PASSWORD"])
+    smtp.send_message(message)` },
+  { name: 'curl', lang: 'bash', docs: 'send/rest', code: `curl https://mail.example.com/v1/messages \\
+  -H "Authorization: Bearer $MAILCULVERT_KEY" \\
+  -H "Idempotency-Key: order-1042-receipt" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "from": { "address": "shop@example.com", "name": "Shop" },
+    "to": [{ "address": "customer@example.net" }],
+    "subject": "Your receipt",
+    "text": "Thank you for your order."
+  }'` },
+]
+// From the README of each library.
+const libraries = [
+  { name: 'Node', lang: 'ts', docs: 'node', code: `import { Mailculvert } from 'mailculvert';
+
+const mailculvert = new Mailculvert({
+  accounts: [
+    { provider: 'gmail', username: config.gmailUser, password: config.gmailAppPassword, from: 'My App <me@gmail.com>' },
+    { provider: 'resend', apiKey: config.resendKey, from: 'My App <hi@example.com>' },
+  ],
+});
+
+await mailculvert.send({ to: 'ann@example.net', subject: 'Hello', text: 'Hi Ann' });` },
+  { name: 'NestJS', lang: 'ts', docs: 'nestjs', code: `import { Injectable } from '@nestjs/common';
+import { MailculvertService } from 'mailculvert-nestjs';
+
+@Injectable()
+export class WelcomeService {
+  constructor(private readonly mail: MailculvertService) {}
+
+  async welcome(address: string) {
+    await this.mail.send({ to: address, subject: 'Welcome', text: 'Hello' });
+  }
+}` },
+  { name: 'Python', lang: 'python', docs: 'python', code: `from mailculvert import Mailculvert
+
+mailculvert = Mailculvert(
+    [
+        {
+            "provider": "gmail",
+            "username": config.gmail_user,
+            "password": config.gmail_app_password,
+            "from": "My App <me@gmail.com>",
+        },
+        {"provider": "resend", "api_key": config.resend_key, "from": "My App <hi@example.com>"},
+    ]
+)
+
+mailculvert.send(to="ann@example.net", subject="Hello", text="Hi Ann")` },
+  { name: 'Go', lang: 'go', docs: 'go', code: `client, err := mailculvert.New(mailculvert.Options{
+	Accounts: []mailculvert.Account{
+		{Provider: "gmail", Username: config.GmailUser, Password: config.GmailAppPassword, From: "My App <me@gmail.com>"},
+		{Provider: "resend", APIKey: config.ResendKey, From: "My App <hi@example.com>"},
+	},
+})
+if err != nil {
+	return err
+}
+result, err := client.Send(ctx, mailculvert.Message{To: []string{"ann@example.net"}, Subject: "Hello", Text: "Hi Ann"})` },
+  { name: 'Rust', lang: 'rust', docs: 'rust', code: `use mailculvert::{Account, Mailculvert, Message};
+
+let mailculvert = Mailculvert::new([
+    Account::gmail(config.gmail_user, config.gmail_app_password, "My App <me@gmail.com>"),
+    Account::resend(config.resend_key, "My App <hi@example.com>"),
+])?;
+
+mailculvert.send(&Message::new("ann@example.net", "Hello").text("Hi Ann"))?;` },
+]
+---
+<section class="act code" data-form="pipe">
+  <div class="code-body" data-bank="left">
+    <h2 class="mask" data-quiet>Run the gateway, or put a library into your application</h2>
+    <Tabs id="way" label="Way to send" names={['The gateway', 'A library']} class="large" />
+    <div role="tabpanel" id="way-0" aria-labelledby="way-tab-0" data-label="The gateway" data-on>
+      <p class="lead" data-quiet>A server of its own, for several applications or languages and for software that you cannot change. It stores mail before it answers, tries again when sending fails, and shows every message in one dashboard.</p>
+      <div class="sample" data-quiet>
+        <Tabs id="gateway" label="Example for the gateway" names={gateway.map(({ name }) => name)} />
+        {gateway.map(({ name, lang, code, docs }, i) => (
+          <div role="tabpanel" id={`gateway-${i}`} aria-labelledby={`gateway-tab-${i}`} data-label={name} data-on={i === 0 ? '' : undefined}>
+            <Copy />
+            <Code code={code} lang={lang as 'ts'} themes={themes} defaultColor={false} transformers={[recolor]} />
+            <p class="after"><a href={`${base}docs/${docs}/`}>Read about {name === 'SMTP' ? 'SMTP' : 'the REST API'}</a></p>
+          </div>
+        ))}
+      </div>
+    </div>
+    <div role="tabpanel" id="way-1" aria-labelledby="way-tab-1" data-label="A library">
+      <p class="lead" data-quiet>For one application that sends little mail and should not need a server. The library sends from inside your code, keeps each account below its limit, and goes on with the next one when an account is full or fails. It has no queue, no retries on a schedule, no bounces and no dashboard.</p>
+      <div class="sample" data-quiet>
+        <Tabs id="library" label="Language" names={libraries.map(({ name }) => name)} />
+        {libraries.map(({ name, lang, code, docs }, i) => (
+          <div role="tabpanel" id={`library-${i}`} aria-labelledby={`library-tab-${i}`} data-label={name} data-on={i === 0 ? '' : undefined}>
+            <Copy />
+            <Code code={code} lang={lang as 'ts'} themes={themes} defaultColor={false} transformers={[recolor]} />
+            <p class="after"><a href={`${base}docs/libraries/${docs}/`}>Read about the {name} library</a> <a href={`${github}-${docs}`}>Source on GitHub</a></p>
+          </div>
+        ))}
+      </div>
+      <p class="small" data-quiet>The libraries are not in the package registries yet.</p>
+    </div>
+  </div>
+</section>

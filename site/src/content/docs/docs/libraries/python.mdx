@@ -1,0 +1,284 @@
+---
+title: Python library
+description: Send from Python without a gateway.
+---
+
+import { Aside, TabItem, Tabs } from '@astrojs/starlight/components';
+
+The `mailculvert` library for Python sends through your own provider accounts, inside your application. It counts what each account sends, stays below its limits and goes on with the next account when one is full or fails. It has no dependencies, ships its types and has `async` calls.
+
+## Install
+
+Needs Python 3.11 or newer and Git. The package is not on PyPI yet, so install it from the repository. This takes the latest commit of the main branch. To stay on one commit, add `@<commit>` to the address.
+
+<Tabs syncKey="python-installer">
+<TabItem label="pip">
+
+```sh
+pip install git+https://github.com/ghalmasshandityaaa/mailculvert-python
+```
+
+</TabItem>
+<TabItem label="uv">
+
+```sh
+uv add git+https://github.com/ghalmasshandityaaa/mailculvert-python
+```
+
+</TabItem>
+</Tabs>
+
+After the first release, `pip install mailculvert` will work.
+
+## First message
+
+Start a local test mailbox. It takes mail on port 1025 and shows it at `http://localhost:8025`.
+
+```sh
+docker run --rm -p 127.0.0.1:1025:1025 -p 127.0.0.1:8025:8025 axllent/mailpit:v1.35.1
+```
+
+Save this as `first.py` and run it with `python first.py`.
+
+```python
+from mailculvert import Mailculvert
+
+mailculvert = Mailculvert(
+    [{"provider": "smtp", "host": "localhost", "port": 1025, "security": "none", "from": "My App <hi@example.com>"}]
+)
+
+result = mailculvert.send(to="ann@example.net", subject="Hello", text="Hi Ann")
+print("sent through", result.account)
+```
+
+The message is in the mailbox, and the script printed the name of the account. The library also made the directory `.mailculvert` with its counts.
+
+## Sender and accounts
+
+Replace the test account with your own. The list is the order of preference.
+
+```python
+from mailculvert import Mailculvert
+
+
+def create_mailer(gmail_user: str, gmail_app_password: str, resend_key: str) -> Mailculvert:
+    return Mailculvert(
+        [
+            {"provider": "gmail", "username": gmail_user, "password": gmail_app_password, "from": "My App <me@gmail.com>"},
+            {"provider": "resend", "api_key": resend_key, "from": "My App <hi@example.com>"},
+        ]
+    )
+```
+
+Make one `Mailculvert` and use it everywhere. Threads can share it, and there is nothing to close. The library reads no environment variables and no configuration files: you pass the values in. For the same reason `HTTPS_PROXY` has no effect. A missing, empty or unknown field raises at once, and the error names the field.
+
+Every account takes these keys, next to those of its provider:
+
+| Key | |
+|---|---|
+| `provider` | Required. One of the [providers](#providers) |
+| `from` | Required. The sender that the provider has verified. `"a@b.c"`, `"Name <a@b.c>"` or `{"name": ..., "address": ...}` |
+| `senders` | More addresses, or `"@example.com"`, that this account may send as |
+| `name` | Its name in results, events and the store |
+| `limits` | Replaces the built-in limits, such as `[{"max": 100, "per": "day", "count": "recipients"}]`. `[]` means no limit |
+| `weight` | A positive whole number for `round_robin`, 1 by default |
+| `base_url` | For providers over HTTPS: another scheme and host, for tests and regional hosts |
+
+`per` is `hour`, `day` or `month` (calendar, in UTC), or `24h` or `31d` (rolling). `count` is `recipients` (default) or `messages`.
+
+Without a `name`, an account is called after its provider, a Gmail account `gmail:<username>`, and an SMTP account `smtp@<host>` or `smtp:<username>@<host>`. Two accounts must not have the same name. The counts are kept under the name, so an account that you rename starts at zero.
+
+## Message fields
+
+| Argument | |
+|---|---|
+| `to`, `cc`, `bcc` | One address or a list, 50 recipients in all. `to` is required |
+| `subject` | Required |
+| `text`, `html` | One of them or both |
+| `reply_to` | One address |
+| `headers` | A dict of more header fields. Those that the library or a provider sets are refused |
+| `attachments` | `[{"filename": ..., "content": ...}]` with `str` or `bytes`, 25 MB in all. `content_type` is optional. With a `content_id` the HTML can show the file: `<img src="cid:logo">` |
+| `from_` | Only accounts that may send as this address are used |
+| `accounts` | Use only the accounts with these names |
+| `idempotency_key` | 1 to 256 visible ASCII characters. The same key is sent once within 24 hours |
+
+`from` is a reserved word of Python, so the argument is `from_`. In a dict it is `"from"`, and `send(**message)` takes that as well. The type of such a dict is `Message`. Leave out what you do not need: `None` is an error.
+
+`send` returns a `Result` with `id`, `account`, `provider`, `message_id`, `accepted`, `rejected`, `attempts` and `duplicate`. `rejected` lists recipients that the provider refused while it took the others. `attempts` says how each tried account did. `duplicate` is true when an earlier call with the same idempotency key sent the message.
+
+## Options
+
+| Argument of `Mailculvert` | Default | |
+|---|---|---|
+| `accounts` | required | In order of preference |
+| `strategy` | `"priority"` | `"priority"`: the order of the list. `"round_robin"`: the fewest messages in the last 24 hours, divided by `weight`. `"least_used"`: the most room below the limits |
+| `store` | `FileStore()` | See [Stores](#stores) |
+| `timeout` | `60` | Seconds for a whole `send`, waiting for a short rate limit included. In the last 5 seconds (or the last half, if that is less) no account gets the message any more. A store that hangs after an answer can add up to 10 seconds for each write |
+| `on_event` | none | Called with an `Event`: `type`, `id`, `account`, `provider`, `outcome`, `reason`, `at`. `type` is `sent`, `attempt_failed`, `account_blocked`, `failed` or `store_error`. It never holds recipients, content or credentials. `send` waits for it |
+
+All moments are `datetime` values in UTC.
+
+## Providers
+
+The limits are those of the free plans, counted in recipients unless it says otherwise. Set `limits` if yours differ.
+
+| `provider` | Keys | Built-in limits |
+|---|---|---|
+| `gmail` | `username`, `password` (an [app password](https://support.google.com/accounts/answer/185833)) | 500 in 24 hours |
+| `resend` | `api_key` | 100 a day, 3000 a month |
+| `brevo` | `api_key` | 300 in 24 hours |
+| `mailjet` | `api_key`, `secret_key` | 200 in 24 hours, 6000 in 31 days |
+| `smtp2go` | `api_key` | 200 in 24 hours, 1000 in 31 days |
+| `mailersend` | `api_key` | 100 messages a day, 500 messages a month. At most 10 recipients each |
+| `postmark` | `api_key` (the server token) | 100 in 31 days |
+| `mailgun` | `api_key`, `domain`, `region` (`"us"`, default, or `"eu"`) | 100 in 24 hours |
+| `sendgrid` | `api_key`, `region` (`"global"`, default, or `"eu"`) | 100 in 24 hours (trial) |
+| `smtp` | `host`, `port`, `username`, `password`, `security` | none |
+
+- For `smtp`, `security` is `"tls"` (default for port 465) or `"starttls"` (default otherwise, and then required). `"none"` works for this machine only. `username` and `password` are optional, but come together.
+- `gmail` and `smtp` use SMTP, and some free hosts block it. The others use HTTPS.
+- Brevo takes only [some types of files](https://developers.brevo.com/reference/send-transac-email) and no inline ones. Such a message goes to another account.
+- Mail that you send with the same account from elsewhere is not counted.
+
+## Stores
+
+The store holds the counts, and for idempotency keys the result of each message with its recipients. All applications that use one account must share one store, or together they go over its limits.
+
+| Where you run | Store |
+|---|---|
+| One machine with a disk that stays | Nothing to do: files in `.mailculvert` below the working directory. Or `FileStore("/var/lib/my-app/mail")`, or `SQLiteStore("/var/lib/my-app/mail.db")`, best a file of its own |
+| A host or serverless platform whose disk is wiped, or several machines | `PostgresStore(...)` or `MySQLStore(...)` |
+| Tests | `MemoryStore()`. It forgets everything on a restart, and each process counts alone |
+
+Give `PostgresStore` and `MySQLStore` a pool or a function that opens a connection:
+
+```python
+PostgresStore(ConnectionPool(url, check=ConnectionPool.check_connection))  # psycopg_pool
+PostgresStore(lambda: psycopg.connect(url))  # psycopg, psycopg2
+MySQLStore(lambda: pymysql.connect(host=..., user=..., password=..., database=...))  # pymysql, mysqlclient
+PostgresStore(engine.raw_connection)  # SQLAlchemy, also for MySQLStore
+```
+
+- The function must open a new connection or take an unused one from a pool. The store commits on it and closes it.
+- A pool can hold connections that the server has closed, and then nothing is sent. Let the pool check them: `check=ConnectionPool.check_connection` in `psycopg_pool`, `pool_pre_ping=True` in SQLAlchemy.
+- Never share a pool across a fork, as with `gunicorn --preload` or `multiprocessing`. Open it in each process, or call `engine.dispose(close=False)` of SQLAlchemy there first.
+- With `SQLiteStore` on a file of your application, do not call `send` inside an open write transaction: it fails with `database is locked`. Its directory must exist.
+- The SQL stores create the table `mailculvert_state` if it is missing. `table="other_name"` chooses another name.
+- `FileStore` works on local disks only, not on network disks (NFS, SMB) or synchronised folders. Keep its directory out of what your web server publishes.
+- A store of your own has two methods, `load` and `save`. The protocol `Store` says what they promise.
+
+## Errors and sending later
+
+`send` raises a `MailculvertError` with `code`, `message`, `attempts` and `retry_at`, which can be `None`.
+
+| `code` | Meaning | Was it sent? |
+|---|---|---|
+| `invalid_config`, `invalid_message` | A mistake in the call | no |
+| `rejected` | Refused for good, by a provider or by every account | no |
+| `quota_exhausted` | Every usable account is at its limit. `retry_at` says when one is free | no |
+| `unavailable` | All accounts failed, are blocked or refuse a recipient for now. `retry_at` says when to try again | no |
+| `unknown` | The message was handed over and the answer was lost | maybe |
+| `in_progress` | The same idempotency key is being sent now | by the other call |
+| `idempotency_conflict` | The same key was used for other content | no |
+| `store` | The store cannot be read or written | no |
+
+The library never sends an `unknown` message again by itself. With a `resend` account it first repeats the same request up to twice with the same Resend idempotency key.
+
+There is no queue. To send later, use the job system that you have, such as Celery:
+
+```python
+from celery import Celery
+from mailculvert import Mailculvert, MailculvertError
+
+
+def register(app: Celery, mailculvert: Mailculvert):
+    @app.task(bind=True, max_retries=5)
+    def send_mail(self, message):
+        try:
+            mailculvert.send(**message, idempotency_key=self.request.id)
+        except MailculvertError as error:
+            if error.retry_at is None:
+                raise
+            raise self.retry(eta=error.retry_at)
+
+    return send_mail
+```
+
+An exception that a signal handler raises, such as Ctrl+C or a time limit of Celery, passes through `send`. If an account had the message at that moment, it counts as sent and its idempotency key as `unknown`.
+
+## Check accounts and usage
+
+`verify()` signs in to each account and sends nothing. Read `reason` even when `ok` is true: it can say, for example, that a Mailgun domain is not verified. `usage()` tells what each account has used and has left.
+
+```python
+from mailculvert import Mailculvert
+
+
+def report(mailculvert: Mailculvert) -> None:
+    for check in mailculvert.verify():
+        print(check.account, "ok" if check.ok else "failed", check.reason)
+    for account in mailculvert.usage():
+        for limit in account.limits:
+            print(account.account, limit.per, limit.used, limit.remaining, limit.resets_at, account.blocked_until)
+```
+
+## FastAPI
+
+`asend`, `ausage` and `averify` do the same as `send`, `usage` and `verify`, in a thread of the default executor of the event loop.
+
+```python
+from fastapi import FastAPI
+from mailculvert import Mailculvert
+
+app = FastAPI()
+mailculvert = Mailculvert(
+    [{"provider": "smtp", "host": "localhost", "port": 1025, "security": "none", "from": "My App <hi@example.com>"}]
+)
+
+
+@app.post("/welcome")
+async def welcome() -> None:
+    await mailculvert.asend(to="ann@example.net", subject="Welcome", html="<p>Hi Ann</p>")
+```
+
+That executor has few threads, and the event loop needs them for DNS lookups too. While providers hang, everything that needs one waits. If you send more than now and then, give the mail threads of its own:
+
+```python
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+
+from mailculvert import Mailculvert
+
+mail_threads = ThreadPoolExecutor(20)
+
+
+async def send_welcome(mailculvert: Mailculvert) -> None:
+    send = partial(mailculvert.send, to="ann@example.net", subject="Welcome", html="<p>Hi Ann</p>")
+    await asyncio.get_running_loop().run_in_executor(mail_threads, send)
+```
+
+<Aside type="caution">
+Cancelling the task does not stop the message. A message that is on its way can still go out. It is counted and its idempotency key keeps the result, but only `on_event` hears of it.
+</Aside>
+
+## Django
+
+Keep the counts in the database of your project. Give the store a connection of its own, so that a request that rolls back does not roll back the count. `MAIL_ACCOUNTS` is a setting that you define: the list of accounts.
+
+```python
+# mail.py
+from django.conf import settings
+from django.db import connection
+from mailculvert import Mailculvert, PostgresStore  # or MySQLStore
+
+mailculvert = Mailculvert(settings.MAIL_ACCOUNTS, store=PostgresStore(lambda: connection.copy()))
+```
+
+## What it does not do
+
+<Aside type="note">
+The providers were tested against local servers that answer as documented, not yet against the real services.
+</Aside>
+
+No queue and no scheduled retries, no templates, no bounces or webhooks, no OAuth (so no personal Outlook and no Microsoft 365), no connection pooling, no dashboard. [Library or gateway](../) says what the gateway adds.

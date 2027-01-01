@@ -1,0 +1,108 @@
+---
+title: Quotas
+description: Keep within the limits of your providers and of your own teams.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components'
+
+A quota is a limit on what may be sent in a period. After this page you can copy your providers' allowances into the gateway, limit your own projects, and correct a count when other programs send through the same account.
+
+The gateway reserves the amount before it sends. All limits that apply to a message must have room, or nothing is reserved. When an account has no room, [routing](../routing/) moves to another one, and the message waits if there is none. Waiting does not count as an attempt.
+
+## What a limit has
+
+| Part | Values |
+|---|---|
+| Applies to | account, quota group, project or workspace. Over the API also `provider` and `credential` |
+| Unit | `messages`, `recipients` or `bytes` |
+| Purpose | `cap` (nothing more is sent) or `free_allowance` (only counted) |
+| Period | see below |
+
+Limits of an account, provider or quota group count what the vendor charges. Limits of a workspace, project or credential count what you submitted.
+
+An accepted attempt consumes. So does an attempt with an unknown outcome. A failed handover releases the reservation. A refusal follows the provider's charging rules.
+
+## Periods
+
+| `kind` | Dashboard | Extra fields | Starts over |
+|---|---|---|---|
+| `second`, `minute`, `hour` | Per second, minute, hour | none | by UTC |
+| `day` | Per day | `zone`, `at` | every day at `at` |
+| `week` | Per week | `zone`, `at`, `starts_on` | every week |
+| `month` | Per month | `zone`, `at`, `day` | on day 1 to 31; the last day in short months |
+| `custom` | Per custom period | `zone`, `at`, `first`, `every` | every N `days` or `months` from `first` |
+| `rolling_24_hours` | In any 24 hours | none | never; old use drops off bit by bit |
+| `sliding` | In a sliding window | `length` in seconds, up to 366 days | never; old use drops off |
+
+## Add a limit
+
+<Steps>
+
+1. Open **Sending > Quotas** and select **Add limit**.
+2. Choose **Applies to**. For an account, group or provider limit, choose **When it is used up**.
+3. Enter the **Amount**, the unit under **Of**, and the **Period**.
+4. Select **Add**.
+
+</Steps>
+
+What was sent before does not count. The list shows what is left, when it resets, and under **Runs out** an estimate once there is enough recent mail.
+
+Over the API, the token needs `quota.manage`. This limit allows 1,000 messages a day:
+
+```bash
+curl http://localhost:8080/api/v1/limits \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "owner": { "kind": "account", "id": "acc_..." },
+    "purpose": "cap",
+    "unit": "messages",
+    "cap": 1000,
+    "period": { "kind": "day", "zone": "UTC", "at": "00:00:00" }
+  }'
+```
+
+`PUT /api/v1/limits/{id}` changes the amount and period, and `DELETE` removes it. Both need `If-Match` with the `version` of the limit. A lower limit applies at once, and what was used stays counted. A new period never gives capacity back.
+
+## Free allowances
+
+Choose **It was free, and sending goes on** for the free tier of a provider. The limit is only counted. The strategy [Free tier first](../strategies/) uses such accounts until the free messages are used up. It applies to an account, provider or quota group and counts messages.
+
+## Quota groups
+
+Several accounts of one organization at a provider often share one allowance. Put them in a group, so that they count together, on top of their own limits.
+
+In **Quotas**, under **Quota groups**, select **Add group**, then add a limit for the group. An account is in at most one group, and all members have the same provider. Over the API: `POST /api/v1/quota-groups` with `{ "provider", "name", "account_ids" }`, then a limit with `"owner": { "kind": "quota_group", "id": "qgr_..." }`. Both need a role on the whole installation.
+
+A group without a limit holds nothing back.
+
+## Mail sent outside the gateway
+
+If another program sends through the same provider account, the gateway cannot see it. Three things help:
+
+- **Ask the provider.** For Amazon SES, Brevo, SendGrid, SMTP2GO and MailerSend accounts over HTTP, the gateway can ask how much they count, about every 15 minutes. Select **Edit** on the limit and tick **Ask ... regularly how much it counts**. Most of them need more permission than sending does; see [quota reading](../../reference/providers/#quota-reading). Some services also report a remaining count in the headers of their answers (Brevo, Resend, SendGrid, MailerSend and Mailgun over HTTP).
+- **Keep a share free.** Under **Edit**, set **Kept free for others**.
+- **Enter the number.** Select **Enter usage**, say whether the provider shows what is **Used** or **Left**, and give a reason. The number must be from the last day.
+
+The difference appears as **used by others**. What is left is the limit minus your use and reservations, minus the larger of the outside use and the share kept free.
+
+<Aside type="caution">
+The quota readings were tested against local stand-ins, not the real services. Check the first numbers against the provider.
+</Aside>
+
+Over the API, for a limit that a provider counts:
+
+```bash
+curl http://localhost:8080/api/v1/limits/$LIMIT/readings \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "used": 200, "reason": "Read from the provider console" }'
+```
+
+Use `used` or `remaining`, and optionally `read_at`. Add `kept_free` and `follows_provider` to the `PUT` to set the other two.
+
+## Correct the count
+
+When the count of the gateway is wrong, select **Correct**, choose **Add to what is used** or **Give back**, and give a reason. Giving back lets more mail out at once, so check with the provider first. Over the API, `POST /api/v1/limits/{id}/adjustments` with `{ "delta": -5, "reason": "..." }`. **History** on the limit shows each period and every correction.
+
+For money limits, see [budgets](../budgets/).

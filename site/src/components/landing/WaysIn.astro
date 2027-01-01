@@ -1,0 +1,24 @@
+---
+const ways = [
+  ['SMTP', 'With STARTTLS, or with TLS from the start'],
+  ['REST', 'JSON, up to 100 messages in one call, or raw MIME'],
+  ['Brokers, webhooks, databases', 'RabbitMQ, Kafka, NATS, JetStream, Redis Streams, SQS, MQTT, signed webhooks and database outboxes'],
+]
+---
+<section class="act pinned ways" data-form="culvert">
+  <div class="stage">
+    <div class="ways-head">
+      <h2 class="mask" data-quiet>Mail comes in the way you already send it</h2>
+      <p class="lead" data-quiet>Give your application a new SMTP host, call the REST API, or let the gateway read from your broker or a table in your database.</p>
+    </div>
+    <ul class="inlets">
+      {ways.map(([name, detail]) => (
+        <li data-inlet data-quiet>
+          <h3>{name}</h3>
+          <p>{detail}</p>
+        </li>
+      ))}
+    </ul>
+    <div class="mouth" data-mouth></div>
+  </div>
+</section>

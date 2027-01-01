@@ -1,0 +1,18 @@
+---
+import Page from '../components/landing/Page.astro'
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/')
+---
+<Page title="Page not found | Mailculvert" description="There is no page at this address." index={false}>
+  <section class="act hero" data-form="galaxy">
+    <div class="stage">
+      <div class="eye" data-eye>
+        <h1 data-quiet>This page does not exist</h1>
+        <p class="lead" data-quiet>The address may be wrong, or the page has moved.</p>
+        <p class="actions" data-quiet>
+          <a class="button" href={`${base}docs/`}>Go to the documentation</a>
+          <a class="button quiet" href={base}>Go to the first page</a>
+        </p>
+      </div>
+    </div>
+  </section>
+</Page>

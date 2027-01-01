@@ -1,0 +1,280 @@
+---
+title: Rust library
+description: Send from Rust without a gateway.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+The `mailculvert` crate sends through your own provider accounts, inside your application. It counts what each account sends, stays below its limits and goes on with the next account when one is full or fails. Its calls block, and the feature `tokio` adds `async` ones.
+
+## Install
+
+Needs Rust 1.85 or newer. The crate is not on crates.io yet, so add it from the repository.
+
+```sh
+cargo add --git https://github.com/ghalmasshandityaaa/mailculvert-rust mailculvert
+```
+
+`Cargo.lock` records the commit that you get. After the first release, `cargo add mailculvert` will work.
+
+All features are off by default:
+
+| Feature | Adds |
+|---|---|
+| `tokio` | `send_async`, `usage_async`, `verify_async` |
+| `sqlite` | `SqliteStore`, linked against the SQLite library of your system |
+| `sqlite-bundled` | `sqlite`, and compiles SQLite in |
+| `postgres` | `PostgresStore` |
+| `mysql` | `MysqlStore`. Needs Rust 1.88 |
+
+Add them with `--features`, such as `--features tokio,postgres`.
+
+## First message
+
+Start a local test mailbox. It takes mail on port 1025 and shows it at `http://localhost:8025`.
+
+```sh
+docker run --rm -p 127.0.0.1:1025:1025 -p 127.0.0.1:8025:8025 axllent/mailpit:v1.35.1
+```
+
+Put this into `src/main.rs` and run it with `cargo run`.
+
+```rust
+use mailculvert::{Account, Mailculvert, Message, Security};
+
+fn main() -> Result<(), mailculvert::Error> {
+    let mailculvert = Mailculvert::new([
+        Account::smtp("localhost", 1025, "My App <hi@example.com>").security(Security::None),
+    ])?;
+
+    let receipt = mailculvert.send(&Message::new("ann@example.net", "Hello").text("Hi Ann"))?;
+    println!("sent through {}", receipt.account);
+    Ok(())
+}
+```
+
+The message is in the mailbox, and the program printed the name of the account. The crate also made the directory `.mailculvert` with its counts.
+
+## Sender and accounts
+
+Replace the test account with your own. The list is the order of preference.
+
+```rust
+use mailculvert::{Account, Error, Mailculvert};
+
+fn mailer(gmail_user: &str, gmail_app_password: &str, resend_key: &str) -> Result<Mailculvert, Error> {
+    Mailculvert::new([
+        Account::gmail(gmail_user, gmail_app_password, "My App <me@gmail.com>"),
+        Account::resend(resend_key, "My App <hi@example.com>"),
+    ])
+}
+```
+
+Make one `Mailculvert` and share it: a clone is cheap and is the same one. The crate reads no environment variables and no configuration files: you pass the values in. A missing or empty value, or one that the provider does not have, is an error of `new` that names the field.
+
+The last argument of each constructor is `from`, the sender that the provider has verified: `"a@b.c"`, `"Name <a@b.c>"` or `("Name", "a@b.c")`. Every account also takes these methods:
+
+| Method | |
+|---|---|
+| `senders` | More addresses, or `@example.com`, that this account may send as |
+| `name` | Its name in receipts, events and the store |
+| `limits` | Replaces the built-in limits, such as `[Limit::recipients(100, Per::Day)]` or `Limit::messages`. `[]` means no limit |
+| `weight` | For `Strategy::RoundRobin`. 1 by default |
+| `base_url` | For providers over HTTPS: another scheme and host, for tests and regional hosts |
+
+`Per` is `Hour`, `Day` or `Month` (calendar, in UTC), or `Rolling24h` or `Rolling31d`.
+
+Without a `name`, an account is called after its provider, a Gmail account `gmail:<username>`, and an SMTP account `smtp@<host>` or `smtp:<username>@<host>`. Two accounts must not have the same name. The counts are kept under the name, so an account that you rename starts at zero.
+
+### From a configuration file
+
+`Options` and `Account` implement `serde::Deserialize`, so they can be a part of your own configuration. The fields have the names of the parameters and methods. An unknown field is an error, and the timeout is `timeout_ms`.
+
+```toml
+[[mail.accounts]]
+provider = "gmail"
+username = "me@gmail.com"
+password = "abcd efgh ijkl mnop"
+from = "My App <me@gmail.com>"
+```
+
+## Message fields
+
+| Method of `Message` | |
+|---|---|
+| `Message::new(to, subject)`, `to`, `cc`, `bcc` | Each adds one address, 50 recipients in all |
+| `text`, `html` | One of them or both |
+| `reply_to` | Where answers go |
+| `header` | One more header field, each name once. Those that the crate or a provider sets are refused |
+| `attachment(Attachment::new(filename, bytes))` | 25 MB in all. `content_type` sets the type. With a `content_id` the HTML can show the file: `<img src="cid:logo">` |
+| `from` | Only accounts that may send as this address are used |
+| `accounts` | Use only the accounts with these names |
+| `idempotency_key` | 1 to 256 visible ASCII characters. The same key is sent once within 24 hours |
+
+`send` returns a `Receipt` with `id`, `account`, `provider`, `message_id`, `accepted`, `rejected`, `attempts` and `duplicate`. `rejected` lists recipients that the provider refused while it took the others. `duplicate` is true when an earlier call with the same idempotency key sent the message.
+
+## Options
+
+`Mailculvert::new` takes a list of accounts, or `Options::new(accounts)` with these methods:
+
+| Method | Default | |
+|---|---|---|
+| `strategy` | `Strategy::Priority` | `Priority`: the order of the list. `RoundRobin`: the fewest messages in the last 24 hours, divided by `weight`. `LeastUsed`: the most room below the limits |
+| `store` | files in `.mailculvert` | See [Stores](#stores) |
+| `timeout` | 60 seconds | For a whole `send`, waiting for a short rate limit included. From 1 millisecond to 1 day |
+| `on_event` | none | Called with an `Event`: `kind`, `id`, `account`, `provider`, `outcome`, `reason`, `at`. `kind` is `Sent`, `AttemptFailed`, `AccountBlocked`, `Failed` or `StoreError`. It never holds recipients, content or credentials |
+
+## Providers
+
+The limits are those of the free plans, counted in recipients unless it says otherwise. Set `limits` if yours differ.
+
+| Constructor | Built-in limits |
+|---|---|
+| `Account::gmail(username, password, from)` with an [app password](https://support.google.com/accounts/answer/185833) | 500 in 24 hours |
+| `Account::resend(api_key, from)` | 100 a day, 3000 a month |
+| `Account::brevo(api_key, from)` | 300 in 24 hours |
+| `Account::mailjet(api_key, secret_key, from)` | 200 in 24 hours, 6000 in 31 days |
+| `Account::smtp2go(api_key, from)` | 200 in 24 hours, 1000 in 31 days |
+| `Account::mailersend(api_key, from)` | 100 messages a day, 500 messages a month. At most 10 recipients each |
+| `Account::postmark(api_key, from)` with the server token | 100 in 31 days |
+| `Account::mailgun(api_key, domain, from)`, and `region` `Us` (default) or `Eu` | 100 in 24 hours |
+| `Account::sendgrid(api_key, from)`, and `region` `Global` (default) or `Eu` | 100 in 24 hours (trial) |
+| `Account::smtp(host, port, from)`, and `credentials(username, password)`, `security` | none |
+
+- For `smtp`, `security` is `Security::Tls` (default for port 465) or `Security::Starttls` (default otherwise, and then required). `Security::None` works for this machine only.
+- Certificates are checked against the public authorities that are built in ([webpki-roots](https://crates.io/crates/webpki-roots)), not against those of the system. A server with a certificate of a private authority cannot be used.
+- `gmail` and `smtp` use SMTP, and some free hosts block it. The others use HTTPS.
+- Brevo takes only [some types of files](https://developers.brevo.com/reference/send-transac-email) and no inline ones. Such a message goes to another account.
+- Mail that you send with the same account from elsewhere is not counted.
+
+## Stores
+
+The store holds the counts, and for idempotency keys the result of each message with its recipients. All applications that use one account must share one store, or together they go over its limits.
+
+| Where you run | Store | Feature |
+|---|---|---|
+| One machine with a disk that stays | Nothing to do: files in `.mailculvert` below the working directory, or `FileStore::new("/var/lib/my-app/mail")` | |
+| The same, in SQLite | `SqliteStore::new(connection)` | `sqlite` or `sqlite-bundled` |
+| A host or serverless platform whose disk is wiped, or several machines | `PostgresStore::new(connect)` | `postgres` |
+| The same, with MySQL | `MysqlStore::new(pool)` | `mysql` |
+| You have a `sqlx` pool | [an example to copy](https://github.com/ghalmasshandityaaa/mailculvert-rust/blob/main/examples/sqlx_store.rs) | `tokio` |
+| Tests | `MemoryStore::default()`. It forgets everything on a restart | |
+
+The SQL stores take the types of the crates `rusqlite`, `postgres` and `mysql`, so your application depends on them too. For PostgreSQL, run `cargo add postgres`.
+
+```rust
+use mailculvert::{Account, Error, Mailculvert, Options, PostgresStore};
+use postgres::{Client, NoTls};
+
+fn mailer(database_url: String, accounts: Vec<Account>) -> Result<Mailculvert, Error> {
+    let store = PostgresStore::new(move || Client::connect(&database_url, NoTls));
+    Mailculvert::new(Options::new(accounts).store(store))
+}
+```
+
+- The SQL stores create the table `mailculvert_state` if it is missing. `with_table` chooses another name.
+- For `PostgresStore`, put `?connect_timeout=5&tcp_user_timeout=10000` into the URL. Without it, a connection that a firewall drops in the middle of a statement can stop the store for many minutes.
+- `FileStore` works on local disks only, not on network disks (NFS, SMB) or synchronised folders. Give the directory to the store alone, and keep it out of what your web server publishes.
+- A store of your own implements the trait `Store` with `load` and `save`.
+
+## Errors and sending later
+
+An `Error` has `code()`, `attempts()` and sometimes `retry_at()`.
+
+| `ErrorCode::` | Meaning | Was it sent? |
+|---|---|---|
+| `InvalidConfig`, `InvalidMessage` | A mistake in the call | no |
+| `Rejected` | Refused for good, by a provider or by every account | no |
+| `QuotaExhausted` | Every usable account is at its limit. `retry_at` says when one is free | no |
+| `Unavailable` | All accounts failed, are blocked or refuse a recipient for now. `retry_at` says when to try again | no |
+| `Unknown` | The message was handed over and the answer was lost | maybe |
+| `InProgress` | The same idempotency key is being sent now | by the other call |
+| `IdempotencyConflict` | The same key was used for other content | no |
+| `Store` | The store cannot be read or written | no |
+
+The crate never sends an `Unknown` message again by itself. With a `resend` account it first repeats the same request up to twice with the same Resend idempotency key.
+
+There is no queue. To send later, use the job system that you have. Give each message an idempotency key, so that a job that runs twice sends it once.
+
+```rust
+use std::time::SystemTime;
+use mailculvert::{Error, Mailculvert, Message};
+
+fn send_or_postpone(
+    mailculvert: &Mailculvert,
+    message: Message,
+    postpone: impl Fn(Message, SystemTime),
+) -> Result<(), Error> {
+    let Err(error) = mailculvert.send(&message) else {
+        return Ok(());
+    };
+    let at = error.retry_at().ok_or(error)?;
+    postpone(message, at);
+    Ok(())
+}
+```
+
+## Check accounts and usage
+
+`verify` signs in to each account and sends nothing. Read `reason` even when `ok` is true: it can say, for example, that a Mailgun domain is not verified. `usage` tells what each account has used and has left.
+
+```rust
+use mailculvert::{Error, Mailculvert};
+
+fn report(mailculvert: &Mailculvert) -> Result<(), Error> {
+    for check in mailculvert.verify() {
+        println!("{} {} {}", check.account, check.ok, check.reason);
+    }
+    for account in mailculvert.usage()? {
+        for one in &account.limits {
+            println!(
+                "{} {:?}: {} used, {} left, {:?}, blocked until {:?}",
+                account.account, one.limit.per, one.used, one.remaining, one.resets_at, account.blocked_until
+            );
+        }
+    }
+    Ok(())
+}
+```
+
+## axum and tokio
+
+```sh
+cargo add --git https://github.com/ghalmasshandityaaa/mailculvert-rust mailculvert --features tokio
+cargo add axum
+```
+
+```rust
+use axum::{Router, extract::State, http::StatusCode, routing::post};
+use mailculvert::{Account, Mailculvert, Message};
+
+async fn welcome(State(mail): State<Mailculvert>) -> StatusCode {
+    let message = Message::new("ann@example.net", "Welcome").html("<p>Hi Ann</p>");
+    match mail.send_async(message).await {
+        Ok(_) => StatusCode::NO_CONTENT,
+        Err(error) => {
+            eprintln!("{}: {error}", error.code());
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
+}
+
+fn app(resend_key: &str) -> Result<Router, mailculvert::Error> {
+    let mail = Mailculvert::new([Account::resend(resend_key, "My App <hi@example.com>")])?;
+    Ok(Router::new().route("/welcome", post(welcome)).with_state(mail))
+}
+```
+
+`send_async`, `usage_async` and `verify_async` run on the threads of tokio for blocking work.
+
+<Aside type="caution">
+Dropping the future does not stop the message. When a client disconnects, the message is still sent and counted. Only the result is lost, and `on_event` still hears of it.
+</Aside>
+
+## What it does not do
+
+<Aside type="note">
+The providers were tested against local servers that answer as documented, not yet against the real services.
+</Aside>
+
+No queue and no scheduled retries, no templates, no bounces or webhooks, no OAuth (so no personal Outlook and no Microsoft 365), no connection pooling, no dashboard. [Library or gateway](../) says what the gateway adds.

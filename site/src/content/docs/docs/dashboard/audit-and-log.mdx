@@ -1,0 +1,45 @@
+---
+title: Audit trail and gateway log
+description: See who changed what, check that nothing was altered, and read recent events.
+---
+
+After this page you can answer who changed something, prove that the record is complete, and read what the gateway just did.
+
+## Audit trail
+
+Open **Operating > Audit trail**. It needs `audit.read`. It records changes and every time somebody opens protected content: time, action, who, what, and the values before and after.
+
+Filter by **Action**, **Who** (the ID of a person or key), **What** (the ID of a resource) and the dates, then select **Search**. An action is a full name such as `account.state`, or its beginning **without** the dot, such as `account`. `account.` with a dot finds nothing, although the field suggests it.
+
+### Check that it is unbroken
+
+Each entry is sealed to the one before it. The gateway checks the whole chain every six hours. A person with a role on the whole installation sees the last result and can select **Check now**. If the chain is broken, entries were changed or removed outside the gateway. Compare with a backup or an earlier export.
+
+Old entries are removed after the retention time, 730 days by default, unless you set it to keep them for ever. See [privacy](../../reference/privacy/).
+
+### Export
+
+With `export.create`, select **Export as JSON**. It takes the current filters and is itself an entry.
+
+```bash
+curl -G http://localhost:8080/api/v1/audit \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN" \
+  -d action=account -d from=2027-06-01T00:00:00Z
+```
+
+| Request | Does |
+|---|---|
+| `GET /api/v1/audit` | lists, newest first; filters `from`, `to`, `actor`, `action`, `resource` |
+| `GET /api/v1/audit/export` | downloads the list as JSON |
+| `GET /api/v1/audit/chain` | the last chain check |
+| `POST /api/v1/audit/chain` | checks now |
+
+## Gateway log
+
+Open **Operating > Gateway log**. It needs `settings.manage` for the whole installation. It shows the latest 5,000 events of this process, without message content or complete addresses. Older events are in the output of the process, such as the container logs.
+
+Filter by **Level** (error, warn, info, debug) and by **Event**, with a full name or its beginning, such as `account`. **Hold updates** stops the list from moving. If the log could not be written fast enough, a banner says how many events were dropped. The audit trail never drops any.
+
+Over the API, use `GET /api/v1/logs?level=warn&event=account`.
+
+With several instances, each has its own log.

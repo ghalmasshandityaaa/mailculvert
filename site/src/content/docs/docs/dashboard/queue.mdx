@@ -1,0 +1,119 @@
+---
+title: Queue
+description: Pause sending, decide unclear results, and replay failed messages.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components'
+
+After this page you can stop sending, decide what happened when a result is unclear, and send failed messages again.
+
+Open **Mail > Queue**. It has three views: **Waiting**, **Unknown outcomes** and **Dead letters**, all for the selected project and environment.
+
+## Waiting
+
+The top shows each class and state, how many messages wait, and how long the oldest one has waited. The list below shows each message with its next attempt, failed attempts and what it waits for.
+
+Over the API, use `GET /api/v1/queue` for the counts and `GET /api/v1/queue/jobs` for the list, with `project_id` and `environment`.
+
+## Pause sending
+
+Pausing stops attempts. New messages are still accepted and stored, and running attempts finish. It needs `queue.control`.
+
+<Steps>
+
+1. Select **Pause sending**.
+2. Choose **All classes** or one class.
+3. Give a reason and select **Pause**.
+
+</Steps>
+
+A banner shows the pause, with **Resume**. Over the API:
+
+```bash
+curl http://localhost:8080/api/v1/queue/pause \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "project_id": "prj_...", "environment": "production",
+        "class": "marketing", "reason": "Wrong list was imported" }'
+```
+
+The answer is `{ "in_progress": 0 }`, the running attempts. Leave `class` as `null` for all classes. Resume with `POST /api/v1/queue/resume` and the same fields without `reason`. With `"project_id": null`, the class is held everywhere; this needs a role on the whole installation.
+
+A paused message can still expire.
+
+## Unknown outcomes
+
+A connection can fail after the message was handed over. The provider may have accepted it, so the gateway holds it and does not send it again. Where the provider documents idempotency keys (Resend over HTTP, for 24 hours), the gateway repeats the same request by itself, and the list shows **Repeats** with a time.
+
+To decide:
+
+<Steps>
+
+1. Look for the message in the provider's own dashboard or logs.
+2. Select **Decide**.
+3. Choose **Yes, the account has it** and **Mark as accepted**. Nothing is sent.
+4. Or choose **No, send it again**, tick **I accept that the recipient may get this message twice**, and select **Send again**.
+
+</Steps>
+
+Give a reason in both cases. It needs `message.resolve_unknown`.
+
+<Aside type="caution">
+Sending again can deliver a second copy. Do it only when you have looked and the provider does not have the message.
+</Aside>
+
+```bash
+curl http://localhost:8080/api/v1/messages/$MESSAGE/resolve \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "resolution": "resend", "acknowledge_duplicate_risk": true,
+        "reason": "Not in the provider log" }'
+```
+
+Use `"resolution": "accepted"` when the provider has it. List them with `GET /api/v1/unknown-outcomes`.
+
+## Dead letters
+
+A dead letter is a message that failed for good: a recipient was rejected, expired or given up. Filter by **Why it failed**, **Class** and the time it failed.
+
+A **replay** sends a new message, linked to the original. Recipients who were already reached, or may have been, are left out. It needs `message.replay`.
+
+<Steps>
+
+1. Select messages, or use **Replay all** (**Replay everything found** when you filter).
+2. Set **Send at**, or leave it empty to send at once. Choose **Try for how long**: 1 hour, 1 day or 4 days.
+3. Select **Check first**. The preview says how many can be replayed and why the others cannot.
+4. Give a reason and select **Replay**.
+
+</Steps>
+
+| Refusal | Meaning |
+|---|---|
+| `not_finished` | it may still be sent by itself, or has an unknown outcome |
+| `already_replayed` | replay the newest copy instead |
+| `nothing_to_replay` | every recipient was reached or is unclear |
+| `payload_deleted`, `payload_damaged` | the content is gone or damaged |
+| `expired_for_good` | a one-time code, sign-in or reset message is past its expiry |
+| `expired` | give a new expiry |
+| `sender_not_authorized` | the sender is no longer allowed |
+| `recipient_suppressed` | all remaining recipients are [suppressed](../../route/suppressions/) |
+| `policy_denied` | the routing policy refuses or captures it |
+| `project_closed` | the project is archived or does not use the environment |
+
+Codes, sign-in and reset messages are never sent later than their first expiry. A replay that is planned for later shows **Cancel the replay**.
+
+Over the API, check first, then replay:
+
+```bash
+curl http://localhost:8080/api/v1/replays/preview \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "message_ids": ["msg_..."], "send_at": null,
+        "expires_at": "2027-06-01T00:00:00Z" }'
+```
+
+`POST /api/v1/replays` takes the same body with a `reason`. Instead of `message_ids` you can send a `filter`. One call handles at most 200; repeat it with `next_cursor` as `filter.cursor`. `GET /api/v1/dead-letters` lists them, and `DELETE /api/v1/replays/{id}` cancels a planned replay.
+
+## Quarantine
+
+Messages that an email source delivered and the gateway refused for good are not in the queue. Find them at **Receiving > Email sources**, in the quarantine view, or with `GET /api/v1/quarantine`. Only the reason and size are kept, for 30 days by default, so fix the cause and submit the message again. See [sources](../../send/sources/).

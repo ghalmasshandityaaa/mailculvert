@@ -1,0 +1,91 @@
+---
+title: What Mailculvert is
+description: A self-hosted gateway for the email that your applications send.
+---
+
+Mailculvert is a gateway for the email that your applications send. Your applications hand it mail over SMTP, REST or a message broker. It stores each message, chooses one of your provider accounts by rules that you set, sends it, and records every step. You run it yourself, as one Rust program with a dashboard inside.
+
+It keeps four promises:
+
+- **Accepted mail is not lost.** Your application gets its answer after the message is stored. A crash, a restart or a full disk does not lose it.
+- **You can see why.** Each message has a timeline: what was accepted, which account was chosen, which were not and why, and what the provider answered.
+- **Accepted by a provider is not shown as delivered.** Only a report from the provider counts as delivery.
+- **An unclear result is not repeated on its own.** When the connection fails after the hand-over, the message is held until you decide, because sending it again could create a duplicate.
+
+## Who needs it
+
+Use Mailculvert when:
+
+- several applications send mail and you want one place for credentials, limits and history;
+- you have more than one provider account and want rules, quotas and fallbacks between them;
+- you must be able to answer "what happened to this email?";
+- mail such as one-time codes must not wait behind a bulk send;
+- you want to keep the queue and the history on your own servers.
+
+You probably do not need it when:
+
+- you have one application, one provider and no need for its history;
+- you want a mail server that receives mail or keeps mailboxes. Mailculvert only sends;
+- you want to design campaigns and manage subscriber lists. It has none of that;
+- you want a service that somebody else runs.
+
+If you do not want to run a gateway, use a [library](./libraries/) for Node.js, NestJS, Python, Go or Rust. It sends directly from your application through your own provider accounts, with quotas and failover. The comparison of both is on the same page.
+
+## What it does
+
+**Take mail in**
+
+- [SMTP](send/smtp/) with STARTTLS or TLS, for programs that already send mail.
+- [REST](send/rest/): one message, a batch of up to 100, or raw MIME, with status queries.
+- [Attachments and inline pictures](send/attachments/).
+- [Safe repeats](send/idempotency/) with an idempotency key.
+- [Classes, scheduling and expiry](send/classes/).
+- [Brokers, signed webhooks and outbox tables](send/sources/): RabbitMQ, Apache Kafka, NATS, NATS JetStream, Redis Streams, Amazon SQS, MQTT, PostgreSQL, MySQL and SQLite.
+- [Reports to your application](send/outcomes/) about what became of its mail.
+
+**Route and limit**
+
+- [Sending accounts](route/accounts/): SMTP servers, Gmail and Google Workspace, Resend, Brevo, Amazon SES, Mailgun, SendGrid, Postmark, Mailjet, SMTP2GO, Microsoft 365 and MailerSend.
+- [Routing rules](route/routing/), pools and fallbacks, and a simulator.
+- [Strategies](route/strategies/) that pick an account in a pool.
+- [Quotas](route/quotas/) and monthly [budgets](route/budgets/).
+- [Suppressions](route/suppressions/): addresses that get no more mail.
+- [Sending domains](reference/deliverability/): the DNS records that receivers check.
+
+**Watch and operate**
+
+- [Dashboard](dashboard/) with [messages](dashboard/messages/) and the [queue](dashboard/queue/).
+- [Analytics](dashboard/analytics/), [incidents](dashboard/incidents/) and [alerts](reference/alerts/).
+- [Audit trail and log](dashboard/audit-and-log/).
+- [Workspaces, projects and environments](dashboard/workspaces/), and [members, roles and sign-in](reference/identity/).
+- [Retention and personal data](reference/privacy/).
+
+**Run it**
+
+- [Installation](start/installation/) and [production setup](run/production/) with your own certificate or one from Let's Encrypt.
+- [Configuration](run/configuration/) and the [command line](run/cli/).
+- [Operations](reference/operations/): upgrades, several gateways, troubleshooting.
+- [Backups and master keys](reference/backup/).
+- [SQLite, PostgreSQL or MySQL](reference/storage/), and moving between them while mail flows.
+- [Metrics](reference/metrics/).
+
+## What is not done yet
+
+Read this before you rely on it.
+
+- **No provider adapter was tried against the real service.** All were tested against local stand-ins. [Providers](reference/providers/) says for each one what is checked. The same holds for cloud broker services, AWS SQS, the chat channels for alerts, identity providers, certificate authorities and managed databases.
+- **No image is published yet.** You [install from a clone](start/installation/).
+- **No outside security review.** See the [threat model](reference/threat-model/).
+- **No key management service.** Whoever can read the key volume can read all stored mail and secrets.
+- **No DKIM signature of its own, and no one-click unsubscribe.** Your provider signs your mail.
+- **Delivery, bounces and complaints are known only for providers that report them**, after you set up their reports.
+- **With several gateways**, each one has its own circuit breakers and response times.
+- **No distributed tracing.**
+
+The full list, with what was checked and how, is in [requirements.md](https://github.com/ghalmasshandityaaa/mailculvert/blob/main/docs/requirements.md#what-is-still-open).
+
+## Where to begin
+
+- Try it with a test mailbox: [Quickstart](start/quickstart/).
+- Understand what happens to a message: [How it works](start/how-it-works/).
+- Send to real people: [First real message](start/first-message/).

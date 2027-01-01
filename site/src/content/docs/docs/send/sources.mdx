@@ -1,0 +1,258 @@
+---
+title: Brokers and databases
+description: Take mail from queues, webhooks and outbox tables.
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components'
+
+After this page the gateway takes mail from your message broker, from a signed webhook or from a table in your database, and you know what each of them guarantees.
+
+A source belongs to one project and environment. A message never chooses them. SMTP and REST are inputs too, and you can switch them off, but at least one input must stay on.
+
+## Add a source
+
+<Steps>
+
+1. Choose the project and environment, open **Email sources** and select **Add source**.
+2. Choose the **Kind**, fill in the connection, and list the **Allowed senders** and **Allowed classes**.
+3. Leave **Turn it on at once** off and select **Add**.
+4. Select **Test**. The test takes no message.
+5. Select **Enable**.
+
+</Steps>
+
+A broker or database in your own network, or one without encryption, needs **Allow a private network address**. Only an instance administrator can set it.
+
+Over the API, all changes go through `PATCH /api/v1/inputs`. Send the current `version` of `GET /api/v1/inputs` in quotes as `If-Match`.
+
+```sh
+curl -X PATCH http://localhost:8080/api/v1/inputs \
+  -H "Authorization: Bearer $MAILCULVERT_SERVICE_TOKEN" \
+  -H 'If-Match: "1"' \
+  -H "Content-Type: application/json" \
+  -d '{ "changes": [ {
+    "action": "create", "project_id": "prj_...", "environment": "production", "enabled": false,
+    "source": {
+      "kind": "rabbitmq", "name": "Orders queue",
+      "settings": { "host": "rabbitmq.example.com", "tls": "verify", "username": "mailculvert", "queue": "mail" },
+      "secrets": { "password": "change-me" },
+      "senders": ["@example.com"], "classes": ["transactional"],
+      "max_size": 26214400, "max_recipients": 100, "concurrency": 4, "prefetch": 20
+    } } ] }'
+```
+
+The answer lists the sources with their `id`. `POST /api/v1/sources/{id}/test` tests one. A service account with a built-in role cannot allow a private address. See [Members and sign-in](../../reference/identity/).
+
+### Settings that every source has
+
+| Dashboard label | API | Value |
+|---|---|---|
+| Name | `name` | |
+| Allowed senders | `senders` | Addresses or `@example.com`. The accounts must allow them too |
+| Also allow an empty sender | `null_sender` | off |
+| Allowed classes | `classes` | |
+| Largest message in MiB | `max_size` (bytes) | 25 MiB, at most 100. The **Largest message** of the gateway (32 MiB by default) applies too, so raise that first. A larger message is refused for good |
+| Recipients per message | `max_recipients` | 100, at most 1,000 |
+| Stored at the same time | `concurrency` | 4, at most 100 |
+| Taken in advance | `prefetch` | 20, at most 1,000 |
+| Messages per second | `rate_per_second` | no limit |
+
+The defaults are those of the dashboard form. The API requires `max_size`, `max_recipients`, `concurrency` and `prefetch`.
+
+## The message
+
+Every source takes the same JSON document, described by [`connector-message.schema.json`](https://github.com/ghalmasshandityaaa/mailculvert/blob/main/docs/connector-message.schema.json).
+
+```json
+{
+  "version": "v1",
+  "sender": "shop@example.com",
+  "recipients": ["ann@example.net", "archive@example.com"],
+  "class": "transactional",
+  "expires_at": "2099-12-02T08:00:00Z",
+  "idempotency_key": "order-1001-confirmation",
+  "content": {
+    "from": { "name": "Example Shop", "address": "shop@example.com" },
+    "reply_to": [{ "address": "help@example.com" }],
+    "to": [{ "name": "Ann", "address": "ann@example.net" }],
+    "subject": "Your order 1001",
+    "text": "Thank you for your order.",
+    "html": "<p>Thank you for your order.</p>",
+    "headers": [{ "name": "X-Order", "value": "1001" }]
+  }
+}
+```
+
+- `version`, `sender` and `recipients` are required. `recipients` is everybody who gets the message. Who is not in `to` or `cc` is not named in it.
+- `class`, `send_at`, `expires_at` and `idempotency_key` are optional.
+- Give `content`, or `mime_base64` with a complete MIME message with CR LF line ends.
+- Unknown fields are refused, and so is a message that names a workspace, project or environment.
+
+Where the broker has headers or attributes, you can also send raw MIME as the body, and put the document without `content` into the attribute `mailculvert-envelope`. Signed webhooks and outbox tables have no attributes.
+
+## What each source guarantees
+
+For every kind but NATS Core and MQTT with QoS 0, the gateway stores the message first and acknowledges it then. A redelivery after a crash is recognized, and the message is not accepted twice. The exception is MQTT with `without_key` set to `accept`: a message without a key can then be sent twice.
+
+| Kind | A redelivery is recognized by | Acknowledged with | Where messages can get lost |
+|---|---|---|---|
+| RabbitMQ | virtual host, queue and `message_id` | `basic.ack` | A quorum queue with a delivery limit deletes messages |
+| Apache Kafka | cluster, topic, partition and offset | offset commit | Retention time of the topic |
+| NATS JetStream | stream and sequence | confirmed ack | Limits of the stream |
+| NATS Core | only `idempotency_key`, for 24 hours | nothing | Everything sent while the gateway is down, paused or busy |
+| Redis Streams | stream and entry ID | `XACK` | Redis persistence settings, failover, `MAXLEN` trimming |
+| Amazon SQS | queue and message ID, or deduplication ID in FIFO queues | `DeleteMessage` | Retention time of the queue |
+| MQTT | topic and your key | `PUBACK` or `PUBREC` | QoS 0, and limits of the broker |
+| Signed webhook | `webhook-id` | status `200` | The sender stops repeating |
+| Outbox table | server, database, table and key | row status `sent` | A key that is used again |
+
+A message that can never be accepted goes to the dead-letter destination of the source, where you set one. Otherwise only the reason and size are kept, under **Email sources**, **Quarantine**.
+
+The broker adapters were tested against servers that run locally, and SQS against ElasticMQ. No cloud broker service was tried.
+
+## Brokers
+
+All brokers have `host`, `port`, `tls` (`verify` or `none`) and `certificate_authorities` (PEM, besides the public ones). `host` and `tls` are required. `password` and `secret_access_key` go into `secrets`.
+
+| Kind (`kind`) | Default port | Required | Optional, with defaults |
+|---|---|---|---|
+| RabbitMQ (`rabbitmq`) | 5671 | `username`, `password`, `queue` | `virtual_host` (`/`), `dead_letter_queue` |
+| Apache Kafka (`kafka`) | 9093 | `topic`, `group` | `sasl` (`scram-sha-512`, `scram-sha-256`, `plain`, `none`; default `scram-sha-512`), `username`, `password`, `brokers` (other internal brokers as `host:port`), `dead_letter_topic` |
+| NATS JetStream (`jetstream`) | 4222 | `username`, `password`, `stream`, `consumer` | `dead_letter_subject` |
+| NATS Core (`nats`) | 4222 | `username`, `password`, `subject` | `queue_group` (`mailculvert`), `reply` (`no`, `yes`) |
+| Redis Streams (`redis_stream`) | 6379 | `stream`, `group` | `username`, `password`, `database` (`0`), `dead_letter_stream`, `claim_seconds` (60) |
+| Amazon SQS (`sqs`) | 443 | `region`, `account`, `queue` | `credentials` (`keys` or `role`; default `keys`), `access_key_id`, `secret_access_key`, `visibility_seconds` (60) |
+| MQTT (`mqtt`) | 8883 | `username`, `password`, `client_id`, `topic` | `version` (`5`, `3.1.1`; default `5`), `qos` (`1`, `2`, `0`; default `1`), `without_key` (`refuse`, `accept`; default `refuse`; `accept` can send a mail twice), `dead_letter_topic` |
+
+What to set up at the broker:
+
+| Broker | Where the document goes | You must |
+|---|---|---|
+| RabbitMQ | message body | set a `message_id` on every message. Use a quorum queue with `x-delivery-limit` `-1` |
+| Kafka | record value | keep retention longer than any outage. Use `acks=all` |
+| JetStream | message data | create the stream and a durable pull consumer with explicit ack and `max_deliver` `-1` |
+| NATS Core | message data | accept that messages can be lost |
+| Redis | field `payload` | use Redis 7 or later and create the group: `XGROUP CREATE mail mailculvert 0 MKSTREAM` |
+| SQS | message body | give the queue a redrive policy with `maxReceiveCount` of 20 or more |
+| MQTT | payload | give a key: user property `mailculvert-idempotency-key` (MQTT 5) or `idempotency_key` in the document |
+
+For example, with Redis:
+
+```sh
+redis-cli XADD mail '*' payload '{"version":"v1","sender":"shop@example.com","recipients":["ann@example.net"],"content":{"from":{"address":"shop@example.com"},"to":[{"address":"ann@example.net"}],"subject":"Your order 1001","text":"Thank you."}}'
+```
+
+The same with raw MIME and the envelope attribute, in a bash shell:
+
+```sh
+redis-cli XADD mail '*' \
+  mailculvert-envelope '{"version":"v1","sender":"shop@example.com","recipients":["ann@example.net"]}' \
+  payload $'From: shop@example.com\r\nTo: ann@example.net\r\nSubject: Hello\r\n\r\nHello, Ann.\r\n'
+```
+
+## Signed webhook
+
+Another system posts the document to the gateway. Choose **Signed webhook** as the kind. The **Signing secret** (`secret`) is `whsec_` and at least 24 random bytes in Base64:
+
+```sh
+echo "whsec_$(openssl rand -base64 32)"
+```
+
+After you add the source, its page shows the address for the sender: `/v1/sources/src_.../messages`. The sender signs as in [Standard Webhooks](https://www.standardwebhooks.com/): HMAC-SHA256 over `id.timestamp.body` with the headers `webhook-id` (without a dot), `webhook-timestamp` and `webhook-signature`.
+
+In Python:
+
+```python title="send_signed.py"
+import base64, hashlib, hmac, json, os, time, urllib.request
+
+url = os.environ["MAILCULVERT_SOURCE_URL"]  # http://localhost:8080/v1/sources/src_.../messages
+key = base64.b64decode(os.environ["MAILCULVERT_SOURCE_SECRET"].removeprefix("whsec_"))
+
+body = json.dumps({
+    "version": "v1",
+    "sender": "shop@example.com",
+    "recipients": ["ann@example.net"],
+    "content": {
+        "from": {"name": "Example Shop", "address": "shop@example.com"},
+        "to": [{"address": "ann@example.net"}],
+        "subject": "Your order 1001",
+        "text": "Thank you for your order.",
+    },
+}).encode()
+
+event_id = "order-1001-confirmation"  # The same id again is not stored twice.
+sent_at = str(int(time.time()))
+signed = f"{event_id}.{sent_at}.".encode() + body
+signature = base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode()
+
+request = urllib.request.Request(url, data=body, headers={
+    "content-type": "application/json",
+    "webhook-id": event_id,
+    "webhook-timestamp": sent_at,
+    "webhook-signature": f"v1,{signature}",
+})
+with urllib.request.urlopen(request) as response:
+    print(response.status)
+```
+
+| Answer | Meaning |
+|---|---|
+| `200` | Stored now or before |
+| `401` | Wrong signature, old timestamp, no such source, or the source is disabled |
+| `413` | Too large |
+| `422` | Signed correctly, but the message can never be accepted. See the code |
+| `503` | Try again |
+
+`tolerance_seconds` (default 300, from 30 to 3600) is the accepted age of a signature. To change the secret, set the new one as `secret` and the old one as `previous_secret` until every sender has moved.
+
+## Outbox tables
+
+Your application writes the mail into a table in the same transaction as its own change. So mail exists exactly when the change does. The gateway polls the table.
+
+Create the table and a user with the fewest rights. The files are [`docs/outbox/`](https://github.com/ghalmasshandityaaa/mailculvert/tree/main/docs/outbox) for PostgreSQL, MySQL and SQLite. PostgreSQL:
+
+```sql title="postgres.sql"
+CREATE TABLE mail_outbox (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  payload TEXT NOT NULL,
+  status VARCHAR(16) NOT NULL DEFAULT 'pending',
+  attempts BIGINT NOT NULL DEFAULT 0,
+  -- Seconds since 1970. NULL once the row is sent or failed.
+  available_at BIGINT DEFAULT 0,
+  reason VARCHAR(255)
+);
+CREATE INDEX mail_outbox_open ON mail_outbox (available_at, id);
+
+CREATE USER mailculvert_source PASSWORD 'change-me';
+GRANT SELECT, UPDATE (status, attempts, available_at, reason) ON mail_outbox TO mailculvert_source;
+```
+
+```sql
+INSERT INTO mail_outbox (payload) VALUES ('{"version":"v1","sender":"shop@example.com","recipients":["ann@example.net"],"content":{"from":{"address":"shop@example.com"},"to":[{"address":"ann@example.net"}],"subject":"Your order 1001","text":"Thank you."}}');
+```
+
+The row becomes `claimed`, then `sent`, or `failed` with a `reason`.
+
+| Kind | `kind` | Settings |
+|---|---|---|
+| PostgreSQL | `postgres_outbox` | `host`, `port` (5432), `tls`, `certificate_authorities`, `username`, `password`, `database`, `table` |
+| MySQL | `mysql_outbox` | the same, `port` 3306 |
+| SQLite | `sqlite_outbox` | `file` (a name in the `sources/` directory of the data directory), `table` |
+
+All three have `key_column` (`id`), `payload_column` (`payload`), `status_column` (`status`), `attempts_column` (`attempts`), `available_at_column` (`available_at`), `reason_column` (`reason`), `poll_seconds` (1) and `claim_seconds` (60). SQLite reads a file on the gateway's disk, so only an instance administrator can add it.
+
+<Aside type="caution">
+
+Never use a key twice, not even after you deleted its row: the gateway treats it as the same message and does not send it. Do not `TRUNCATE` the table. Delete old finished rows yourself.
+
+</Aside>
+
+## Pause, disable and remove
+
+| Action | Effect |
+|---|---|
+| **Pause** | Takes nothing, for maintenance. Still counts as an enabled input |
+| **Disable** | No longer an input. What it delivered is still sent |
+| **Remove** | Messages from it that wait are not sent. The record of received messages goes, so a new source on the same place can accept them again |
+
+The page of a source shows its health and the numbers since the last start. A workspace can have 50 sources, and two of them cannot read the same place.

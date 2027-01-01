@@ -43,4 +43,6 @@ With little memory, set `CARGO_BUILD_JOBS=2`.
 
 To add a provider, follow [docs/provider-guide.md](docs/provider-guide.md). To add a source, follow [docs/connector-guide.md](docs/connector-guide.md).
 
+The website and its documentation are in `site`. `pnpm --dir site install --frozen-lockfile && pnpm --dir site dev` shows them, and `pnpm --dir site build` also checks every link. The pages under "Run it" and "Reference" that come from `docs` are generated: change the file in `docs`.
+
 Report security problems as described in [SECURITY.md](SECURITY.md), not in an issue.

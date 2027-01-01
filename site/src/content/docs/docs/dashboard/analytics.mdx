@@ -1,0 +1,62 @@
+---
+title: Analytics
+description: Volume, delivery, speed and cost over time, with export.
+---
+
+import { Steps } from '@astrojs/starlight/components'
+
+After this page you can chart how your mail behaves, compare periods, estimate the cost, and take the numbers out.
+
+Open **Mail > Analytics**. It needs `metrics.read`. It shows the selected project and environment. There are three views: **Mail**, **Cost**, and **Gateway load** for people with a role on the whole installation.
+
+## Mail
+
+<Steps>
+
+1. Choose a **Measure** and a **Period** (from the last hour to 365 days, or **From and to**).
+2. Choose **One point for each** step, such as hour or day.
+3. Optionally, **Compare with** the period before, one day or one week earlier.
+4. Optionally, **Group by** class, input, provider, account or outcome.
+5. Open **Filters and time zone** to narrow the numbers.
+
+</Steps>
+
+| Group | Measures |
+|---|---|
+| Volume | accepted messages and recipients, per minute, attempts, retries, moves to another account |
+| Delivery | accepted by a provider, delivered, delivery rate, successful attempts |
+| Quality | bounces, complaints and their rates, throttled attempts, unknown outcomes, availability |
+| Speed | wait in the queue, length of an attempt, time to the provider, time to delivery (typical and slowest 5 percent) |
+
+Delivered, bounces and complaints count only for accounts that [report deliveries](../../route/accounts/#delivery-events). Accepted by a provider is not delivery. Not every group fits every measure, and the menu shows only those that do. **Leave out the unfinished** step hides a partly counted last point.
+
+When a part is missing, the chart says so. If the metrics database does not answer, you get an error, not zero. Mail goes on.
+
+The address in the browser holds your choices, so you can share a view.
+
+## Cost
+
+The cost view estimates what your mail cost, from the [prices](../../route/accounts/#price) of the accounts. It shows the total for each currency, a confidence level and the reasons for doubt, such as accounts without a price. Choose an account under **What would the same mail have cost through** to compare. It is never an invoice.
+
+## Export
+
+With `export.create`, select **Export CSV** or **Export JSON** under the chart. The export is recorded in the audit trail.
+
+## Over the API
+
+The token needs `metrics.read`. `from` and `to` are RFC 3339 times.
+
+```bash
+curl -G http://localhost:8080/api/v1/metrics \
+  -H "Authorization: Bearer $MAILCULVERT_TOKEN" \
+  -d measure=accepted_messages -d step=1h -d group_by=class \
+  -d from=2027-06-01T00:00:00Z -d to=2027-06-02T00:00:00Z
+```
+
+| Request | Returns |
+|---|---|
+| `GET /api/v1/metrics` | one measure over time; `step` is `whole`, `day`, `week`, `month`, or such as `5m` |
+| `GET /api/v1/metrics/cost` | the cost estimate; same filters without `measure` |
+| `GET /api/v1/metrics/export?format=csv` | a file, with `export.create` |
+
+What each measure means exactly, how long numbers are kept, and how to move the metrics database are in [metrics](../../reference/metrics/).
